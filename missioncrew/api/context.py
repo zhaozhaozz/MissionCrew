@@ -17,12 +17,11 @@ from ..collab.content_channels import content_channel
 from ..collab.github_events import GitHubEventPoller
 from ..collab.webhooks import prune_deliveries
 from ..collab.guidelines import sync_all_guideline_libraries
-from ..collab.recycle_bin import migrate_legacy_skill_trash
+from ..collab.recycle_bin import migrate_legacy_skill_trash, recycle_channel
 from ..collab.skills import (sync_all_project_skill_libraries,
                              sync_project_skill_library)
 from ..collab.workspace import (migrate_legacy_workspace_layout,
-                                migrate_resource_workspace_links,
-                                purge_channel_workspaces)
+                                migrate_resource_workspace_links)
 from ..core import seed as seed_mod
 from ..core.config import db_path
 from ..core.models import Channel, Project
@@ -181,33 +180,21 @@ class ApiContext:
                 409, "内容频道仍有 Agent 正在运行，请先停止或等待本轮结束")
         return channel, self.chat.stop_channel_sessions(channel.id)
 
-    def purge_content_channel(
-            self, channel: Channel | None, *, actor: str,
-            reason: str, stopped_runtimes: int = 0) -> dict:
-        """永久清空内容频道，使同一页面下次从全新会话开始。"""
+    def recycle_content_channel(
+            self, project: Project, channel: Channel | None, *, actor: str,
+            stopped_runtimes: int = 0) -> dict:
+        """把关联的页面对话频道同普通频道一样移入项目回收站。"""
         if channel is None:
             return {
-                "deleted": False, "stopped_runtimes": stopped_runtimes,
-                "workspaces": 0,
+                "recycled": False, "stopped_runtimes": stopped_runtimes,
+                "recycle_item": None,
             }
-        workspaces = purge_channel_workspaces(
-            channel.project_id or "", channel.id)
         try:
-            counts = self.store.purge_channel_conversation(channel.id)
+            item = recycle_channel(self.store, project, channel, actor=actor)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        self.store.audit(
-            actor, "content_channel_conversation_deleted",
-            detail=(
-                f"project={channel.project_id} channel={channel.id} "
-                f"kind={channel.content_kind} key={channel.content_key} "
-                f"reason={reason} stopped_runtimes={stopped_runtimes} "
-                f"records={counts} workspaces={workspaces}"
-            ),
-        )
         return {
-            "deleted": bool(counts["channels"]),
+            "recycled": True,
             "stopped_runtimes": stopped_runtimes,
-            "workspaces": workspaces,
-            "records": counts,
+            "recycle_item": item,
         }

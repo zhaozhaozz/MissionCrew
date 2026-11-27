@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import mimetypes
-from pathlib import PurePosixPath
+import tempfile
+from pathlib import Path, PurePosixPath
 from typing import Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
+from ..collab.content_channels import content_channel
 from ..collab.documents import (document_resource_url, library_for,
-                                safe_relative_path)
-from ..collab.recycle_bin import recycle_document
+                                safe_directory_path, safe_relative_path)
+from ..collab.recycle_bin import recycle_document, recycle_document_directory
 from .context import ApiContext
 from .diffutil import (_NonTextDocumentError, _decode_pure_text,
                        build_diff_ops, build_text_diff)
@@ -187,9 +191,82 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             raise HTTPException(400, str(exc))
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc))
-        conversation = ctx.purge_content_channel(
-            channel, actor=actor, reason="document_deleted",
-            stopped_runtimes=stopped)
+        conversation = ctx.recycle_content_channel(
+            project, channel, actor=actor, stopped_runtimes=stopped)
         return {"ok": True, "recycle_item": item,
                 "resource_url": document_resource_url(project_id, path),
                 "revision": item["revision"], "conversation": conversation}
+
+    @app.get("/api/projects/{project_id}/documents/directory/download/{dir_path:path}")
+    def download_document_directory(project_id: str, dir_path: str):
+        """把文档库下整个目录流式压缩为 ZIP 返回浏览器下载。"""
+        ctx.must_project(project_id)
+        with tempfile.NamedTemporaryFile(
+                prefix="mc-docdir-", suffix=".zip", delete=False) as handle:
+            tmp_path = Path(handle.name)
+        try:
+            filename, _ = library_for(project_id).zip_directory(dir_path, tmp_path)
+        except ValueError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(404, str(exc)) from exc
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        headers = {
+            "Content-Disposition": (
+                f"attachment; filename*=UTF-8''{quote(filename, safe='')}"),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return FileResponse(
+            tmp_path,
+            media_type="application/zip",
+            headers=headers,
+            background=BackgroundTask(tmp_path.unlink, missing_ok=True),
+        )
+
+    @app.delete("/api/projects/{project_id}/documents/directory/{dir_path:path}")
+    def delete_document_directory(project_id: str, dir_path: str, actor: str = "human"):
+        """把文档库下整个目录的全部文档及其关联页面对话频道移入项目回收站。"""
+        project = ctx.must_project(project_id)
+        try:
+            dir_rel = safe_directory_path(dir_path)
+            files = library_for(project_id).list_directory_files(dir_rel)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+        # 先检查目录下全部关联页面频道均无活动运行,避免删到一半被拦截
+        bound_channels = []
+        seen_ids: set[str] = set()
+        for path in files:
+            channel = content_channel(store, project_id, "docs", path)
+            if channel is None or channel.id in seen_ids:
+                continue
+            if store.active_chat_runs(channel.id):
+                raise HTTPException(
+                    409, f"文档「{path}」的页面对话频道仍有 Agent 正在运行，请先停止或等待本轮结束")
+            seen_ids.add(channel.id)
+            bound_channels.append(channel)
+
+        stopped_by_channel = [
+            (channel, ctx.chat.stop_channel_sessions(channel.id))
+            for channel in bound_channels
+        ]
+        try:
+            result = recycle_document_directory(
+                store, project, dir_rel, actor=actor)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+        conversations = [
+            ctx.recycle_content_channel(
+                project, channel, actor=actor, stopped_runtimes=stopped)
+            for channel, stopped in stopped_by_channel
+        ]
+        return {"ok": True, **result, "conversations": conversations}

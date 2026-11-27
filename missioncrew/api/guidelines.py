@@ -162,9 +162,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             raise HTTPException(400, str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
-        conversation = ctx.purge_content_channel(
-            channel, actor=actor, reason="guideline_deleted",
-            stopped_runtimes=stopped)
+        conversation = ctx.recycle_content_channel(
+            project, channel, actor=actor, stopped_runtimes=stopped)
         return {"ok": True, "revision": item["revision"],
                 "recycle_item": item, "conversation": conversation}
 
@@ -339,9 +338,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             item = recycle_skill(store, project, skill_id, actor=actor)
         except FileNotFoundError as exc:
             raise HTTPException(404, "Skill 不存在") from exc
-        conversation = ctx.purge_content_channel(
-            channel, actor=actor, reason="skill_deleted",
-            stopped_runtimes=stopped)
+        conversation = ctx.recycle_content_channel(
+            project, channel, actor=actor, stopped_runtimes=stopped)
         return {"ok": True, "recycle_item": item,
                 "revision": item["revision"],
                 "conversation": conversation}

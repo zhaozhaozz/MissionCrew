@@ -735,18 +735,66 @@ class Store:
         self.cancel_chat_callbacks("频道已删除", channel=id)
         self._delete("channels", id)
 
-    def purge_channel_conversation(self, id: str) -> dict[str, int]:
-        """永久删除频道及其会话数据，供内容页“重新开始”语义使用。
+    _CHANNEL_CONVERSATION_TABLES = (
+        "messages", "chat_runs", "run_events", "chat_callbacks", "runtime_usage",
+    )
 
-        普通频道删除仍通过回收站保留消息；只有显式要求永久清空的内容频道
-        才调用本方法。所有会话表在同一事务中删除，避免留下半套记录。
+    def _table_columns(self, table: str) -> set[str]:
+        return {
+            row["name"]
+            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+
+    def export_channel_conversation(self, id: str) -> dict[str, list[dict]]:
+        """只读导出频道的会话与运行记录，供移入回收站隔离保存与恢复。"""
+        with self._lock:
+            self._flush_run_events()
+            active = self._conn.execute(
+                "SELECT 1 FROM chat_runs WHERE channel=? "
+                "AND status IN ('queued','running','waiting_user') LIMIT 1",
+                (id,),
+            ).fetchone()
+            if active:
+                raise ValueError(
+                    "频道仍有 Agent 正在运行，请先停止或等待本轮结束")
+            prefix = f"{id}::"
+            return {
+                "messages": [
+                    dict(row) for row in self._conn.execute(
+                        "SELECT * FROM messages WHERE channel=? ORDER BY id",
+                        (id,)).fetchall()
+                ],
+                "chat_runs": [
+                    dict(row) for row in self._conn.execute(
+                        "SELECT * FROM chat_runs WHERE channel=? ORDER BY id",
+                        (id,)).fetchall()
+                ],
+                "run_events": [
+                    dict(row) for row in self._conn.execute(
+                        "SELECT * FROM run_events WHERE run_id IN "
+                        "(SELECT id FROM chat_runs WHERE channel=?) ORDER BY id",
+                        (id,)).fetchall()
+                ],
+                "chat_callbacks": [
+                    dict(row) for row in self._conn.execute(
+                        "SELECT * FROM chat_callbacks WHERE channel=? ORDER BY id",
+                        (id,)).fetchall()
+                ],
+                "runtime_usage": [
+                    dict(row) for row in self._conn.execute(
+                        "SELECT * FROM runtime_usage "
+                        "WHERE substr(session_key, 1, ?)=? ORDER BY id",
+                        (len(prefix), prefix)).fetchall()
+                ],
+            }
+
+    def purge_channel_conversation(self, id: str) -> dict[str, int]:
+        """彻底删除频道及其会话、运行、事件、回调和用量记录。
+
+        所有频道(含页面对话频道)在移入回收站隔离数据或清理旧回收项时共用此入口，
+        不在主表保留已删频道的消息记录。所有表在同一事务中删除，避免半套残留。
         """
         channel = self.get_channel(id)
-        if channel is None:
-            return {
-                "messages": 0, "runs": 0, "events": 0, "sessions": 0,
-                "tokens": 0, "runtime_usage": 0, "channels": 0,
-            }
         with self._lock:
             self._flush_run_events()
             self._conn.execute("BEGIN IMMEDIATE")
@@ -772,6 +820,9 @@ class Store:
                     "DELETE FROM messages WHERE channel=?", (id,))
                 counts["messages"] = cursor.rowcount
                 cursor = self._conn.execute(
+                    "DELETE FROM chat_callbacks WHERE channel=?", (id,))
+                counts["callbacks"] = cursor.rowcount
+                cursor = self._conn.execute(
                     "DELETE FROM chat_sessions WHERE channel=?", (id,))
                 counts["sessions"] = cursor.rowcount
                 cursor = self._conn.execute(
@@ -793,8 +844,52 @@ class Store:
             except Exception:
                 self._conn.rollback()
                 raise
-        self._unlink_channel_from_tasks(channel)
+        if channel is not None:
+            self._unlink_channel_from_tasks(channel)
         return counts
+
+    def restore_channel_conversation(
+            self, channel: Channel, conversation: dict[str, list[dict]]) -> None:
+        """在同一事务里把频道对象与导出的会话/运行/事件记录按原 ID 还原。"""
+        with self._lock:
+            self._flush_run_events()
+            table_columns = {
+                table: self._table_columns(table)
+                for table in self._CHANNEL_CONVERSATION_TABLES
+            }
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO channels(id,data) VALUES(?,?)",
+                    (channel.id, json.dumps(channel.to_dict(), ensure_ascii=False)),
+                )
+                for table in self._CHANNEL_CONVERSATION_TABLES:
+                    valid = table_columns[table]
+                    for row in conversation.get(table) or ():
+                        if not isinstance(row, dict):
+                            continue
+                        cols = [key for key in row if key in valid]
+                        if not cols:
+                            continue
+                        placeholders = ",".join("?" for _ in cols)
+                        self._conn.execute(
+                            f"INSERT INTO {table}({','.join(cols)}) "
+                            f"VALUES({placeholders})",
+                            tuple(row[col] for col in cols),
+                        )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def reclaim_space(self) -> None:
+        """回收 SQLite 空闲页并截断 WAL，让永久删除后的数据真正释放磁盘空间。"""
+        with self._lock:
+            self._flush_run_events()
+            if self._conn.in_transaction:
+                self._conn.commit()
+            self._conn.execute("VACUUM")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def delete_project(self, id: str) -> None:
         """删除项目并级联其角色、频道与面板(消息记录保留,便于审计追溯)。"""

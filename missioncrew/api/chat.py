@@ -340,18 +340,11 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     @app.delete("/api/chat/channels/{channel_id}")
     def delete_channel(channel_id: str):
         channel = mutable_channel(channel_id)
-        if channel.content_kind:
-            stopped = chat.stop_channel_sessions(channel_id)
-            conversation = ctx.purge_content_channel(
-                channel, actor="human", reason="channel_deleted",
-                stopped_runtimes=stopped)
-            return {
-                "ok": True, "permanent": True,
-                "stopped_runtimes": stopped,
-                "conversation": conversation,
-            }
         project = ctx.must_project(channel.project_id or "")
         stopped = chat.stop_channel_sessions(channel_id)
-        item = recycle_channel(store, project, channel, actor="human")
+        try:
+            item = recycle_channel(store, project, channel, actor="human")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"ok": True, "stopped_runtimes": stopped,
                 "recycle_item": item}

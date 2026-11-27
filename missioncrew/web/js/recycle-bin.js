@@ -72,9 +72,11 @@ async function restoreRecycleItem(itemId) {
 
 async function purgeRecycleItem(itemId) {
   const item = recycleBinItems.find(candidate => candidate.id === itemId);
-  if (!item || !await uiConfirm(
-    `永久删除「${item.name || item.resource_id}」的回收副本？此操作不可撤销。`,
-    "永久删除")) return;
+  if (!item) return;
+  const message = item.resource_type === "channel"
+    ? `永久删除频道「${item.name || item.resource_id}」及其全部消息记录和频道专属文件？此操作不可撤销。`
+    : `永久删除「${item.name || item.resource_id}」的回收副本？此操作不可撤销。`;
+  if (!await uiConfirm(message, "永久删除")) return;
   await api("DELETE",
     `/api/projects/${encodeURIComponent(currentProject)}/recycle-bin/${encodeURIComponent(itemId)}`);
   await renderRecycleBin(true);
@@ -83,7 +85,7 @@ async function purgeRecycleItem(itemId) {
 
 async function emptyRecycleBin() {
   if (!recycleBinItems.length || !await uiConfirm(
-    `永久删除项目「${currentProject}」回收站中的 ${recycleBinItems.length} 项资源？此操作不可撤销。`,
+    `永久删除项目「${currentProject}」回收站中的 ${recycleBinItems.length} 项资源（含频道的消息记录与专属文件）？此操作不可撤销。`,
     "清空回收站")) return;
   await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/recycle-bin`);
   await renderRecycleBin(true);

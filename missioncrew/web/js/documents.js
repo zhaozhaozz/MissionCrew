@@ -185,8 +185,19 @@ function documentSidebarHtml() {
       const key = prefix ? `${prefix}/${dir}` : dir;
       const closed = !docExpanded.has(key);
       rows.push(`<div class="side-item side-tree-dir" style="padding-left:${22 + depth * 14}px"
-          data-dir="${esc(key)}" onclick="toggleDocDir(this.dataset.dir)">
-          <span class="caret">${closed ? "▸" : "▾"}</span> 📁 ${esc(dir)}</div>`);
+          data-dir="${esc(key)}" onclick="toggleDocDir(this.dataset.dir)" title="${esc(key)}">
+          <span class="caret">${closed ? "▸" : "▾"}</span>
+          <span class="doc-dir-name">📁 ${esc(dir)}</span>
+          <span class="channel-item-actions">
+            <button class="channel-more" type="button" aria-label="目录操作" title="目录操作"
+              onclick="toggleDocDirActions(event,this)">•••</button>
+            <span class="channel-actions-menu" hidden onclick="event.stopPropagation()">
+              <button type="button" data-dir="${esc(key)}"
+                onclick="downloadDocumentDirectory(this.dataset.dir)">下载 ZIP</button>
+              <button class="danger-text" type="button" data-dir="${esc(key)}"
+                onclick="deleteDocumentDirectory(this.dataset.dir)">删除目录</button>
+            </span>
+          </span></div>`);
       if (!closed) walk(node.dirs[dir], key, depth + 1);
     }
     for (const f of node.files.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -199,6 +210,85 @@ function documentSidebarHtml() {
   walk(buildDocTree(docFilesMeta), "", 0);
   return rows.join("")
     || `<div class="side-item" onclick="openNewDocumentFromSidebar()">＋ 新建第一篇文档…</div>`;
+}
+
+function toggleDocDirActions(event, button) {
+  event.stopPropagation();
+  const menu = button.nextElementSibling;
+  const opening = menu.hidden;
+  document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
+  const filterMenu = document.getElementById("channel-filter-menu");
+  if (filterMenu) filterMenu.hidden = true;
+  menu.hidden = !opening;
+}
+
+function documentDirectoryDownloadUrl(dir) {
+  return `/api/projects/${encodeURIComponent(currentProject)}/documents/directory/download/${docEncode(dir)}`;
+}
+
+function downloadDocumentDirectory(dir) {
+  document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
+  if (!currentProject || !dir) return;
+  const link = document.createElement("a");
+  link.href = documentDirectoryDownloadUrl(dir);
+  link.download = `${dir.split("/").pop() || "documents"}.zip`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+async function deleteDocumentDirectory(dir) {
+  document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
+  if (!currentProject || !dir) return;
+  const prefix = `${dir}/`;
+  const files = docFiles.filter(path => path.startsWith(prefix));
+  const preview = files.slice(0, 6).map(path => `• ${path}`).join("\n");
+  const more = files.length > 6 ? `\n…另有 ${files.length - 6} 个文档` : "";
+  const countText = files.length ? `及其中的 ${files.length} 个文档` : "";
+  const body = `将目录「${dir}」${countText}移入项目回收站？（关联的页面对话频道也会移入回收站）`
+    + (preview ? `\n\n${preview}${more}` : "");
+  if (!await uiConfirm(body, "删除目录")) return;
+  const projectId = currentProject;
+  const result = await api(
+    "DELETE",
+    `/api/projects/${encodeURIComponent(projectId)}/documents/directory/${docEncode(dir)}`);
+  if (projectId !== currentProject) return;
+  for (const key of [...docExpanded]) {
+    if (key === dir || key.startsWith(prefix)) docExpanded.delete(key);
+  }
+  let clearedCurrentChan = false;
+  for (const item of result.conversations || []) {
+    const channelId = item?.recycle_item?.resource_id;
+    if (channelId) {
+      discardChannelDraft(channelId);
+      if (currentChan === channelId) {
+        currentChan = null;
+        clearedCurrentChan = true;
+      }
+      resetConfigChatChannel(channelId);
+    }
+  }
+  if (docSelected && (docSelected === dir || docSelected.startsWith(prefix))) {
+    const context = configChatContext();
+    if (context) forgetConfigChatBinding(context);
+    docSelected = null;
+    docMode = "view";
+    docViewer.activate();
+    configChatSelection = null;
+  }
+  if (clearedCurrentChan) {
+    await loadOverview();
+  } else {
+    await refreshChannels();
+  }
+  if (currentTab === "docs") {
+    await renderDocuments();
+    syncUrl();
+  } else {
+    await loadDocFiles();
+    renderSidebar();
+  }
+  toast(`已将目录「${dir}」及 ${result.count} 个文档移入回收站`, "success");
 }
 
 function toggleDocDir(key) {
@@ -576,7 +666,7 @@ async function saveDocument() {
 
 async function deleteDocument() {
   if (!docSelected || !await uiConfirm(
-      `将文档「${docSelected}」移入项目回收站，并永久清空它的页面对话？`)) return;
+      `将文档「${docSelected}」移入项目回收站？（关联的页面对话频道也会移入回收站）`)) return;
   const context = configChatContext();
   await api("DELETE",
     `/api/projects/${encodeURIComponent(currentProject)}/documents/file/${docEncode(docSelected)}`);
@@ -584,6 +674,7 @@ async function deleteDocument() {
   docSelected = null; docMode = "view";
   docViewer.activate();
   configChatSelection = null;
+  await refreshChannels();
   await renderDocuments();
   syncUrl();
   toast("文档已移入回收站", "success");

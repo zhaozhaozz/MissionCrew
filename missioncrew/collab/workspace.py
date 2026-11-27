@@ -99,12 +99,69 @@ def channel_page_context_dir(project_id: str, channel_id: str) -> Path:
             / "channels" / _safe_segment(channel_name) / "page-context").resolve()
 
 
-def purge_channel_workspaces(project_id: str, channel_id: str) -> int:
-    """删除平台持有的频道历史、角色工作区和默认 Runtime 工作目录。"""
-    removed = 0
+def channel_workspace_root(project_id: str, channel_id: str) -> Path:
+    """返回平台为该频道创建的专属目录根(含 uploads、page-context、各角色 .missioncrew 等)。"""
     channel_name = channel_id.removeprefix(f"{project_id}:")
-    workspace = (mc_home() / "agent-workspaces" / _safe_segment(project_id)
-                 / "channels" / _safe_segment(channel_name))
+    return (mc_home() / "agent-workspaces" / _safe_segment(project_id)
+            / "channels" / _safe_segment(channel_name)).resolve()
+
+
+def channel_default_workdir(channel_id: str) -> Path | None:
+    """返回平台为该频道创建的内置专属工作目录;含非法字符的旧 id 返回 None。"""
+    if not re.fullmatch(r"[\w:-]+", channel_id):
+        return None
+    return (mc_home() / "channels" / channel_id).resolve()
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return (first == second or first.is_relative_to(second)
+            or second.is_relative_to(first))
+
+
+def is_channel_default_workdir_exclusive(
+        store: "Store | None", channel_id: str, candidate: Path | None) -> bool:
+    """仅当目录是平台为该频道单独生成的内置目录且未被其他频道或代码仓共享时返回 True。"""
+    if candidate is None or candidate.is_symlink() or not candidate.is_dir():
+        return False
+    channels_root = (mc_home() / "channels").resolve()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return False
+    if resolved.parent != channels_root:
+        return False
+    if store is None:
+        return True
+    for other in store.list_channels():
+        if other.id == channel_id or not other.workdir:
+            continue
+        try:
+            other_path = Path(other.workdir).expanduser().resolve()
+        except OSError:
+            continue
+        if _paths_overlap(other_path, resolved):
+            return False
+    for project in store.list_projects():
+        for repo in project.repos:
+            if not repo.path:
+                continue
+            try:
+                repo_path = Path(repo.path).expanduser().resolve()
+            except OSError:
+                continue
+            if _paths_overlap(repo_path, resolved):
+                return False
+    return True
+
+
+def purge_channel_workspaces(
+        project_id: str, channel_id: str, store: "Store | None" = None) -> int:
+    """删除平台持有的频道历史、上传文件、角色工作区和独占的内置默认工作目录。
+
+    绝不触碰频道手动绑定的外部工作目录(channel.workdir)或项目共享目录。
+    """
+    removed = 0
+    workspace = channel_workspace_root(project_id, channel_id)
     if workspace.is_symlink() or workspace.is_file():
         workspace.unlink()
         removed += 1
@@ -112,16 +169,11 @@ def purge_channel_workspaces(project_id: str, channel_id: str) -> int:
         shutil.rmtree(workspace)
         removed += 1
 
-    # ChatEngine 的默认工作目录使用原始频道 id。内容频道 id 由平台生成，
-    # 只包含安全字符；若遇到旧版异常 id，宁可保留也不扩大删除边界。
-    if re.fullmatch(r"[\w:-]+", channel_id):
-        runtime_dir = mc_home() / "channels" / channel_id
-        if runtime_dir.is_symlink() or runtime_dir.is_file():
-            runtime_dir.unlink()
-            removed += 1
-        elif runtime_dir.is_dir():
-            shutil.rmtree(runtime_dir)
-            removed += 1
+    runtime_dir = channel_default_workdir(channel_id)
+    if runtime_dir is not None and is_channel_default_workdir_exclusive(
+            store, channel_id, runtime_dir):
+        shutil.rmtree(runtime_dir)
+        removed += 1
     return removed
 
 

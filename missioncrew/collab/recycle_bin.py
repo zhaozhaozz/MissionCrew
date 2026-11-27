@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -16,8 +18,9 @@ from ..core.config import projects_dir
 from ..core.models import Board, Channel, Project, ProjectResource, Role, Task
 from ..core.store import Store
 from . import board_sources
+from .content_channels import content_channel
 from .documents import (document_resource_url, guideline_library_for,
-                        library_for, safe_relative_path)
+                        library_for, safe_directory_path, safe_relative_path)
 from .guidelines import delete_guideline, save_guideline
 from .resource_urls import (channel_resource_url, dashboard_resource_url,
                             guideline_resource_url, missioncrew_resource_url,
@@ -25,6 +28,9 @@ from .resource_urls import (channel_resource_url, dashboard_resource_url,
 from .skills import (project_skill_library_dir, sync_project_skill_library,
                      write_skill_context)
 from .skill_versions import skill_version_library
+from .workspace import (channel_default_workdir, channel_workspace_root,
+                        is_channel_default_workdir_exclusive,
+                        purge_channel_workspaces)
 
 
 RESOURCE_TYPES = frozenset({
@@ -81,8 +87,38 @@ def _atomic_write_json(path: Path, value: dict) -> None:
 
 
 def _directory_size(root: Path) -> int:
-    return sum(path.stat().st_size for path in root.rglob("*")
-               if path.is_file() and not path.is_symlink())
+    total = 0
+    for current, _dirs, files in os.walk(root, followlinks=False):
+        base = Path(current)
+        for name in files:
+            entry = base / name
+            if not entry.is_symlink():
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _move_directory(source: Path, destination: Path) -> None:
+    """移动目录且绝不解引用符号链接(同盘 O(1) rename,跨盘回退 symlinks=True)。"""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        source.rename(destination)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.copytree(source, destination, symlinks=True)
+        shutil.rmtree(source)
+
+
+def _rollback_moved_directories(moved: list[tuple[Path, Path]]) -> None:
+    for original, moved_to in reversed(moved):
+        if moved_to.exists() and not original.exists():
+            try:
+                _move_directory(moved_to, original)
+            except OSError:
+                pass
 
 
 def _validate_archive_directory(root: Path) -> None:
@@ -271,6 +307,41 @@ def recycle_document(store: Store, project: Project, path: str, *, actor: str) -
     return {**_public_item(manifest), "revision": revision}
 
 
+def recycle_document_directory(
+        store: Store, project: Project, directory: str, *, actor: str) -> dict:
+    """把文档库下整个目录的全部文件逐一移入项目回收站，并以单次 Git 提交删除目录。"""
+    dir_rel = safe_directory_path(directory)
+    library = library_for(project.id)
+    files = library.list_directory_files(dir_rel)
+    manifests: list[dict] = []
+    try:
+        for relative in files:
+            content = library.read_bytes(relative)
+            manifests.append(_archive_bytes(
+                project.id, "document", relative, relative.rsplit("/", 1)[-1],
+                actor, content, {"path": relative}))
+        deleted_paths, revision = library.delete_directory(dir_rel, actor=actor)
+    except Exception:
+        for manifest in manifests:
+            try:
+                _discard(project.id, manifest["id"])
+            except Exception:
+                pass
+        raise
+    store.audit(
+        actor, "document_directory_recycled",
+        detail=(f"project={project.id} dir={dir_rel} count={len(deleted_paths)} "
+                f"revision={revision}"),
+    )
+    return {
+        "directory": dir_rel,
+        "deleted_paths": deleted_paths,
+        "count": len(deleted_paths),
+        "revision": revision,
+        "recycle_items": [_public_item(manifest) for manifest in manifests],
+    }
+
+
 def recycle_guideline(store: Store, project: Project, name: str, *, actor: str) -> dict:
     guideline = next((item for item in project.guidelines if item.name == name), None)
     if guideline is None:
@@ -369,16 +440,90 @@ def recycle_task(store: Store, project: Project, task: Task, *, actor: str) -> d
 
 def recycle_channel(store: Store, project: Project, channel: Channel,
                     *, actor: str) -> dict:
+    """把频道及其会话记录与专属磁盘目录统一隔离移入项目回收站。
+
+    移入后主表与原频道专属目录立刻清空(避免新建同名频道串台或被误删),
+    恢复时完整还原,在回收站永久删除时彻底释放磁盘与数据库空间。
+    绝不触碰频道手动设置的外部工作目录(channel.workdir)或项目共享目录。
+    """
     if channel.project_id != project.id:
         raise ValueError("频道不属于当前项目")
-    manifest = _archive_snapshot(
-        project.id, "channel", channel.id, channel.name or channel.id, actor,
-        channel.to_dict())
-    try:
-        store.delete_channel(channel.id)
-    except Exception:
-        _discard(project.id, manifest["id"])
-        raise
+    if store.active_chat_runs(channel.id):
+        raise ValueError("频道仍有 Agent 正在运行，请先停止或等待本轮结束")
+    store.cancel_chat_callbacks("频道已删除", channel=channel.id)
+    conversation = store.export_channel_conversation(channel.id)
+    snapshot = channel.to_dict()
+    encoded_snapshot = json.dumps(
+        snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    encoded_conversation = json.dumps(
+        conversation, ensure_ascii=False).encode("utf-8")
+
+    with _project_lock(project.id):
+        root = recycle_bin_dir(project.id)
+        item_id = f"rb_{int(time.time() * 1000):013d}_{uuid.uuid4().hex[:12]}"
+        final = root / item_id
+        staging = root / f".{item_id}.tmp"
+        staging.mkdir()
+        moved_in_staging: list[tuple[Path, Path]] = []
+        moved_in_final: list[tuple[Path, Path]] = []
+        try:
+            (staging / "payload").write_bytes(encoded_snapshot)
+            (staging / "conversation.json").write_bytes(encoded_conversation)
+
+            workspace_src = channel_workspace_root(project.id, channel.id)
+            has_workspace = False
+            if workspace_src.is_dir() and not workspace_src.is_symlink():
+                workspace_dst = staging / "workspace"
+                _move_directory(workspace_src, workspace_dst)
+                moved_in_staging.append((workspace_src, workspace_dst))
+                has_workspace = True
+
+            workdir_src = channel_default_workdir(channel.id)
+            has_default_workdir = False
+            if workdir_src is not None and is_channel_default_workdir_exclusive(
+                    store, channel.id, workdir_src):
+                workdir_dst = staging / "default-workdir"
+                _move_directory(workdir_src, workdir_dst)
+                moved_in_staging.append((workdir_src, workdir_dst))
+                has_default_workdir = True
+
+            size = _directory_size(staging)
+            manifest = {
+                "id": item_id,
+                "project_id": project.id,
+                "resource_type": "channel",
+                "resource_id": channel.id,
+                "name": channel.name or channel.id,
+                "deleted_at": time.time(),
+                "actor": actor,
+                "size": int(size),
+                "metadata": {
+                    "snapshot": snapshot,
+                    "isolated": True,
+                    "has_workspace": has_workspace,
+                    "has_default_workdir": has_default_workdir,
+                },
+            }
+            _atomic_write_json(staging / "manifest.json", manifest)
+            staging.rename(final)
+            moved_in_final = [
+                (original, final / dst.name) for original, dst in moved_in_staging
+            ]
+            moved_in_staging.clear()
+        except Exception:
+            _rollback_moved_directories(moved_in_staging)
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+        try:
+            store.purge_channel_conversation(channel.id)
+        except Exception:
+            _rollback_moved_directories(moved_in_final)
+            if final.exists():
+                shutil.rmtree(final, ignore_errors=True)
+            raise
+
     store.audit(actor, "channel_recycled",
                 detail=f"project={project.id} channel={channel.id} item={manifest['id']}")
     return _public_item(manifest)
@@ -476,6 +621,71 @@ def _restore_skill(store: Store, project: Project, manifest: dict,
     return skill_resource_url(project.id, skill_id)
 
 
+def _restore_channel(store: Store, project: Project, manifest: dict,
+                     item_dir: Path) -> str:
+    snapshot = manifest["metadata"].get("snapshot")
+    if not isinstance(snapshot, dict):
+        raise ValueError("回收站频道快照不合法")
+    channel = Channel.from_dict(snapshot)
+    if channel.project_id != project.id:
+        raise ValueError("回收站中的频道不属于当前项目")
+    if store.get_channel(channel.id):
+        raise RecycleConflictError(f"频道已存在: {channel.id}")
+    if channel.content_kind and channel.content_key:
+        existing = content_channel(
+            store, project.id, channel.content_kind, channel.content_key)
+        if existing is not None:
+            raise RecycleConflictError(f"内容页已存在绑定的频道: {existing.id}")
+
+    dir_moves: list[tuple[Path, Path]] = []
+    workspace_src = item_dir / "workspace"
+    if workspace_src.is_dir() and not workspace_src.is_symlink():
+        workspace_dst = channel_workspace_root(project.id, channel.id)
+        if workspace_dst.exists() and (not workspace_dst.is_dir()
+                                       or any(workspace_dst.iterdir())):
+            raise RecycleConflictError(f"频道专属目录已被占用: {channel.id}")
+        dir_moves.append((workspace_src, workspace_dst))
+
+    workdir_src = item_dir / "default-workdir"
+    if workdir_src.is_dir() and not workdir_src.is_symlink():
+        workdir_dst = channel_default_workdir(channel.id)
+        if workdir_dst is not None:
+            if workdir_dst.exists() and (not workdir_dst.is_dir()
+                                         or any(workdir_dst.iterdir())):
+                raise RecycleConflictError(f"频道内置工作目录已被占用: {channel.id}")
+            dir_moves.append((workdir_src, workdir_dst))
+
+    isolated = bool(manifest["metadata"].get("isolated"))
+    conversation_file = item_dir / "conversation.json"
+    if isolated and conversation_file.is_file():
+        try:
+            conversation = json.loads(conversation_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+            raise ValueError("回收站中的频道会话数据损坏") from exc
+        if not isinstance(conversation, dict):
+            raise ValueError("回收站中的频道会话数据不合法")
+        store.restore_channel_conversation(channel, conversation)
+    else:
+        store.put_channel(channel)
+
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for src, dst in dir_moves:
+            if dst.exists() and dst.is_dir():
+                dst.rmdir()
+            _move_directory(src, dst)
+            moved.append((src, dst))
+    except Exception:
+        _rollback_moved_directories(moved)
+        if isolated:
+            store.purge_channel_conversation(channel.id)
+        else:
+            store.delete_channel(channel.id)
+        raise
+
+    return channel_resource_url(project.id, channel.id)
+
+
 def _restore_snapshot(store: Store, project: Project, manifest: dict) -> str:
     resource_type = str(manifest["resource_type"])
     snapshot = manifest["metadata"].get("snapshot")
@@ -508,12 +718,6 @@ def _restore_snapshot(store: Store, project: Project, manifest: dict) -> str:
                 f"数据源 {task.source_id} 已有同步条目 {task.external_id} 的 Task: {twin.id}")
         store.restore_task(task, briefs)
         return task_resource_url(project.id, task.id)
-    if resource_type == "channel":
-        channel = Channel.from_dict(snapshot)
-        if store.get_channel(channel.id):
-            raise RecycleConflictError(f"频道已存在: {channel.id}")
-        store.put_channel(channel)
-        return channel_resource_url(project.id, channel.id)
     if resource_type == "role":
         role = Role.from_dict(snapshot)
         if store.get_role(project.id, role.id):
@@ -531,11 +735,26 @@ def _restore_snapshot(store: Store, project: Project, manifest: dict) -> str:
     raise ValueError(f"不支持恢复资源类型: {resource_type}")
 
 
+def _cleanup_purged_item(store: Store, project: Project, manifest: dict) -> bool:
+    """兼容清理旧版未隔离的频道回收项，并返回是否需要回收 SQLite 空间。"""
+    resource_type = str(manifest.get("resource_type") or "")
+    if resource_type == "channel":
+        channel_id = str(manifest.get("resource_id") or "")
+        if (channel_id and not manifest.get("metadata", {}).get("isolated")
+                and store.get_channel(channel_id) is None
+                and not store.active_chat_runs(channel_id)):
+            store.purge_channel_conversation(channel_id)
+            purge_channel_workspaces(project.id, channel_id, store=store)
+        return True
+    return resource_type in {"task", "dashboard", "role"}
+
+
 def restore_recycle_item(store: Store, project: Project, item_id: str,
                          *, actor: str) -> dict:
     with _project_lock(project.id):
         manifest = _load_manifest(project.id, item_id)
-        payload = _item_dir(project.id, item_id) / "payload"
+        item_dir = _item_dir(project.id, item_id)
+        payload = item_dir / "payload"
         resource_type = str(manifest["resource_type"])
         if resource_type == "document":
             restored_url = _restore_document(store, project, manifest, payload, actor)
@@ -543,6 +762,8 @@ def restore_recycle_item(store: Store, project: Project, item_id: str,
             restored_url = _restore_guideline(store, project, manifest, payload, actor)
         elif resource_type == "skill":
             restored_url = _restore_skill(store, project, manifest, payload, actor)
+        elif resource_type == "channel":
+            restored_url = _restore_channel(store, project, manifest, item_dir)
         else:
             restored_url = _restore_snapshot(store, project, manifest)
         _discard(project.id, item_id)
@@ -557,6 +778,9 @@ def purge_recycle_item(store: Store, project: Project, item_id: str,
     with _project_lock(project.id):
         manifest = _load_manifest(project.id, item_id)
         _discard(project.id, item_id)
+        reclaim = _cleanup_purged_item(store, project, manifest)
+        if reclaim:
+            store.reclaim_space()
         store.audit(actor, "recycle_item_purged",
                     detail=(f"project={project.id} item={item_id} "
                             f"type={manifest['resource_type']} "
@@ -567,8 +791,15 @@ def purge_recycle_item(store: Store, project: Project, item_id: str,
 def empty_recycle_bin(store: Store, project: Project, *, actor: str) -> int:
     with _project_lock(project.id):
         items = list_recycle_items(project.id)
+        reclaim = False
         for item in items:
-            _discard(project.id, str(item["id"]))
+            item_id = str(item["id"])
+            manifest = _load_manifest(project.id, item_id)
+            _discard(project.id, item_id)
+            if _cleanup_purged_item(store, project, manifest):
+                reclaim = True
+        if reclaim:
+            store.reclaim_space()
         if items:
             store.audit(actor, "recycle_bin_emptied",
                         detail=f"project={project.id} count={len(items)}")

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
+import zipfile
 from pathlib import Path, PurePosixPath
 
 from ..core.config import projects_dir
@@ -31,6 +33,18 @@ def safe_relative_path(value: str) -> str:
         raise ValueError("文档路径必须是文档库内的相对路径")
     if path.parts[0] == ".git" or "\x00" in raw:
         raise ValueError("文档路径不合法")
+    return path.as_posix()
+
+
+def safe_directory_path(value: str) -> str:
+    """校验文档库内的相对目录路径，禁止空路径、绝对路径、.git 和目录逃逸。"""
+    raw = value.replace("\\", "/").strip().rstrip("/")
+    path = PurePosixPath(raw)
+    if (not raw or path.is_absolute()
+            or any(part in ("", ".", "..") for part in path.parts)):
+        raise ValueError("目录路径必须是文档库内的相对路径")
+    if path.parts[0] == ".git" or "\x00" in raw:
+        raise ValueError("目录路径不合法")
     return path.as_posix()
 
 
@@ -193,6 +207,60 @@ class VersionedFileLibrary:
             path.write_bytes(content)
             return self.commit_changes(actor, message or f"Upload {rel}")
 
+    def _directory_path(self, directory: str) -> tuple[str, Path]:
+        dir_rel = safe_directory_path(directory)
+        root = self.root.resolve()
+        current = self.root
+        for part in PurePosixPath(dir_rel).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("目录路径不能通过符号链接离开文档库")
+        if not current.is_dir():
+            raise FileNotFoundError(f"{self.label}目录不存在: {dir_rel}")
+        if not current.resolve().is_relative_to(root):
+            raise ValueError("目录路径不能离开文档库")
+        return dir_rel, current
+
+    def list_directory_files(self, directory: str) -> list[str]:
+        """按字典序返回目录下全部普通文件的相对路径(跳过符号链接)。"""
+        with self._lock:
+            dir_rel, target = self._directory_path(directory)
+            root = self.root.resolve()
+            files: list[str] = []
+            for current, _dirs, names in os.walk(target, followlinks=False):
+                base = Path(current)
+                for name in names:
+                    entry = base / name
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    if not entry.resolve().is_relative_to(root):
+                        continue
+                    files.append(entry.relative_to(self.root).as_posix())
+            if not files:
+                raise FileNotFoundError(f"{self.label}目录不存在或为空: {dir_rel}")
+            return sorted(files)
+
+    def zip_directory(self, directory: str, destination: Path) -> tuple[str, int]:
+        """把目录下全部文件流式压缩进 destination，返回 (下载文件名, 文件数)。"""
+        with self._lock:
+            dir_rel, _ = self._directory_path(directory)
+            files = self.list_directory_files(dir_rel)
+            folder_name = PurePosixPath(dir_rel).name
+            prefix = f"{dir_rel}/"
+            with zipfile.ZipFile(
+                    destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for rel in files:
+                    full_path = self.root / rel
+                    inner = rel.removeprefix(prefix)
+                    arcname = f"{folder_name}/{inner}"
+                    info = zipfile.ZipInfo.from_file(full_path, arcname)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    if info.date_time[0] < 1980:
+                        info.date_time = (1980, 1, 1, 0, 0, 0)
+                    with full_path.open("rb") as src, archive.open(info, "w") as dst:
+                        shutil.copyfileobj(src, dst)
+            return f"{folder_name}.zip", len(files)
+
     def delete(self, relative: str, actor: str = "human") -> str:
         with self._lock:
             rel, path = self._path(relative)
@@ -200,6 +268,30 @@ class VersionedFileLibrary:
                 raise FileNotFoundError(f"{self.label}不存在: {rel}")
             path.unlink()
             return self.commit_changes(actor, f"Delete {rel}")
+
+    def delete_directory(self, directory: str, actor: str = "human") -> tuple[list[str], str]:
+        """删除目录下全部普通文件并清理空目录，生成单次 Git 提交。"""
+        with self._lock:
+            dir_rel, target = self._directory_path(directory)
+            files = self.list_directory_files(dir_rel)
+            for rel in files:
+                (self.root / rel).unlink()
+            for current, _dirs, _names in os.walk(target, topdown=False, followlinks=False):
+                try:
+                    Path(current).rmdir()
+                except OSError:
+                    pass
+            # 顺带清理因删除而变空的祖先目录(不越过工作树根)
+            parent = target.parent
+            root = self.root.resolve()
+            while parent.resolve() != root and parent.resolve().is_relative_to(root):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+            revision = self.commit_changes(actor, f"Delete directory {dir_rel}")
+            return files, revision
 
     def rename(self, source: str, target: str, actor: str = "human") -> str:
         """以独立 commit 重命名文件，让 ``git log --follow`` 稳定追踪旧路径。"""

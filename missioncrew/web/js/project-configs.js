@@ -1079,10 +1079,10 @@ async function editGuideline(name) {
 
 async function deleteGuideline(name) {
   if (!await uiConfirm(
-      `将准则文档「${name}」移入项目回收站，并永久清空它的页面对话？`)) return;
-  const threadKey = configChatContext()?.key;
+      `将准则文档「${name}」移入项目回收站？（关联的页面对话频道也会移入回收站）`)) return;
+  const context = configChatContext();
   await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/guidelines/${encodeURIComponent(name)}`);
-  if (threadKey) configChatThreads.delete(threadKey);
+  if (context) forgetConfigChatBinding(context);
   selectedGuidelineName = undefined;
   guidelineViewer.activate();
   configEditorDirty.guidelines = false;
@@ -1614,10 +1614,10 @@ async function saveSkill() {
 
 async function deleteSkill(id) {
   if (!await uiConfirm(
-      `将 Skill「${id}」移入项目回收站，并永久清空它的页面对话？`)) return;
-  const threadKey = configChatContext()?.key;
+      `将 Skill「${id}」移入项目回收站？（关联的页面对话频道也会移入回收站）`)) return;
+  const context = configChatContext();
   await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/skills/${encodeURIComponent(id)}`);
-  if (threadKey) configChatThreads.delete(threadKey);
+  if (context) forgetConfigChatBinding(context);
   selectedSkillId = undefined;
   resetSkillHistoryState();
   skillOpenFile = null;

@@ -132,8 +132,8 @@ def test_content_page_uses_stable_dedicated_channel_with_persisted_messages(seed
     assert any(item["id"] == posted.json()["id"]
                for item in seeded.list_messages(rebound.id))
 
-    # 内容频道删除是不可恢复的“重新开始”：清除数据库记录和工作区副本，
-    # 但不删除所绑定的准则；下次发起对话仍使用稳定 id，历史为空。
+    # 内容频道与其他频道使用同一套回收站机制：先移入回收站隔离数据和专属文件，
+    # 不删除所绑定的准则；在回收站永久删除后才彻底清除。
     trigger = seeded.add_message(
         rebound.id, "human", "human", "seed cleanup relations", [])
     run_id = seeded.add_chat_run(
@@ -159,8 +159,10 @@ def test_content_page_uses_stable_dedicated_channel_with_persisted_messages(seed
 
     deleted = client.delete(f"/api/chat/channels/{rebound.id}")
     assert deleted.status_code == 200
-    assert deleted.json()["permanent"] is True
-    assert deleted.json()["conversation"]["deleted"] is True
+    assert "permanent" not in deleted.json()
+    recycle_item = deleted.json()["recycle_item"]
+    assert recycle_item["resource_type"] == "channel"
+    assert recycle_item["resource_id"] == rebound.id
     assert seeded.get_channel(rebound.id) is None
     assert seeded.all_messages(rebound.id) == []
     assert seeded._query(
@@ -177,16 +179,23 @@ def test_content_page_uses_stable_dedicated_channel_with_persisted_messages(seed
     assert any(item.name == "api-contract"
                for item in seeded.get_project("webshop").guidelines)
 
+    # 移入回收站期间就能发起全新对话(不与回收项串台),且永久删除旧回收项不影响新频道
     fresh = client.post("/api/projects/webshop/content-channel", json={
         "content_kind": "guidelines",
         "content_key": "api-contract",
         "label": "api-contract",
     })
     assert fresh.status_code == 200 and fresh.json()["created"] is True
-    # 重命名保留旧频道 id；永久清空后按新 key 重新计算一个干净 id。
+    # 重命名保留旧频道 id；删除后按新 key 重新计算一个干净 id。
     assert fresh.json()["id"] != rebound.id
     assert client.get(
         f"/api/chat/{fresh.json()['id']}/messages").json()["messages"] == []
+
+    purged = client.delete(
+        f"/api/projects/webshop/recycle-bin/{recycle_item['id']}",
+        params={"actor_role_id": "lead"})
+    assert purged.status_code == 200
+    assert seeded.get_channel(fresh.json()["id"]) is not None
 
 
 def test_active_content_channel_blocks_page_and_conversation_deletion(seeded):
@@ -216,7 +225,8 @@ def test_active_content_channel_blocks_page_and_conversation_deletion(seeded):
     deleted = client.delete(
         "/api/projects/webshop/documents/file/running.md")
     assert deleted.status_code == 200
-    assert deleted.json()["conversation"]["deleted"] is True
+    assert deleted.json()["conversation"]["recycled"] is True
+    assert deleted.json()["conversation"]["recycle_item"]["resource_id"] == channel["id"]
     assert seeded.get_channel(channel["id"]) is None
 
 

@@ -309,8 +309,10 @@ async function setProject(id, updateRoute = true) {
   currentProject = id;
   localStorage.setItem("mc.project", id);
   await loadProjectScope();   // 角色/频道/面板等项目内数据换成新项目的
+  saveCurrentChannelDraft();
   currentChan = null; lastMsgId = 0; lastMsgDate = "";
   firstMsgId = 0; chanHasEarlier = false;
+  resetChatComposerUi();
   currentCustomBoard = null; customBoardEditing = false; boardEditMode = false;
   selectedGuidelineName = undefined;
   guidelineViewer.reset();

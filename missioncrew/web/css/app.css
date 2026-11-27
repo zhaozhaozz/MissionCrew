@@ -198,12 +198,12 @@
                text-overflow: ellipsis; white-space: nowrap; transition: all .15s; }
   .side-item:hover { background: var(--card-2); color: var(--text); }
   .side-item.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-  .channel-item, .panel-item { position: relative; display: flex; align-items: center;
-                               overflow: visible; gap: 5px; }
+  .channel-item, .panel-item, .side-tree-dir { position: relative; display: flex; align-items: center;
+                                               overflow: visible; gap: 5px; }
   /* 归档频道压淡名称与状态:只淡化子节点,不给整条目设 opacity——那会让条目生成层叠上下文,
      把「•••」弹出的操作菜单(z-index 40)困在条目内,被后面的频道条目盖住点不到 */
   .channel-item.archived > :not(.channel-item-actions) { opacity: .72; }
-  .channel-name, .panel-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .channel-name, .panel-name, .doc-dir-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .channel-state { flex: none; padding: 0 5px; border: 1px solid var(--line);
                    border-radius: 999px; color: var(--muted); font-size: 9.5px; font-weight: 500; }
   /* 有 Agent 在跑的频道亮一个呼吸圆点；用 --ok 与选中态的 accent 区分开 */
@@ -1468,7 +1468,7 @@
   .muted { color: var(--muted); font-size: 12px; }
 
   /* ---- 文档库:目录树在应用侧栏,主区只呈现当前文档 ---- */
-  .side-tree-dir .caret { display: inline-block; width: 16px; color: var(--muted);
+  .side-tree-dir .caret { flex: none; display: inline-block; width: 16px; color: var(--muted);
                           font-size: 15px; line-height: 1; }
   .doc-pane { width: 100%; height: 100%; min-width: 0; min-height: 300px; overflow: auto;
               background: var(--card); border: 1px solid var(--line); border-radius: 12px;

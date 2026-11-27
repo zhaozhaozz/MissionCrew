@@ -252,5 +252,10 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         board = store.get_board(full_id)
         if board is None or board.project_id != project_id:
             raise HTTPException(404, "面板不存在")
+        short_id = full_id.removeprefix(f"{project_id}:")
+        channel, stopped = ctx.prepare_content_channel_deletion(
+            project_id, "custom", short_id)
         item = recycle_dashboard(store, project, full_id, actor=actor)
-        return {"ok": True, "recycle_item": item}
+        conversation = ctx.recycle_content_channel(
+            project, channel, actor=actor, stopped_runtimes=stopped)
+        return {"ok": True, "recycle_item": item, "conversation": conversation}

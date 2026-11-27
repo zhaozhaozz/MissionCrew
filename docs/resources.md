@@ -153,7 +153,7 @@ Skill 的事实源是项目托管 Skill 目录，每个 Skill 至少包含 `SKIL
 
 文档的事实源是项目文档工作树，独立 bare Git 仓库保存版本历史。聊天角色通过 `document.publish` Agent Tool 动作发布文件，通过 `document.rename` 移动或重命名文件；直接编辑后的执行结束快照只作为旧会话兼容。人类也可以在 Web 文档页一次选择多个文件上传：未选中文档时保存到文档库根目录，选中文档时保存到该文档所在目录；同名文件必须确认后才能覆盖，且每个文件分别形成版本。单文件上限为 50 MB。
 
-Web 目录树由文件清单中的相对路径即时构造，不存在独立的目录资源。比如 `a/b/c.md` 显示为 `a/b` 下的 `c.md`；空目录不会显示，也没有单独的目录创建、移动、重命名或删除 API。
+Web 目录树由文件清单中的相对路径即时构造，不存在独立的空目录资源。比如 `a/b/c.md` 显示为 `a/b` 下的 `c.md`；空目录不会显示，也没有单独的目录创建、移动或重命名 API。侧栏文件夹菜单支持将整个目录打包为 ZIP 下载，以及将整个目录内的全部文档（连同关联的页面对话频道）移入项目回收站并形成单次 Git 删除提交。
 
 文本文件上传后可以继续在线编辑和预览。版本历史表位于当前文档内容之前，首行明确标记最新版本；用户可按 A → B 的顺序选择任意两个纯文本版本查看 unified diff。二进制、非 UTF-8 或包含二进制控制字符的文件按原始字节保存，不会被文本转换，也不允许版本比较；文档页仍提供当前版本和历史版本下载。用户从文档页悬浮对话栏询问主控时，纯文本内容只通过角色工作区中的临时快照路径按需读取；`.xlsx` 等非文本文件不生成文本快照、行号或选区，而是把文件名、文档库相对路径和资源 URL 交给主控，由 Runtime 以 `MISSIONCREW_DOCUMENTS_DIR` 为根使用适合该格式的工具读取。
 
@@ -164,6 +164,8 @@ Web 目录树由文件清单中的相对路径即时构造，不存在独立的�
 - `GET /api/projects/<project>/documents`
 - `POST /api/projects/<project>/documents/upload?path=<relative-path>&overwrite=<bool>`（请求体为单个文件的原始字节）
 - `GET /api/projects/<project>/documents/download/<relative-path>?revision=<revision>`
+- `GET /api/projects/<project>/documents/directory/download/<relative-dir>`（打包整个目录为 ZIP 下载）
+- `DELETE /api/projects/<project>/documents/directory/<relative-dir>`（将目录下全部文档与关联页面对话频道移入回收站）
 - `GET /api/projects/<project>/documents/file/<relative-path>`
 - `PUT /api/projects/<project>/documents/file/<relative-path>`
 - `GET /api/projects/<project>/documents/history?path=<relative-path>`
@@ -171,11 +173,11 @@ Web 目录树由文件清单中的相对路径即时构造，不存在独立的�
 
 ### 项目统一回收站
 
-文档、准则、完整 Skill 包、自定义面板、Task、频道（绑定文档/准则/Skill 页面的内容频道除外，它们随内容删除或自身删除时被永久清除）、非主控角色和项目资源引用删除后，都进入项目自己的统一回收站。物理条目保存在 `projects/<project>/recycle-bin/<item-id>/`，其中包含平台私有 manifest 和内容或数据库快照；这个内部目录不会加入 Runtime 的允许目录，也不会通过 API 暴露。旧版 `.skill-trash/` 中的完整 Skill 包会在服务启动时迁入统一回收站。
+文档、准则、完整 Skill 包、自定义面板、Task、所有频道（包括绑定文档/准则/Skill/面板页面的对话频道，删除对应内容页时也会将其一并移入回收站）、非主控角色和项目资源引用删除后，都进入项目自己的统一回收站。物理条目保存在 `projects/<project>/recycle-bin/<item-id>/`，其中包含平台私有 manifest 和内容、会话或频道专属目录快照；这个内部目录不会加入 Runtime 的允许目录，也不会通过 API 暴露。旧版 `.skill-trash/` 中的完整 Skill 包会在服务启动时迁入统一回收站。
 
-回收站页面是项目级单页视图，可以按资源类型筛选。每项显示原名称、稳定标识、删除时间、操作者和大小。恢复会重建资源事实源，并同步 Project 索引及准则/Skill 实时视图；只有整条链完成才移除回收项。若原路径或 ID 已被新资源占用，恢复返回 `409`，现有资源和回收项都保持不变。永久删除单项和清空回收站不可撤销，Web 会先要求确认。
+回收站页面是项目级单页视图，可以按资源类型筛选。每项显示原名称、稳定标识、删除时间、操作者和大小。恢复会重建资源事实源，并同步 Project 索引及准则/Skill 实时视图（频道恢复会同时还原其消息记录、运行记录与专属文件）；只有整条链完成才移除回收项。若原路径或 ID 已被新资源占用，恢复返回 `409`，现有资源和回收项都保持不变。永久删除单项和清空回收站不可撤销，Web 会先要求确认。
 
-回收站保存的是“恢复当前资源所需的副本”，不是所有历史的唯一事实源。永久删除回收项后，文档、准则与 Skill 的 Git 历史、频道消息和审计记录仍按各自保留策略存在。内置 Task 看板、项目本身、全局 Runtime 和全局角色模板不进入项目回收站。
+回收站中频道的永久删除会彻底移除该频道的消息记录、运行与事件记录、上传附件、页面快照、角色工作区以及平台为该频道创建的独占内置工作目录，并回收 SQLite 空间；频道手动绑定的外部工作目录（如项目代码仓）与项目共享目录不会被删除。文档、准则与 Skill 由独立 bare Git 仓库管理版本历史，永久删除回收项只清理回收站副本，Git 历史仍保留。内置 Task 看板、项目本身、全局 Runtime 和全局角色模板不进入项目回收站。
 
 主要 API：
 

@@ -649,17 +649,14 @@ async function saveChannelEdit(id) {
 }
 
 async function deleteChannel(id) {
-  const channel = projChannels().find(item => item.id === id);
-  const content = channelIsContent(channel || {});
-  const message = content
-    ? `永久清空频道 #${id} 的全部对话记录？对应的内容页不会删除；下次在页面发消息时会创建全新对话。此操作不可恢复。`
-    : `将频道 #${id} 移入项目回收站？Runtime 会话将停止，消息记录仍保留用于审计。`;
-  if (!id || !await uiConfirm(message, content ? "永久清空对话" : "回收频道")) return;
+  const message = `将频道 #${id} 移入项目回收站？Runtime 会话将停止；在回收站永久删除后将一并清除该频道的消息记录与专属文件。`;
+  if (!id || !await uiConfirm(message, "回收频道")) return;
   await api("DELETE", `/api/chat/channels/${id}`);
+  discardChannelDraft(id);
   if (currentChan === id) currentChan = null;
   resetConfigChatChannel(id);
   await loadOverview(); renderSidebar();
-  toast(content ? "内容页对话已永久清空" : "频道已移入回收站", "success");
+  toast("频道已移入回收站", "success");
 }
 
 async function archiveChannel(id) {
