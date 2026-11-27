@@ -8,7 +8,9 @@
 
 检测靠轮询(默认 5s),覆盖所有写入来源——人、Agent、自动化脚本、数据源同步——不必在
 每条写路径埋钩子。频道"有更新"指登记之后出现人类、Agent 或自动化脚本的消息(平台回执
-与通知不算,登记者自己的消息也不算);Task "有更新"指内容指纹变化(标题、摘要、正文、
+与通知不算,登记者自己的消息也不算);若角色盯的是当前频道的新消息、而该新消息本来就
+派发给该角色处理,聊天引擎在派发时直接认领并把回调并入那一轮,不再另发回调消息或排队
+一次。Task "有更新"指内容指纹变化(标题、摘要、正文、
 标签、频道、链接、附注、归档、外部更新时间或新简报),数据源同步原样重写不算。登记者
 自己经 Agent Tool 改这个 Task 时顺延基线,不会被自己的改动唤醒。
 
@@ -96,6 +98,15 @@ def task_fingerprint(store: Store, task_id: str) -> str:
 
 def _short_channel(channel_id: str) -> str:
     return channel_id.split(":", 1)[-1]
+
+
+def channel_update_detail(channel_id: str, author: str, author_type: str,
+                          content: str) -> str:
+    """频道新消息触发回调时的简短说明(轮询触发与同频道并入本轮共用)。"""
+    who = f"@{author}" if author_type == "agent" else author
+    snippet = " ".join(str(content).split())
+    snippet = snippet if len(snippet) <= 120 else snippet[:120] + "…"
+    return f"频道 #{_short_channel(channel_id)} 有新消息（{who}：{snippet}）"
 
 
 def event_spec(row: dict) -> dict:
@@ -342,12 +353,9 @@ class CallbackService:
                 row["watch_target"], int(row["baseline"] or 0), exclude_role=row["role_id"])
             if message is not None:
                 cause = "channel"
-                author = (f"@{message['author']}" if message["author_type"] == "agent"
-                          else message["author"])
-                snippet = " ".join(str(message["content"]).split())
-                snippet = snippet if len(snippet) <= 120 else snippet[:120] + "…"
-                detail = (f"频道 #{_short_channel(row['watch_target'])} 有新消息"
-                          f"（{author}：{snippet}）")
+                detail = channel_update_detail(
+                    row["watch_target"], str(message["author"]),
+                    str(message["author_type"]), str(message["content"]))
                 extra = {"message_id": int(message["id"])}
             elif self.store.get_channel(row["watch_target"]) is None:
                 cause, detail = "channel", f"所盯的频道 #{_short_channel(row['watch_target'])} 已删除"

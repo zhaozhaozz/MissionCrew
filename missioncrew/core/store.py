@@ -9,7 +9,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from .models import (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE, LEGACY_GITHUB_TOKEN,
                      LEGACY_VALUE_VARIABLE, Automation, Backend, Board, BoardDataSource,
@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS chat_callbacks (
   created_at REAL NOT NULL, finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_callbacks_status ON chat_callbacks(status, channel);
+CREATE INDEX IF NOT EXISTS idx_chat_callbacks_message ON chat_callbacks(message_id);
 CREATE TABLE IF NOT EXISTS chat_sessions (
   session_key TEXT PRIMARY KEY,
   channel TEXT NOT NULL, role_id TEXT NOT NULL,
@@ -1956,11 +1957,12 @@ class Store:
     def finish_chat_callback(self, callback_id: int, status: str, reason: str = "",
                              message_id: int = 0) -> bool:
         """把仍在等待的回调记为 fired/cancelled/expired;已结束的不改,返回是否命中。"""
+        redacted_reason = self.redact_credentials(reason)
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE chat_callbacks SET status=?, reason=?, message_id=?, "
                 "finished_at=? WHERE id=? AND status='pending'",
-                (status, reason, message_id, time.time(), callback_id))
+                (status, redacted_reason, message_id, time.time(), callback_id))
             self._conn.commit()
             return cursor.rowcount > 0
 
@@ -2000,6 +2002,60 @@ class Store:
         self._execute(
             "UPDATE chat_callbacks SET baseline=?, progress=? WHERE id=? AND status='pending'",
             (baseline, self.redact_credentials(progress), callback_id))
+
+    def claim_channel_chat_callbacks(self, channel: str, role_id: str,
+                                     message_id: int, reason: str) -> list[dict]:
+        """原子认领该角色在当前频道登记、且正在盯当前频道新消息的等待中回调。
+
+        新消息本来就派发给该角色时调用:回调直接标记为 fired 并关联到该消息
+        ``message_id``,由这轮运行一并处理,轮询不再另发回调消息、也不再排队。
+        """
+        redacted_reason = self.redact_credentials(reason)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chat_callbacks "
+                "WHERE status='pending' AND channel=? AND role_id=? "
+                "AND watch_kind='channel' AND watch_target=? ORDER BY id",
+                (channel, role_id, channel),
+            ).fetchall()
+            matched = [dict(row) for row in rows
+                       if int(row["baseline"] or 0) < message_id]
+            if not matched:
+                return []
+            ids = [int(row["id"]) for row in matched]
+            marks = ",".join("?" * len(ids))
+            now = time.time()
+            self._conn.execute(
+                "UPDATE chat_callbacks SET status='fired', reason=?, "
+                "message_id=?, finished_at=? "
+                f"WHERE id IN ({marks}) AND status='pending'",
+                (redacted_reason, message_id, now, *ids),
+            )
+            self._conn.commit()
+        return [{**row, "status": "fired", "reason": redacted_reason,
+                 "message_id": message_id, "finished_at": now}
+                for row in matched]
+
+    def merged_chat_callbacks(self, channel: str, role_id: str,
+                              message_ids: Sequence[int]) -> list[dict]:
+        """查询因同频道新消息本来就派发给该角色而并入本轮的回调,按登记顺序。
+
+        单独触发的回调以 kind='callback' 的平台消息为锚点,排除这类消息即可只返回
+        并入普通触发消息的回调。
+        """
+        ids = [int(mid) for mid in message_ids if int(mid) > 0]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        rows = self._query(
+            "SELECT c.* FROM chat_callbacks c "
+            "JOIN messages m ON m.id = c.message_id "
+            "WHERE c.channel=? AND c.role_id=? AND c.status='fired' "
+            f"AND c.message_id IN ({marks}) AND m.kind != 'callback' "
+            "ORDER BY c.id",
+            (channel, role_id, *ids),
+        )
+        return [dict(row) for row in rows]
 
     def last_message_id(self, channel: str) -> int:
         rows = self._query("SELECT MAX(id) AS last FROM messages WHERE channel=?", (channel,))

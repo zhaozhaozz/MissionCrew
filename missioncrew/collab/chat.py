@@ -36,7 +36,7 @@ from ..core.config import (chat_max_workers, context_reinject_bytes,
                            runtime_filesystem_mode)
 from .agent_tools import (AgentActionService, AgentIdentity, AgentToolError,
                           DispatchInactiveError, default_agent_tool_url)
-from .callbacks import CallbackService
+from .callbacks import CallbackService, channel_update_detail
 from .credentials import effective_credentials
 from .github import github_env
 from .documents import (document_resource_url, library_for,
@@ -175,7 +175,7 @@ Context version: {context_version}
 
 TURN_PROMPT = """\
 {resource_notice}{reply_hint}# This Turn's Trigger: {trigger_kind}
-# Trigger Message (JSON; your task brief is written by the sender)
+{callback_notice}# Trigger Message (JSON; your task brief is written by the sender)
 {trigger}
 """
 
@@ -184,9 +184,20 @@ MERGED_TURN_PROMPT = """\
 {resource_notice}{reply_hint}# This Turn's Trigger: {count} messages that arrived while you were busy, merged into this one turn
 Handle every message below in this turn and cover each of them in your single final reply; a later message may refine or supersede an earlier one.
 {trigger_kinds}
-# Trigger Messages (JSON, one message per line, oldest first; each task brief is written by its sender)
+{callback_notice}# Trigger Messages (JSON, one message per line, oldest first; each task brief is written by its sender)
 {triggers}
 """
+
+# 角色订阅了本频道新消息、而该消息本来就派发给该角色时,把命中的回调并入本轮输入
+MERGED_CALLBACKS_NOTICE = (
+    "# Callbacks Triggered and Merged Into This Turn\n"
+    "The following callback(s) you registered with `callback.create` were watching this "
+    "channel for new messages and were triggered by the message(s) below. They have "
+    "already fired and been merged into this turn (you will not get a separate callback "
+    "turn for them), so handle their notes together with the trigger message(s) in this "
+    "single turn:\n"
+    "{items}\n"
+)
 
 # 能调用 message.publish 的角色每轮都带:增量回合不重发公共上下文,长会话里
 # 「最终回复自动发布」这条规则离得太远,模型会养成先 publish 再回复的重复输出
@@ -249,6 +260,19 @@ def _compact_records(records: list[dict]) -> str:
     if not records:
         return "[]"
     return "[\n" + ",\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n]"
+
+
+def _merged_callbacks_notice(callbacks: Sequence[dict]) -> str:
+    """同频道新消息并入本轮的回调提示;没有时返回空串,不改普通轮次的提示词。"""
+    if not callbacks:
+        return ""
+    records = [{
+        "id": int(cb["id"]),
+        "trigger_message_id": int(cb["message_id"]),
+        "registered_at": cb["created_at"],
+        "note": cb["note"],
+    } for cb in callbacks]
+    return MERGED_CALLBACKS_NOTICE.format(items=_compact_records(records))
 
 RECOVERY_PROMPT = """\
 # Recent Conversation (JSON, one message per line)
@@ -580,7 +604,15 @@ class ChatEngine:
             self._write_channel_history(channel)
             root = root_id if root_id is not None else msg_id
             for role_id in dispatch_targets:
-                self._trigger(channel, role_id, msg_id, root, depth)
+                # 角色订阅了本频道新消息、而这条消息本来就派发给该角色时,把回调
+                # 直接并入本次运行,不再等轮询单独发回调消息再排队一次。
+                merge_channel_callbacks = (
+                    author_type in ("human", "agent", "automation")
+                    and not (author_type == "agent" and author == role_id))
+                self._trigger(
+                    channel, role_id, msg_id, root, depth,
+                    callback_source=((author, author_type, content)
+                                     if merge_channel_callbacks else None))
         return msg_id
 
     def _is_direct_human_dispatch(
@@ -603,11 +635,19 @@ class ChatEngine:
             origin = self._decoded_context(trigger).get("self_dispatch_origin")
             return (type(origin) is int
                     and self._is_direct_human_dispatch(origin, role_id))
-        return bool(
-            trigger
-            and trigger.get("author_type") in ("human", "automation")
-            and role_id in self._decoded_mentions(trigger)
-        )
+        if not (trigger
+                and trigger.get("author_type") in ("human", "automation")
+                and role_id in self._decoded_mentions(trigger)):
+            return False
+        # 角色订阅本频道新消息的回调若并入了这条人类/脚本消息,沿用原回调的
+        # 交回规则:只要有主控派发轮次登记的回调,结果仍须交回主控。
+        for callback in self.store.merged_chat_callbacks(
+                str(trigger["channel"]), role_id, [trigger_message_id]):
+            origin = int(callback.get("origin_trigger") or 0)
+            if not (0 < origin < trigger_message_id
+                    and self._is_direct_human_dispatch(origin, role_id)):
+                return False
+        return True
 
     def wait_idle(self) -> None:
         """等待当前所有聊天执行(含级联)结束,供 CLI 同步模式与测试使用。"""
@@ -930,7 +970,8 @@ class ChatEngine:
         return targets, normalized
 
     def _trigger(self, channel: Channel, role_id: str, msg_id: int,
-                 root_id: int, depth: int) -> None:
+                 root_id: int, depth: int, *,
+                 callback_source: Optional[tuple[str, str, str]] = None) -> None:
         role = self.store.get_role(channel.project_id or "", role_id)
         if role is not None and not role.enabled:
             self.store.add_message(
@@ -954,7 +995,37 @@ class ChatEngine:
                                    f"不再触发 @{role_id}。", [], msg_id, root_id, depth)
             self._write_channel_history(channel)
             return
+        if callback_source is not None:
+            self._absorb_channel_callbacks(
+                channel, role_id, run_id, msg_id, *callback_source)
         self._schedule(channel, role_id, run_id)
+
+    @staticmethod
+    def _merged_callbacks_status(role_id: str, callbacks: Sequence[dict]) -> str:
+        ids = "、".join(f"#{int(cb['id'])}" for cb in callbacks)
+        if len(callbacks) == 1:
+            note = " ".join(str(callbacks[0]["note"]).split())
+            note = note if len(note) <= 120 else note[:120] + "…"
+            return f"已合并 @{role_id} 登记的回调 {ids}（{note}），与本消息在同一轮处理"
+        return (f"已合并 @{role_id} 登记的 {len(callbacks)} 个回调"
+                f"（{ids}），与本消息在同一轮处理")
+
+    def _absorb_channel_callbacks(self, channel: Channel, role_id: str,
+                                  run_id: int, msg_id: int, author: str,
+                                  author_type: str, content: str) -> None:
+        """认领该角色在当前频道盯当前频道新消息的回调,并入本次运行。"""
+        detail = channel_update_detail(channel.id, author, author_type, content)
+        claimed = self.store.claim_channel_chat_callbacks(
+            channel.id, role_id, msg_id, f"{detail}，已合并进该消息的本轮处理")
+        if not claimed:
+            return
+        self.store.append_run_event(
+            run_id, "status", self._merged_callbacks_status(role_id, claimed))
+        for row in claimed:
+            self.store.audit(
+                "platform", "chat_callback_merged",
+                detail=f"channel={channel.id} role={role_id} "
+                       f"callback={row['id']} message={msg_id} run={run_id}")
 
     # ---- 执行位调度 ----
     def _schedule(self, channel: Channel, role_id: str, run_id: int) -> None:
@@ -1515,6 +1586,13 @@ class ChatEngine:
                 run_id, "running", backend_id=backend.id,
                 model=backend.model or "", effort=role.effort or ""):
             return
+        if merged_ids:
+            carried = self.store.merged_chat_callbacks(
+                channel.id, role_id, merged_ids)
+            if carried:
+                self.store.append_run_event(
+                    run_id, "status",
+                    self._merged_callbacks_status(role_id, carried))
         self.store.audit("platform", "chat_dispatch",
                          detail=f"channel={channel.id} role={role_id} "
                                 f"backend={backend.id} depth={depth} {trace}")
@@ -1936,9 +2014,12 @@ class ChatEngine:
                 seen = {}
             resource_notice = _change_notice(snapshot, seen)
         reply_hint = CONTROL_REPLY_HINT if is_orchestrator else ""
+        callback_notice = _merged_callbacks_notice(
+            self.store.merged_chat_callbacks(channel.id, role.id, trigger_ids))
         if len(trigger_records) > 1:
             turn_prompt = MERGED_TURN_PROMPT.format(
                 resource_notice=resource_notice, reply_hint=reply_hint,
+                callback_notice=callback_notice,
                 count=len(trigger_records),
                 trigger_kinds="\n".join(
                     f"- Message {record['id']}: " + _trigger_kind(
@@ -1949,6 +2030,7 @@ class ChatEngine:
             trigger_record = trigger_records[0] if trigger_records else {}
             turn_prompt = TURN_PROMPT.format(
                 resource_notice=resource_notice, reply_hint=reply_hint,
+                callback_notice=callback_notice,
                 trigger_kind=_trigger_kind(trigger_record, orchestrator_id,
                                            is_orchestrator, role.id),
                 trigger=json.dumps(trigger_record, ensure_ascii=False))

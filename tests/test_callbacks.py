@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -15,7 +16,8 @@ from missioncrew.collab.webhooks import (delete_webhook_source, record_delivery,
                                          save_webhook_source, webhook_event)
 from missioncrew.collab.agent_tools import AgentToolError
 from missioncrew.collab.chat import ChatEngine
-from missioncrew.core.models import Channel, Task
+from missioncrew.core.models import Channel, RunResult, Task
+from missioncrew.runtime import runtime_manager
 
 
 @pytest.fixture
@@ -501,3 +503,271 @@ def test_event_callback_fires_when_its_source_is_deleted(chat, seeded):
     chat.wait_idle()
     [fired] = _callback_messages(seeded)
     assert "所盯的 webhook 来源 gh 已删除" in fired["content"]
+
+
+# ---- 盯当前频道新消息且该消息本就派发给该角色:直接合并进那一轮,不再排队 ----
+
+def _capture_turns(monkeypatch):
+    """拦截 runtime_manager.start,记录每轮传入的 ExecutionConfig。"""
+    turns = []
+
+    def start(config):
+        turns.append(config)
+        return RunResult(True, "ok", output="已按要求完成")
+
+    monkeypatch.setattr(runtime_manager, "start", start)
+    return turns
+
+
+def test_same_channel_watch_merges_when_message_already_dispatches_owner(
+        chat, seeded, monkeypatch):
+    turns = _capture_turns(monkeypatch)
+    identity, run_id, _config = _start_run(seeded, chat, "dev")
+    first_cb = _call(chat, identity, "callback.create",
+                     {"note": "收到确认后合并 PR #42", "channel": "general"})["callback"]
+    second_cb = _call(chat, identity, "callback.create",
+                      {"note": "同时更新发布说明", "channel": "general",
+                       "delay_seconds": 300})["callback"]
+    unrelated_timer = _call(chat, identity, "callback.create",
+                            {"note": "5 分钟后巡检监控", "delay_seconds": 300})["callback"]
+    _finish(seeded, run_id)
+
+    msg_id = chat.post("general", "human", "@[dev] 确认用方案 B")
+    chat.wait_idle()
+
+    # 只运行一轮,不另发回调消息也不再排队
+    assert len(turns) == 1
+    assert turns[0].role_id == "dev" and turns[0].trigger_message_id == msg_id
+    assert _callback_messages(seeded) == []
+
+    # 两个同频道回调已合并并结束,无关的纯定时回调仍等待
+    for cb in (first_cb, second_cb):
+        row = seeded.get_chat_callback(cb["id"])
+        assert row["status"] == "fired" and row["message_id"] == msg_id
+        assert "已合并进该消息的本轮处理" in row["reason"]
+    assert seeded.get_chat_callback(unrelated_timer["id"])["status"] == "pending"
+
+    # 本轮输入同时带上回调备注与原触发消息(原触发消息 JSON 仍保持在末尾可解析)
+    prompt = turns[0].turn_prompt
+    assert "# Callbacks Triggered and Merged Into This Turn" in prompt
+    assert "收到确认后合并 PR #42" in prompt and "同时更新发布说明" in prompt
+    trigger_json = prompt.split(
+        "# Trigger Message (JSON; your task brief is written by the sender)\n", 1)[1].strip()
+    assert json.loads(trigger_json)["id"] == msg_id
+
+    # 运行过程事件和审计都记录了合并
+    [run] = seeded.chat_runs_for_trigger(msg_id)
+    assert any("已合并 @dev 登记的 2 个回调" in event["content"]
+               for event in seeded.run_events(run["id"]))
+    assert any(entry["action"] == "chat_callback_merged"
+               for entry in seeded.list_audit(limit=20))
+
+    # 后续轮询(甚至过了带截止时间的那个回调的 deadline)也不会再触发已合并的回调
+    chat.callbacks.tick(now=time.time() + 301)
+    chat.wait_idle()
+    [fired] = _callback_messages(seeded)
+    assert f"回调 #{unrelated_timer['id']} 已触发" in fired["content"]
+    assert len(turns) == 2
+
+
+def test_same_channel_watch_merges_for_orchestrator_on_default_and_executor_reply(
+        chat, seeded, monkeypatch):
+    turns = _capture_turns(monkeypatch)
+    # 场景 1:主控盯本频道,人类未点名(默认交给主控)
+    lead, lead_run, _config = _start_run(seeded, chat, "lead")
+    cb1 = _call(chat, lead, "callback.create",
+                {"note": "人类回复后继续推进", "channel": "general"})["callback"]
+    _finish(seeded, lead_run)
+
+    human_msg = chat.post("general", "human", "可以继续推进了")
+    chat.wait_idle()
+    assert len(turns) == 1 and turns[0].role_id == "lead"
+    assert "人类回复后继续推进" in turns[0].turn_prompt
+    assert seeded.get_chat_callback(cb1["id"])["status"] == "fired"
+    assert seeded.get_chat_callback(cb1["id"])["message_id"] == human_msg
+    chat.callbacks.tick()
+    assert _callback_messages(seeded) == []
+
+    # 场景 2:主控盯本频道并设了超时,执行角色回报(自动交回主控)直接合并
+    lead, lead_run, _config = _start_run(seeded, chat, "lead")
+    cb2 = _call(chat, lead, "callback.create",
+                {"note": "dev 回报后整理发布清单", "channel": "general",
+                 "delay_seconds": 600})["callback"]
+    _finish(seeded, lead_run)
+
+    lead_dispatch = seeded.add_message("general", "lead", "agent", "@dev 请修复", ["dev"])
+    dev_reply = chat.post("general", "dev", "已修好并跑过测试", author_type="agent",
+                          reply_to=lead_dispatch, root_id=lead_dispatch, depth=1)
+    chat.wait_idle()
+    assert len(turns) == 2 and turns[1].role_id == "lead"
+    assert turns[1].trigger_message_id == dev_reply
+    assert "dev 回报后整理发布清单" in turns[1].turn_prompt
+    assert seeded.get_chat_callback(cb2["id"])["status"] == "fired"
+    assert seeded.get_chat_callback(cb2["id"])["message_id"] == dev_reply
+    chat.callbacks.tick(now=time.time() + 601)
+    assert _callback_messages(seeded) == []
+
+
+def test_same_channel_watch_keeps_firing_for_other_role_other_channel_or_self_post(
+        chat, seeded, monkeypatch):
+    turns = _capture_turns(monkeypatch)
+    ops = _add_channel(seeded, "ops")
+
+    # 1) 同频道新消息派给别的角色(reviewer),dev 没被派发 -> 回调照常单独触发
+    dev, dev_run, _config = _start_run(seeded, chat, "dev")
+    cb_other_role = _call(chat, dev, "callback.create",
+                          {"note": "有人发言就看看", "channel": "general"})["callback"]
+    # 2) 在 general 盯另一个频道 ops,即使 ops 的消息派给了 dev,general 的回调也不能吞掉
+    cb_other_chan = _call(chat, dev, "callback.create",
+                          {"note": "ops 有动静后回 general 汇报", "channel": "ops"})["callback"]
+    _finish(seeded, dev_run)
+
+    # 自己从另一个频道发给自己的消息不算更新,不消耗 cb_other_role
+    ops_trigger = seeded.add_message(ops.id, "human", "human", "@dev 开始", ["dev"])
+    ops_run = seeded.add_chat_run(ops.id, "dev", ops_trigger, ops_trigger, 0)
+    seeded.update_chat_run(ops_run, "running", backend_id="std-1")
+    chat.post("general", "dev", "@dev 我自己发一条", author_type="agent",
+              mention_spans=[{"role_id": "dev", "start": 0, "end": 4}],
+              origin_run_id=ops_run)
+    chat.wait_idle()
+    _finish(seeded, ops_run)
+    assert seeded.get_chat_callback(cb_other_role["id"])["status"] == "pending"
+    assert "# Callbacks Triggered and Merged" not in turns[-1].turn_prompt
+
+    # 发给 reviewer 的消息:不合并 dev 的回调
+    chat.post("general", "human", "@[reviewer] 请评审")
+    chat.wait_idle()
+    assert seeded.get_chat_callback(cb_other_role["id"])["status"] == "pending"
+
+    # ops 频道里直接点名 dev:只跑 ops::dev,general 里盯 ops 的回调照常等待并在 general 触发
+    chat.post(ops.id, "human", "@[dev] 查一下 ops 日志")
+    chat.wait_idle()
+    assert seeded.get_chat_callback(cb_other_chan["id"])["status"] == "pending"
+
+    chat.callbacks.tick()
+    chat.wait_idle()
+    assert seeded.get_chat_callback(cb_other_role["id"])["status"] == "fired"
+    assert seeded.get_chat_callback(cb_other_chan["id"])["status"] == "fired"
+    assert len(_callback_messages(seeded)) == 2
+
+
+def test_merged_channel_callback_preserves_orchestrator_handback_rule(
+        chat, seeded, monkeypatch):
+    turns = _capture_turns(monkeypatch)
+    # 主控派发的轮次里登记回调;之后人类直接点名 dev 触发合并 -> 结果仍须交回主控
+    dev, dev_run, _config = _start_run(
+        seeded, chat, "dev", author_type="agent", author="lead")
+    _call(chat, dev, "callback.create",
+          {"note": "拿到确认后部署并回报主控", "channel": "general"})
+    _finish(seeded, dev_run)
+
+    chat.post("general", "human", "@[dev] 确认用方案 B")
+    chat.wait_idle()
+    assert [turn.role_id for turn in turns] == ["dev", "lead"]
+    assert _callback_messages(seeded) == []
+
+    # 对照:人类直接点名轮次里登记的回调,合并进另一条人类直接点名 -> 结果留在频道不触发主控
+    turns.clear()
+    dev, dev_run, _config = _start_run(
+        seeded, chat, "dev", author_type="human", author="human")
+    _call(chat, dev, "callback.create",
+          {"note": "确认后直接改完", "channel": "general"})
+    _finish(seeded, dev_run)
+
+    chat.post("general", "human", "@[dev] 好的改吧")
+    chat.wait_idle()
+    assert [turn.role_id for turn in turns] == ["dev"]
+
+
+def test_merged_channel_callback_survives_queued_run_merge_and_role_isolation(
+        seeded, monkeypatch):
+    chat = ChatEngine(seeded, max_workers=4)
+    try:
+        started = threading.Event()
+        release = threading.Event()
+        turns = []
+
+        def start(config):
+            turns.append(config)
+            if len(turns) == 1 and config.role_id == "dev":
+                started.set()
+                assert release.wait(5)
+            return RunResult(True, "ok", output="完成")
+
+        monkeypatch.setattr(runtime_manager, "start", start)
+
+        # 先登记回调(此时还没跑第一轮),再让 dev 忙起来
+        dev_id, setup_run, _config = _start_run(seeded, chat, "dev")
+        cb = _call(chat, dev_id, "callback.create",
+                   {"note": "收到确认后继续发布", "channel": "general"})["callback"]
+        _finish(seeded, setup_run)
+
+        # 第一条消息触发 dev 并占住执行位,同时吸收 cb
+        m1 = chat.post("general", "human", "@[dev] 第一条确认")
+        assert started.wait(5)
+        assert seeded.get_chat_callback(cb["id"])["status"] == "fired"
+        assert seeded.get_chat_callback(cb["id"])["message_id"] == m1
+
+        # 忙碌期间再登记一个同频道回调,紧接着两条人类消息排队并被合并成一轮
+        [running_dev] = seeded.chat_runs_for_trigger(m1)
+        token = open(turns[0].env["MISSIONCREW_AGENT_TOKEN_FILE"],
+                     encoding="utf-8").read().strip()
+        live_identity = chat.agent_tools.authenticate(token)
+        cb2 = _call(chat, live_identity, "callback.create",
+                    {"note": "下一条消息到了就收尾", "channel": "general"})["callback"]
+
+        m2 = chat.post("general", "human", "@[dev] 第二条消息")
+        m3 = chat.post("general", "human", "@[dev] 第三条补充")
+        # 轮询在第一轮还没结束时跑一次:cb2 已被 m2 吸收,不会再排队出第四轮
+        chat.callbacks.tick()
+        assert _callback_messages(seeded) == []
+
+        release.set()
+        chat.wait_idle()
+        assert len(turns) == 2
+        assert "下一条消息到了就收尾" in turns[1].turn_prompt
+        assert "# Trigger Messages (" in turns[1].turn_prompt
+        # m3 作为承接运行实际执行,过程事件里也记录了从 m2 带过来的回调
+        [carrier] = seeded.chat_runs_for_trigger(m3)
+        assert any(f"#{cb2['id']}" in event["content"]
+                   for event in seeded.run_events(carrier["id"]))
+
+        # 同消息派发多个角色:每个角色只看到自己的回调,不泄漏给其他角色
+        turns.clear()
+        dev_id, dev_setup, _config = _start_run(seeded, chat, "dev")
+        _call(chat, dev_id, "callback.create",
+              {"note": "仅 dev 可见的备注", "channel": "general"})
+        _finish(seeded, dev_setup)
+
+        chat.post("general", "lead", "@dev @reviewer 一起处理", author_type="agent",
+                  mention_spans=[{"role_id": "dev", "start": 0, "end": 4},
+                                 {"role_id": "reviewer", "start": 5, "end": 14}])
+        chat.wait_idle()
+        by_role = {turn.role_id: turn.turn_prompt for turn in turns}
+        assert "仅 dev 可见的备注" in by_role["dev"]
+        assert "仅 dev 可见的备注" not in by_role["reviewer"]
+    finally:
+        chat.shutdown()
+
+
+def test_merged_channel_callback_not_consumed_when_chain_budget_exhausted(
+        chat, seeded, monkeypatch):
+    _capture_turns(monkeypatch)
+    project = seeded.get_project("webshop")
+    project.max_chain_runs = 1
+    seeded.put_project(project)
+
+    dev, dev_run, _config = _start_run(seeded, chat, "dev")
+    cb = _call(chat, dev, "callback.create",
+               {"note": "等后续消息", "channel": "general"})["callback"]
+    _finish(seeded, dev_run)
+
+    # root 协作链已用完唯一额度:新消息不会启动 dev,也不应提前消耗回调
+    root = seeded.add_message("general", "human", "human", "根消息", [])
+    existing = seeded.add_chat_run("general", "lead", root, root, 0)
+    seeded.update_chat_run(existing, "done")
+    chat.post("general", "lead", "@dev 继续", author_type="agent",
+              reply_to=root, root_id=root, depth=1,
+              mention_spans=[{"role_id": "dev", "start": 0, "end": 4}])
+    chat.wait_idle()
+    assert seeded.get_chat_callback(cb["id"])["status"] == "pending"

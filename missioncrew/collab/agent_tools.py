@@ -636,7 +636,9 @@ ACTION_DEFINITIONS = {
             "delay_seconds": "seconds from now, at least 30 and at most 30 days",
             "at": "absolute time in ISO 8601 with a time zone, e.g. 2026-11-09T07:22:00Z",
             "channel": ("short id of a project channel to watch; a new message there from a "
-                        "human, a role other than you, or an automation script fires it"),
+                        "human, a role other than you, or an automation script fires it (when "
+                        "watching the current channel and that message already dispatches you, "
+                        "the callback is merged into that turn instead of queueing a second run)"),
             "task": ("id of a project Task to watch; any change of its title, summary, body, "
                      "labels/status, channels, link, archive state or a new brief fires it; "
                      "your own changes through this tool do not"),

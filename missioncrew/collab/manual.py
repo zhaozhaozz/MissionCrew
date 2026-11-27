@@ -512,7 +512,9 @@ An orchestrator's turn:
 - Watch at most one channel, Task or webhook source; adding a time makes it a deadline, so
   whichever happens first fires it. A channel or Task watch without a time expires after 7
   days. Your own messages and your own Task changes through this tool never fire your
-  callbacks.
+  callbacks. When watching the current channel and a new message is already dispatched to you,
+  the callback is merged into that turn (with your note included) instead of queueing a second
+  run.
 - Waiting for an external event: pass `webhook_source` (the id of a global webhook source;
   it can be an external webhook or a GitHub polling source) and narrow it with `event`,
   `action` and `repository`. On a GitHub polling source the platform starts polling the
