@@ -95,6 +95,29 @@ def test_fetch_latest_trae_empty_when_check_fails(monkeypatch):
     assert adapters.fetch_latest_version("trae") == ""
 
 
+def test_fetch_latest_grok_parses_update_check_json(monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs["timeout"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+            "currentVersion": "1.0.92", "latestVersion": "1.0.95",
+            "updateAvailable": True, "error": None,
+        }), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert adapters.fetch_latest_version("grok_build") == "1.0.95"
+    assert calls == [(["grok", "update", "--check", "--json"], 8)]
+
+    def run_error(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+            "latestVersion": "1.0.95", "error": "network error",
+        }), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_error)
+    assert adapters.fetch_latest_version("grok_build") == ""
+
+
 def test_fetch_latest_kimi_uses_current_npm_package(monkeypatch):
     def urlopen(url, timeout):
         assert url == "https://registry.npmjs.org/%40moonshot-ai%2Fkimi-code/latest"

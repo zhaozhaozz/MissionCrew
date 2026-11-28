@@ -88,6 +88,28 @@ def discover_models(backend, timeout: int = 25):
         backend, timeout, parse_efforts=parse_model_efforts)
 
 
+def latest_version(timeout: int = 8) -> str:
+    """`grok update --check --json` 查询当前渠道最新版本号(只查不装)。"""
+    import json
+    import subprocess
+    from ..base import host_isolated_environ
+    try:
+        proc = subprocess.run(
+            ["grok", "update", "--check", "--json"],
+            capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL, env=host_isolated_environ(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return ""
+    if not isinstance(data, dict) or data.get("error"):
+        return ""
+    return str(data.get("latestVersion") or "").strip()
+
+
 def private_dirs() -> list[str]:
     """Grok CLI 的用户级配置目录。"""
     from pathlib import Path
@@ -112,6 +134,7 @@ SPEC = CliSpec(
     # 实测落到 high),不像 codex 那样报错,不要指望错误回流
     efforts=("low", "medium", "high", "xhigh"),
     update={"self_update": ["grok", "update"]},
+    latest_version=latest_version,
     # session/load 带 noReplay:恢复会话时不回放历史,避免把旧输出当本轮
     load_session_meta={"noReplay": True},
     discover_models=discover_models,

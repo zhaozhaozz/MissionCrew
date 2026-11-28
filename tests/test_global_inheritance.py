@@ -402,8 +402,9 @@ def test_global_settings_ui_exposes_inheritance_and_global_resources(seeded):
         assert marker in html
     assert "renderGlobalGuidelinesTable" in settings_js
     assert "renderGlobalSkillsTable" in settings_js
-    assert "updateSupportCell" in settings_js
-    assert "更新能力" in settings_js
+    assert "updateInfoIcon" in settings_js
+    assert "<th>更新能力</th>" not in settings_js
+    assert "runtime-update-tip" in settings_js
     assert "runtime-update-cmd" in settings_js
     assert "openGlobalGuidelineEditor" in configs_js
     assert "openGlobalSkillEditor" in configs_js
