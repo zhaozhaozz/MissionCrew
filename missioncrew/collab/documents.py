@@ -10,7 +10,7 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from ..core.config import projects_dir
+from ..core.config import global_dir, projects_dir
 from .resource_urls import missioncrew_resource_url
 
 _PROJECT_ID_RE = re.compile(r"[\w-]+")
@@ -105,24 +105,29 @@ class VersionedFileLibrary:
     """
 
     def __init__(self, project_id: str, directory_name: str,
-                 history_name: str, label: str):
-        if not _PROJECT_ID_RE.fullmatch(project_id):
-            raise ValueError("项目 id 只能包含字母、数字、下划线、连字符")
-        project_root = projects_dir() / project_id
-        self.root = project_root / directory_name
-        self.repo = project_root / history_name
+                 history_name: str, label: str, *, root_dir: Path | None = None):
+        if root_dir is None:
+            if not _PROJECT_ID_RE.fullmatch(project_id):
+                raise ValueError("项目 id 只能包含字母、数字、下划线、连字符")
+            base_root = projects_dir() / project_id
+            lock_key = project_id
+        else:
+            base_root = root_dir
+            lock_key = f"root:{base_root.resolve()}"
+        self.root = base_root / directory_name
+        self.repo = base_root / history_name
         self.label = label
-        self._lock = _project_lock(project_id)
+        self._lock = _project_lock(lock_key)
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
             if not self.repo.exists():
-                project_root.mkdir(parents=True, exist_ok=True)
+                base_root.mkdir(parents=True, exist_ok=True)
                 subprocess.run(
                     ["git", "init", "--bare", "--quiet", str(self.repo)],
                     check=True, capture_output=True, text=True,
                 )
                 self.commit_changes(
-                    "platform", f"Initialize project {label} library", allow_empty=True)
+                    "platform", f"Initialize {label} library", allow_empty=True)
 
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = ["git", f"--git-dir={self.repo}", f"--work-tree={self.root}", *args]
@@ -402,12 +407,22 @@ class GuidelineLibrary(VersionedFileLibrary):
         super().__init__(project_id, "guidelines", "guideline-history.git", "准则")
 
 
+class GlobalGuidelineLibrary(VersionedFileLibrary):
+    def __init__(self):
+        super().__init__("", "guidelines", "guideline-history.git", "全局准则",
+                         root_dir=global_dir())
+
+
 def library_for(project_id: str) -> DocumentLibrary:
     return DocumentLibrary(project_id)
 
 
 def guideline_library_for(project_id: str) -> GuidelineLibrary:
     return GuidelineLibrary(project_id)
+
+
+def global_guideline_library() -> GlobalGuidelineLibrary:
+    return GlobalGuidelineLibrary()
 
 
 def archive_library(project_id: str) -> str:

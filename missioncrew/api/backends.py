@@ -50,7 +50,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         registered = {b.id: b for b in store.list_backends()}
         project_names = {p.id: p.name for p in store.list_projects()}
         role_users: dict[str, list[dict]] = {}
-        for role in store.list_roles():
+        for role in store.list_project_roles():
             if not role.runtime_id:
                 continue
             role_users.setdefault(role.runtime_id, []).append({
@@ -67,7 +67,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 "id": role.id,
                 "name": role.name,
                 "project_id": "",
-                "project_name": "全局角色模板",
+                "project_name": "全局角色",
                 "model": role.model,
                 "template": True,
             })
@@ -311,12 +311,12 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         backend = store.get_backend(backend_id)
         if backend is None:
             raise HTTPException(404, "后端不存在")
-        users = [r for r in store.list_roles() if r.runtime_id == backend_id]
+        users = [r for r in store.list_project_roles() if r.runtime_id == backend_id]
         templates = [r for r in store.list_role_templates() if r.runtime_id == backend_id]
         if users or templates:
             names = ", ".join([
                 *(f"{r.project_id}/@{r.id}" for r in users),
-                *(f"全局角色模板/@{r.id}" for r in templates),
+                *(f"全局角色/@{r.id}" for r in templates),
             ])
             raise HTTPException(409, f"runtime 仍被角色使用,请先修改角色: {names}")
         runtime_manager.stop(backend)

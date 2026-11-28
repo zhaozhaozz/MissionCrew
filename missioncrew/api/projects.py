@@ -27,16 +27,16 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         existing = store.get_project(body.id)
         data = body.model_dump()
         is_new = existing is None
-        new_roles = None
+        global_roles = None
         if is_new:
             try:
-                new_roles = seed_mod.project_roles_from_templates(store, body.id)
+                global_roles = seed_mod.validate_global_roles(store)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc))
-        # None = 保留现值(新项目取模板首项);空字符串 = 无主控模式
+        # None = 保留现值(新项目取全局角色首项);空字符串 = 无主控模式
         if body.orchestrator_role_id is None:
             orchestrator = (existing.orchestrator_role_id if existing
-                            else new_roles[0].id)
+                            else global_roles[0].id)
         else:
             orchestrator = body.orchestrator_role_id.strip()
         orchestrator_role = None
@@ -48,9 +48,9 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 raise HTTPException(400, f"主控角色已停用，请先启用: @{orchestrator}")
         if orchestrator and is_new:
             orchestrator_role = next(
-                (role for role in new_roles if role.id == orchestrator), None)
+                (role for role in global_roles if role.id == orchestrator), None)
             if orchestrator_role is None:
-                raise HTTPException(400, f"主控角色不属于全局角色模板: @{orchestrator}")
+                raise HTTPException(400, f"主控角色不属于全局角色: @{orchestrator}")
         if orchestrator_role is not None and orchestrator_role.manual_only:
             raise HTTPException(
                 400, f"仅人工点名的角色不能作为主控: @{orchestrator}")
@@ -132,11 +132,11 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         if body.guidelines is not None:
             replace_guideline_library(project, actor="human")
         store.put_project(project)
-        write_guideline_context(project)
+        write_guideline_context(project, store=store)
         materialize_project_skills(project, overwrite=body.skills is not None)
         sync_project_skill_library(store, project)
-        if is_new:  # 新项目复制当前全局角色模板并获得自己的 general 频道
-            seed_mod.init_project(store, project.id, new_roles)
+        if is_new:  # 新项目直接继承全局角色并获得自己的 general 频道
+            seed_mod.init_project(store, project.id)
             library_for(project.id)
         store.audit("human", "project_saved", detail=f"project={project.id} new={is_new}")
         return project.to_dict()

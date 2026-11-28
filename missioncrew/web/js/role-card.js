@@ -40,6 +40,8 @@ function roleCardHtml(role) {
       <b>@${esc(role.id)}</b>
       ${role.name ? `<span class="role-hover-card-name">${esc(role.name)}</span>` : ""}
       ${isOrchestrator ? `<span class="pill" style="color:var(--warn);border-color:var(--warn)">主控</span>` : ""}
+      ${role.inherited ? `<span class="pill role-inherit-pill">继承全局</span>` : ""}
+      ${role.overridden ? `<span class="pill role-override-pill">已覆盖全局</span>` : ""}
       ${role.usage_linkage_enabled ? `<span class="pill">用量联动</span>` : ""}
       ${role.manual_only ? `<span class="pill" title="只有人类能 @ 它,其他 Agent 看不到">仅人工</span>` : ""}
       ${roleConcurrencyPill(role)}

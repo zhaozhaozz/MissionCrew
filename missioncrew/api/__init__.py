@@ -17,6 +17,8 @@ from . import (agent_tools, automations, backends, boards, chat, credentials,
                documents, github, guidelines, projects, recycle_bin, resources, roles,
                spa, system, tasks, uploads, webhook_sources)
 from ..collab.credentials import refresh_credential_contexts
+from ..collab.guidelines import refresh_all_guideline_contexts
+from ..collab.skills import refresh_all_skill_contexts
 from .context import ApiContext
 
 
@@ -38,6 +40,8 @@ def create_app(webhook_host: Optional[str] = None,
         # 凭据目录与 gh 配置按库里的环境重写一遍:升级迁移(单值凭据改成环境)改的是库,
         # 各项目目录里还是旧文件,不等到下一次派发才更新
         refresh_credential_contexts(ctx.store, "")
+        refresh_all_guideline_contexts(ctx.store)
+        refresh_all_skill_contexts(ctx.store)
         ctx.role_usage_linkage.start()
         ctx.automation_scheduler.start()
         ctx.github_poller.start()

@@ -110,7 +110,7 @@ Main APIs:
 
 ### Guidelines
 
-Guidelines use the same versioned file store as project documents: `projects/<project>/guidelines/` is an ordinary Markdown worktree, and the sibling `guideline-history.git` bare Git repository keeps the complete history. The Markdown worktree is the content source of truth; the guideline data in the project configuration is an index cache kept for compatibility with the existing project model and for fast assembly, and it is re-parsed and refreshed from the Markdown at startup and on read; the enabled state is not part of the Markdown content version. The file header uses only `name` and `description`, consistent with the backend:
+Guidelines come in two layers — **global guidelines** and **project guidelines** — using an inherit-override model on top of the same versioned file store as project documents: global guidelines live in `global/guidelines/` (with history in `global/guideline-history.git`), and project guidelines live in `projects/<project>/guidelines/` (with history in `projects/<project>/guideline-history.git`). The Markdown worktree is the content source of truth; the guideline records in the database and project configuration are an index cache kept for model compatibility and fast assembly, re-parsed and refreshed from Markdown at startup and on read; the enabled state is not part of the Markdown content version. The file header uses only `name` and `description`, consistent with the backend:
 
 ```markdown
 ---
@@ -121,33 +121,33 @@ description: Run an independent review after changing business code or interface
 # Code review guideline
 ```
 
-Edits and renames each create a Git revision; restoring an old version writes one more new revision and does not rewrite the old history. Enabled guidelines are materialized into the agent harness at `.missioncrew/guidelines/<name>.md`. The shared context only provides `description`, the content version, the internal on-demand read path, and the Web URL; the agent reads the full text when it judges the guideline relevant. Guideline URLs use `name`, not absolute file system paths.
+Every project inherits global guidelines by default: editing, adding, or toggling a global guideline reflects live in every project that has not overridden it. A project can disable an inherited global guideline locally without breaking inheritance (through the `/enabled` endpoint); saving a guideline with the same name in a project turns it into a project override that stops following global changes, and calling `/reset` ("恢复继承全局" / Reset to inherit global) moves the project override into the project recycle bin and resumes following global updates. An inherited global guideline cannot be deleted directly from project scope.
+
+Edits and renames each create a Git revision; restoring an old version writes one more new revision and does not rewrite the old history. Enabled guidelines (the effective merged set of global guidelines and project overrides) are materialized into the agent harness at `.missioncrew/guidelines/<name>.md`. The shared context only provides `description`, the content version, the internal on-demand read path, and the Web URL; the agent reads the full text when it judges the guideline relevant. Guideline URLs use `name`, not absolute file system paths.
 
 Main APIs:
 
-- `GET /api/projects/<project>/guidelines`
-- `POST /api/projects/<project>/guidelines`
-- `GET /api/projects/<project>/guidelines/<name>/history`
-- `GET /api/projects/<project>/guidelines/<name>/history/<revision>`
-- `POST /api/projects/<project>/guidelines/<name>/restore`
-- `DELETE /api/projects/<project>/guidelines/<name>`
+- Project scope: `GET /api/projects/<project>/guidelines`, `GET /api/projects/<project>/guidelines/<name>`, `POST /api/projects/<project>/guidelines`, `POST /api/projects/<project>/guidelines/<name>/enabled`, `POST /api/projects/<project>/guidelines/<name>/reset`, `GET /api/projects/<project>/guidelines/<name>/history[/<revision>]`, `POST /api/projects/<project>/guidelines/<name>/compare`, `POST /api/projects/<project>/guidelines/<name>/restore`, `DELETE /api/projects/<project>/guidelines/<name>`
+- Global scope: `GET /api/global/guidelines`, `GET /api/global/guidelines/<name>`, `POST /api/global/guidelines`, `POST /api/global/guidelines/<name>/enabled`, `GET /api/global/guidelines/<name>/history[/<revision>]`, `POST /api/global/guidelines/<name>/compare`, `POST /api/global/guidelines/<name>/restore`, `DELETE /api/global/guidelines/<name>`
 
 ### Skills
 
-The source of truth for skills is the project-managed skill directory; each skill contains at least `SKILL.md` and can contain files such as `scripts/`, `references/`, and `assets/`. The sibling `skill-history.git` bare Git repository keeps the complete directory history, including the files' executable permissions; the enabled state is not part of the content version. A project supports ZIP upload, local directory import, and direct copying into the project's skill drop directory; for the complete format, history behavior, and import boundaries, see [Project skills as complete directories](skills.md).
+Skills likewise come in two layers — **global skills** (`global/skills/` + `global/skill-history.git`) and **project skills** (`projects/<project>/skills/` + `projects/<project>/skill-history.git`) — using the same inherit-override model. Each skill contains at least `SKILL.md` and can contain files such as `scripts/`, `references/`, and `assets/`. The sibling bare Git repository keeps the complete directory history, including executable permissions; the enabled state is not part of the content version. Both global and project layers support ZIP upload, local directory import, and direct copying into the drop directory; for the complete format, inherit-override rules, history behavior, and import boundaries, see [Project and global skills as complete directories](skills.md).
 
-Enabled skills are mapped into the agent harness at `.missioncrew/skills/<skill-id>/`. The skill root URL opens `SKILL.md`, and appending a relative path opens a file inside the skill directly. This URL is only for reading on the Web; when an agent runs scripts or reads reference material, it still uses the authorized real directory in the harness.
+Enabled skills (the effective merged set of global skills and project overrides) are mapped into the agent harness at `.missioncrew/skills/<skill-id>/`. The skill root URL opens `SKILL.md`, and appending a relative path opens a file inside the skill directly. This URL is only for reading on the Web; when an agent runs scripts or reads reference material, it still uses the authorized real directory in the harness.
 
 Main APIs:
 
-- `GET /api/projects/<project>/skills`
-- `GET /api/projects/<project>/skills/library`
-- `POST /api/projects/<project>/skills`
-- `GET /api/projects/<project>/skills/<skill-id>/history`
-- `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`
-- `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`
-- `POST /api/projects/<project>/skills/<skill-id>/compare`
-- `POST /api/projects/<project>/skills/<skill-id>/restore`
+- Project scope: `GET /api/projects/<project>/skills`, `GET /api/projects/<project>/skills/library`, `POST /api/projects/<project>/skills`, `POST /api/projects/<project>/skills/<skill-id>/enabled`, `POST /api/projects/<project>/skills/<skill-id>/reset`, `GET /api/projects/<project>/skills/<skill-id>/history[/<revision>]`, `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`, `POST /api/projects/<project>/skills/<skill-id>/compare`, `POST /api/projects/<project>/skills/<skill-id>/restore`
+- Global scope: `GET /api/global/skills`, `GET /api/global/skills/library`, `POST /api/global/skills`, `POST /api/global/skills/<skill-id>/enabled`, `GET /api/global/skills/<skill-id>/history[/<revision>]`, `GET /api/global/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`, `POST /api/global/skills/<skill-id>/compare`, `POST /api/global/skills/<skill-id>/restore`, `POST /api/global/skills/import-zip`, `POST /api/global/skills/import-folder`, `POST /api/global/skills/rescan`, `DELETE /api/global/skills/<skill-id>`
+
+### Inherit-override model for global settings
+
+Global roles, global guidelines, global skills, and global credential environments all follow the **inherit-override** model:
+
+- **Global roles** (`/api/role-templates`): Every project inherits the global role list by default, with the first role serving as the default orchestrator for new projects. Editing, adding, or deleting a global role takes effect live in every project still inheriting it (deleting a global role or enabling `manual_only` is refused while any project inherits it as its orchestrator). Toggling a role's enabled switch or reordering roles inside a project is stored in the project's inheritance state and does not break config inheritance; once a project saves edits to an inherited role, that role becomes a project override and stops following global updates until `POST /api/roles/<role-id>/reset` ("恢复继承全局" / Reset to inherit global) discards the override.
+- **Global guidelines and global skills**: Same model — global changes sync live into the workspaces and shared contexts of every inheriting project; a project can disable an item locally without breaking inheritance, or override it by name/id and reset back to global inheritance at any time.
+- **Global credential environments**: Creating a project environment with the same name replaces the global environment as a whole; deleting the project environment falls back to the global one.
 
 ### Project documents
 
@@ -177,7 +177,7 @@ After deletion, documents, guidelines, complete skill packages, custom dashboard
 
 The recycle bin page is a single project-level view that can be filtered by resource type. Each item shows its original name, stable identifier, deletion time, operator, and size. A restore rebuilds the resource's source of truth and syncs the Project index and the guideline/skill live views (restoring a channel also restores its messages, run records, and exclusive files); the recycled item is removed only after the whole chain completes. If the original path or ID is already taken by a new resource, the restore returns `409`, and both the existing resource and the recycled item remain unchanged. Permanently deleting a single item and emptying the recycle bin cannot be undone, and the Web asks for confirmation first.
 
-Permanently deleting a recycled channel removes all of its messages, run and event records, uploaded attachments, page-context snapshots, role workspaces, and its exclusive platform-managed default working directory, and reclaims SQLite space; external working directories bound to the channel (such as project code repositories) and shared project directories are never deleted. Documents, guidelines, and skills keep their version history in separate bare Git repositories, so permanently deleting their recycle bin items only removes the recycle bin copy while preserving Git history. The built-in task board, the project itself, global runtimes, and global role templates do not go into the project recycle bin.
+Permanently deleting a recycled channel removes all of its messages, run and event records, uploaded attachments, page-context snapshots, role workspaces, and its exclusive platform-managed default working directory, and reclaims SQLite space; external working directories bound to the channel (such as project code repositories) and shared project directories are never deleted. Documents, guidelines, and skills keep their version history in separate bare Git repositories, so permanently deleting their recycle bin items only removes the recycle bin copy while preserving Git history. The built-in task board, the project itself, global runtimes, and global roles, global guidelines, and global skills themselves do not go into the project recycle bin (a project's override copy of a global guideline or skill does go into the project recycle bin when deleted or reset to inherit global).
 
 Main APIs:
 

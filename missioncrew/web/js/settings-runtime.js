@@ -3,6 +3,9 @@
 async function renderGlobalSettings() {
   await ensureTraits();
   renderGlobalRoleTable();
+  renderGlobalGuidelinesTable();
+  renderGlobalSkillsTable();
+  void loadGlobalSkillLibraryInfo();
   await renderBackendTable();
   await renderModelProviders();
   await renderWebhookSources();
@@ -12,7 +15,7 @@ async function renderGlobalSettings() {
   if (!Object.keys(updateHints).length) checkUpdates(true);
 }
 
-/* ---------------- 全局设置:新项目角色模板 ---------------- */
+/* ---------------- 全局设置:全局角色（所有项目默认继承） ---------------- */
 function renderGlobalRoleTable() {
   const table = document.getElementById("global-role-table");
   if (!table) return;
@@ -37,7 +40,7 @@ function renderGlobalRoleTable() {
   }).join("");
   table.innerHTML =
     `<tr><th></th><th>角色</th><th>偏好</th><th>能力</th><th>Runtime / 模型</th><th></th></tr>` +
-    (rows || `<tr><td colspan="6" class="empty">尚未配置角色模板</td></tr>`);
+    (rows || `<tr><td colspan="6" class="empty">尚未配置全局角色</td></tr>`);
   table.ondragover = globalRoleDragOver;
   table.ondrop = event => event.preventDefault();
 }
@@ -83,7 +86,7 @@ async function globalRoleDragEnd() {
 
 function editGlobalRoleTemplate(id) {
   if (!id && !overview.backends.some(backend => backend.enabled)) {
-    uiAlert("没有已启用的 runtime，请先检测并启用，再创建全局角色模板。");
+    uiAlert("没有已启用的 runtime，请先检测并启用，再创建全局角色。");
     return;
   }
   const role = globalRoleTemplates().find(item => item.id === id) || {
@@ -102,14 +105,15 @@ function editGlobalRoleTemplate(id) {
     ).join("");
   window._editingRoleModel = role.model;
   window._editingRoleEffort = role.effort;
-  openFormDialog(id ? `编辑全局角色模板 @${id}` : "新建全局角色模板", `
+  openFormDialog(id ? `编辑全局角色 @${id}` : "新建全局角色", `
+    <div class="config-inherit-banner"><span>修改会实时生效到所有仍在继承该角色的项目；在项目里单独修改（覆盖）过的同名角色不受影响。</span></div>
     <div class="row">
       <div><label>角色 id(@ 提及名)</label><input type="text" id="rf-id" value="${esc(role.id)}" ${id ? "disabled" : ""}></div>
       <div><label>显示名</label><input type="text" id="rf-name" value="${esc(role.name)}"></div>
       <div><label>标识色</label>${colorFieldHtml("rf-color", role.color)}</div>
     </div>
     <div class="row">
-      <div><label>Runtime(复制到新项目后固定)</label>
+      <div><label>Runtime(各继承项目共用)</label>
         <select id="rf-backend" onchange="window._editingRoleModel=null;window._editingRoleEffort=null;refreshModelOptions();refreshEffortOptions()">${backendOptions}</select></div>
       <div>${modelCatalogLabel()}<select id="rf-model" onchange="refreshEffortOptions()"></select></div>
       <div><label>Effort(推理力度)</label><select id="rf-effort"></select></div>
@@ -125,7 +129,7 @@ function editGlobalRoleTemplate(id) {
     <div class="chips" id="rf-caps">${abilityChips}</div>`,
     `<button class="action" onclick="saveGlobalRoleTemplate()">保存</button>
      <button class="ghost" onclick="fdlg.close()">取消</button>
-     ${id ? `<button class="danger" onclick="deleteGlobalRoleTemplate('${id}')">删除模板</button>` : ""}`);
+     ${id ? `<button class="danger" onclick="deleteGlobalRoleTemplate('${id}')">删除全局角色</button>` : ""}`);
   refreshModelOptions();
   refreshEffortOptions();
 }
@@ -155,17 +159,229 @@ async function saveGlobalRoleTemplate() {
   fdlg.close();
   renderGlobalRoleTable();
   await renderBackendTable();
-  toast("全局角色模板已保存", "success");
+  toast("全局角色已保存（已同步到所有继承项目）", "success");
 }
 
 async function deleteGlobalRoleTemplate(id) {
-  if (!await uiConfirm(`删除全局角色模板 @${id}？已有项目角色不会受影响。`)) return;
+  if (!await uiConfirm(
+    `删除全局角色 @${id}？所有仍在继承它的项目也会移除该角色；在项目里单独覆盖过的副本不受影响。`,
+    "删除全局角色",
+  )) return;
   await api("DELETE", `/api/role-templates/${encodeURIComponent(id)}`);
   await loadOverview();
   fdlg.close();
   renderGlobalRoleTable();
   await renderBackendTable();
-  toast("全局角色模板已删除", "success");
+  toast("全局角色已删除", "success");
+}
+
+/* ---------------- 全局设置:全局准则（所有项目默认继承） ---------------- */
+function renderGlobalGuidelinesTable() {
+  const table = document.getElementById("global-guideline-table");
+  if (!table) return;
+  const items = globalGuidelines();
+  const rows = items.map(item => {
+    const enabled = item.enabled !== false;
+    return `<tr>
+      <td><b>${esc(item.name)}</b>${enabled ? "" : ` <span class="pill">已停用</span>`}</td>
+      <td class="muted">${esc(item.description || "—")}</td>
+      <td><span class="switch ${enabled ? "on" : ""}" role="switch"
+          aria-checked="${enabled}" title="${enabled ? "已启用，点击停用" : "已停用，点击启用"}"
+          onclick="toggleGlobalGuidelineEnabled(event, '${esc(item.name)}', ${!enabled})"></span></td>
+      <td><button class="ghost" data-name="${esc(item.name)}"
+            onclick="openGlobalGuidelineEditor(this.dataset.name)">编辑</button>
+          <button class="danger" data-name="${esc(item.name)}"
+            onclick="deleteGlobalGuidelineFromSettings(this.dataset.name)">删除</button></td></tr>`;
+  }).join("");
+  table.innerHTML =
+    `<tr><th>准则</th><th>说明</th><th>启用</th><th></th></tr>` +
+    (rows || `<tr><td colspan="4" class="empty">还没有全局准则</td></tr>`);
+}
+
+async function toggleGlobalGuidelineEnabled(event, name, enabled) {
+  event?.stopPropagation?.();
+  await api("POST", `/api/global/guidelines/${encodeURIComponent(name)}/enabled`, { enabled });
+  await loadOverview();
+  renderGlobalGuidelinesTable();
+  if (currentTab === "guidelines") renderGuidelinesPage(true);
+  toast(enabled ? `已启用全局准则「${name}」` : `已停用全局准则「${name}」`, "success");
+}
+
+async function deleteGlobalGuidelineFromSettings(name) {
+  if (!await uiConfirm(
+    `删除全局准则「${name}」？所有仍在继承它的项目将不再看到此准则；项目里同名覆盖的副本不受影响（Git 历史仍保留）。`,
+    "删除全局准则",
+  )) return;
+  await api("DELETE", `/api/global/guidelines/${encodeURIComponent(name)}`);
+  await loadOverview();
+  renderGlobalGuidelinesTable();
+  toast(`全局准则「${name}」已删除`, "success");
+}
+
+/* ---------------- 全局设置:全局 Skills（所有项目默认继承） ---------------- */
+let globalSkillLibraryInfo = null;
+let globalSkillFolderImportOpen = false;
+
+async function loadGlobalSkillLibraryInfo() {
+  try {
+    globalSkillLibraryInfo = await api("GET", "/api/global/skills/library");
+    renderGlobalSkillsTable();
+  } catch (_) { /* api() 已显示错误 */ }
+}
+
+function renderGlobalSkillLibraryStatus() {
+  const box = document.getElementById("global-skill-library-info");
+  if (!box) return;
+  if (!globalSkillLibraryInfo) {
+    box.innerHTML = `<span class="muted">正在读取全局 Skill 目录…</span>`;
+    return;
+  }
+  const issues = globalSkillLibraryInfo.issues || [];
+  box.innerHTML = `
+    <span><strong>全局直接投放目录</strong> <code>${esc(globalSkillLibraryInfo.path)}</code>
+      <span class="muted">复制含 SKILL.md 的 Skill 目录到此处，所有项目自动可用。</span></span>
+    ${globalSkillFolderImportOpen ? `<div class="skill-folder-import form">
+      <label>包含一个或多个 Skill 的本地目录</label>
+      <div class="row">
+        <div><input type="text" id="global-skill-import-path" placeholder="~/skills 或 /path/to/skills"></div>
+        <div style="flex:0 0 90px"><button class="ghost" style="width:100%"
+          onclick="openDirPicker(document.getElementById('global-skill-import-path').value,'global-skill-import-path')">浏览…</button></div>
+      </div>
+      <div class="muted">平台会递归检测有效 SKILL.md，并完整复制其所在目录到全局 Skill 库。</div>
+      <div class="form-actions"><button class="action" onclick="importGlobalSkillFolder(false)">导入</button>
+        <button class="ghost" onclick="closeGlobalSkillFolderImport()">取消</button></div>
+    </div>` : ""}
+    ${issues.length ? `<details class="skill-scan-issues"><summary>${issues.length} 个目录未载入</summary>
+      <ul>${issues.map(issue => `<li>${esc(issue)}</li>`).join("")}</ul></details>` : ""}`;
+}
+
+function renderGlobalSkillsTable() {
+  renderGlobalSkillLibraryStatus();
+  const table = document.getElementById("global-skill-table");
+  if (!table) return;
+  const pkgMap = new Map((globalSkillLibraryInfo?.skills || []).map(item => [item.id, item]));
+  const items = globalSkills();
+  const rows = items.map(item => {
+    const enabled = item.enabled !== false;
+    const pkg = pkgMap.get(item.id);
+    const fileCount = pkg ? `${(pkg.files || []).length} 个文件` : "—";
+    return `<tr>
+      <td><code>${esc(item.id)}</code>${item.name && item.name !== item.id ? ` <b>${esc(item.name)}</b>` : ""}${
+        enabled ? "" : ` <span class="pill">已停用</span>`}</td>
+      <td class="muted">${esc(item.description || "—")}</td>
+      <td class="muted">${fileCount}</td>
+      <td><span class="switch ${enabled ? "on" : ""}" role="switch"
+          aria-checked="${enabled}" title="${enabled ? "已启用，点击停用" : "已停用，点击启用"}"
+          onclick="toggleGlobalSkillEnabled(event, '${esc(item.id)}', ${!enabled})"></span></td>
+      <td><button class="ghost" data-id="${esc(item.id)}"
+            onclick="openGlobalSkillEditor(this.dataset.id)">编辑</button>
+          <button class="danger" data-id="${esc(item.id)}"
+            onclick="deleteGlobalSkillFromSettings(this.dataset.id)">删除</button></td></tr>`;
+  }).join("");
+  table.innerHTML =
+    `<tr><th>Skill</th><th>说明</th><th>文件</th><th>启用</th><th></th></tr>` +
+    (rows || `<tr><td colspan="5" class="empty">还没有全局 Skill</td></tr>`);
+}
+
+async function toggleGlobalSkillEnabled(event, id, enabled) {
+  event?.stopPropagation?.();
+  await api("POST", `/api/global/skills/${encodeURIComponent(id)}/enabled`, { enabled });
+  await loadOverview();
+  globalSkillLibraryInfo = null;
+  await loadGlobalSkillLibraryInfo();
+  if (currentTab === "skills") {
+    skillLibraryInfo = null;
+    renderSkillsPage(true);
+  }
+  toast(enabled ? `已启用全局 Skill「${id}」` : `已停用全局 Skill「${id}」`, "success");
+}
+
+async function deleteGlobalSkillFromSettings(id) {
+  if (!await uiConfirm(
+    `删除全局 Skill「${id}」？所有仍在继承它的项目将不再可用；项目里同 id 覆盖的副本不受影响（Git 历史仍保留）。`,
+    "删除全局 Skill",
+  )) return;
+  await api("DELETE", `/api/global/skills/${encodeURIComponent(id)}`);
+  await loadOverview();
+  globalSkillLibraryInfo = null;
+  await loadGlobalSkillLibraryInfo();
+  toast(`全局 Skill「${id}」已删除`, "success");
+}
+
+function openGlobalSkillFolderImport() {
+  globalSkillFolderImportOpen = true;
+  renderGlobalSkillLibraryStatus();
+  setTimeout(() => document.getElementById("global-skill-import-path")?.focus(), 60);
+}
+
+function closeGlobalSkillFolderImport() {
+  globalSkillFolderImportOpen = false;
+  renderGlobalSkillLibraryStatus();
+}
+
+async function importGlobalSkillFolder(overwrite) {
+  const path = document.getElementById("global-skill-import-path")?.value.trim();
+  if (!path) { uiAlert("请选择本地 Skill 目录"); return; }
+  let result = await api("POST", "/api/global/skills/import-folder", { path, overwrite });
+  if (result.needs_confirmation) {
+    const confirmed = await uiConfirm(
+      `以下全局 Skill 已存在：${result.conflicts.join("、")}。覆盖会替换原全局目录（旧版本保留在 Git 历史），是否继续？`,
+      "覆盖已有全局 Skill");
+    if (!confirmed) return;
+    result = await api("POST", "/api/global/skills/import-folder", { path, overwrite: true });
+  }
+  globalSkillFolderImportOpen = false;
+  globalSkillLibraryInfo = null;
+  await loadOverview();
+  await loadGlobalSkillLibraryInfo();
+  const issueText = result.issues?.length ? `；${result.issues.length} 个条目未载入` : "";
+  toast(`已导入 ${result.imported?.length || 0} 个全局 Skill${issueText}`, "success", 5000);
+}
+
+async function importGlobalSkillZip(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const run = async overwrite => {
+    const response = await fetch(`/api/global/skills/import-zip?overwrite=${overwrite}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/zip", "X-MissionCrew-Filename": file.name },
+      body: file,
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      toast(error.detail || `ZIP 导入失败 (${response.status})`, "error", 6000);
+      return null;
+    }
+    return response.json();
+  };
+  try {
+    let result = await run(false);
+    if (result?.needs_confirmation) {
+      const confirmed = await uiConfirm(
+        `以下全局 Skill 已存在：${result.conflicts.join("、")}。覆盖会替换原全局目录（旧版本保留在 Git 历史），是否继续？`,
+        "覆盖已有全局 Skill");
+      if (confirmed) result = await run(true);
+    }
+    if (result && !result.needs_confirmation) {
+      globalSkillLibraryInfo = null;
+      await loadOverview();
+      await loadGlobalSkillLibraryInfo();
+      const issueText = result.issues?.length ? `；${result.issues.length} 个条目未载入` : "";
+      toast(`已导入 ${result.imported?.length || 0} 个全局 Skill${issueText}`, "success", 5000);
+    }
+  } catch (error) {
+    toast(`ZIP 导入失败：${error.message || error}`, "error", 6000);
+  } finally {
+    input.value = "";
+  }
+}
+
+async function rescanGlobalSkillLibrary() {
+  const info = await api("POST", "/api/global/skills/rescan");
+  globalSkillLibraryInfo = info;
+  await loadOverview();
+  renderGlobalSkillsTable();
+  toast(`已扫描 ${info.skills?.length || 0} 个全局 Skill`, "success");
 }
 
 let updateHints = {};   // 检查更新的结果:{id: {latest, update_available, installed}}

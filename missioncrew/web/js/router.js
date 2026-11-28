@@ -5,7 +5,7 @@ const TABS = ["chat", "board", "custom", "task-rules", "docs", "guidelines", "sk
 let routeApplying = false;
 
 function emptyRoute(project = null, tab = "chat") {
-  return { project, tab, chan: null, doc: null, task: null, dashboard: null,
+  return { project, tab, globalScope: false, chan: null, doc: null, task: null, dashboard: null,
            guideline: undefined, skill: undefined, skillFile: null,
            automation: undefined, section: null };
 }
@@ -47,6 +47,13 @@ function parsePath() {
   const parts = raw.replace(/^\/+/, "").split("/").map(value => {
     try { return decodeURIComponent(value); } catch (_) { return value; }
   });
+  if (parts[0] === "global-settings" && parts[1] === "guidelines") {
+    return { ...emptyRoute(null, "guidelines"), globalScope: true, guideline: parts[2] || null };
+  }
+  if (parts[0] === "global-settings" && parts[1] === "skills") {
+    return { ...emptyRoute(null, "skills"), globalScope: true,
+             skill: parts[2] || null, skillFile: parts.slice(3).filter(Boolean).join("/") || null };
+  }
   return { ...emptyRoute(parts[0] || null,
              TABS.includes(parts[1]) ? parts[1] : "chat"),
            chan: parts.slice(2).join("/") || null };
@@ -81,9 +88,14 @@ function currentTitleItem() {
     case "docs":
       return docSelected ? docSelected.split("/").pop() : "文档";
     case "guidelines":
+      if (typeof guidelineScope !== "undefined" && guidelineScope === "global")
+        return selectedGuidelineName ? `${selectedGuidelineName} (全局准则)` : "全局准则";
       return selectedGuidelineName || "准则";
     case "skills": {
-      const skill = (projObj()?.skills || []).find(item => item.id === selectedSkillId);
+      const isGlobal = typeof skillScope !== "undefined" && skillScope === "global";
+      const list = isGlobal ? globalSkills() : effectiveProjSkills();
+      const skill = list.find(item => item.id === selectedSkillId);
+      if (isGlobal) return skill ? `${skill.name || skill.id} (全局 Skill)` : "全局 Skill";
       return skill ? (skill.name || skill.id) : "Skill";
     }
     case "automations": {
@@ -98,12 +110,19 @@ function currentTitleItem() {
   }
 }
 
+function isGlobalConfigSubpage() {
+  return (currentTab === "guidelines" && typeof guidelineScope !== "undefined" && guidelineScope === "global")
+    || (currentTab === "skills" && typeof skillScope !== "undefined" && skillScope === "global");
+}
+
 function updateDocumentTitle() {
   const project = projObj();
-  const parts = currentProject
-    ? [titlePart(currentTitleItem(), TITLE_ITEM_MAX),
-       titlePart(project?.name || currentProject, TITLE_PROJECT_MAX)]
-    : [];
+  const parts = isGlobalConfigSubpage()
+    ? [titlePart(currentTitleItem(), TITLE_ITEM_MAX)]
+    : currentProject
+      ? [titlePart(currentTitleItem(), TITLE_ITEM_MAX),
+         titlePart(project?.name || currentProject, TITLE_PROJECT_MAX)]
+      : [];
   // 页面在后台期间结束的任务数作前缀,回到页面清零(见 notifications.js)
   document.title = notifyTitlePrefix() + [...parts.filter(Boolean), "MissionCrew"].join("-");
 }
@@ -112,8 +131,8 @@ function syncUrl(push = true) {
   updateDocumentTitle();
   // 首次路由还原完成前不写 URL:否则加载期的默认频道选择会先把
   // 原始地址(如 /default/settings)覆写成 chat,刷新就回不去了
-  if (!routeRestored || routeApplying || !currentProject) return;
-  let path = `/${encodeURIComponent(currentProject)}/${currentTab}`;
+  if (!routeRestored || routeApplying || (!currentProject && !isGlobalConfigSubpage())) return;
+  let path = currentProject ? `/${encodeURIComponent(currentProject)}/${currentTab}` : "/";
   if (currentTab === "chat" && currentChan)
     path = missionCrewResourceUrl(currentProject, "channels",
       currentChan.replace(`${currentProject}:`, ""));
@@ -128,13 +147,21 @@ function syncUrl(push = true) {
       ...(currentCustomBoard ? [currentCustomBoard.replace(`${currentProject}:`, "")] : []));
   if (currentTab === "docs" && docMode !== "new" && !docViewer.viewingRevision)
     path = missionCrewDocumentUrl(currentProject, docSelected || "");
-  if (currentTab === "guidelines")
-    path = missionCrewResourceUrl(currentProject, "guidelines",
-      ...(selectedGuidelineName ? [selectedGuidelineName] : []));
-  if (currentTab === "skills")
-    path = missionCrewResourceUrl(currentProject, "skills",
-      ...(selectedSkillId ? [selectedSkillId] : []),
-      ...(selectedSkillId && skillOpenFile ? skillOpenFile.split("/") : []));
+  if (currentTab === "guidelines") {
+    path = typeof guidelineScope !== "undefined" && guidelineScope === "global"
+      ? "/global-settings/guidelines" + (selectedGuidelineName ? `/${encodeURIComponent(selectedGuidelineName)}` : "")
+      : missionCrewResourceUrl(currentProject, "guidelines",
+          ...(selectedGuidelineName ? [selectedGuidelineName] : []));
+  }
+  if (currentTab === "skills") {
+    path = typeof skillScope !== "undefined" && skillScope === "global"
+      ? "/global-settings/skills" + (selectedSkillId ? `/${encodeURIComponent(selectedSkillId)}` : "")
+        + (selectedSkillId && skillOpenFile
+          ? "/" + skillOpenFile.split("/").map(encodeURIComponent).join("/") : "")
+      : missionCrewResourceUrl(currentProject, "skills",
+          ...(selectedSkillId ? [selectedSkillId] : []),
+          ...(selectedSkillId && skillOpenFile ? skillOpenFile.split("/") : []));
+  }
   if (currentTab === "automations")
     path = missionCrewResourceUrl(currentProject, "automations",
       ...(selectedAutomationId
@@ -150,21 +177,23 @@ function syncUrl(push = true) {
 
 async function applyRoute() {
   const r = parsePath();
-  if (!r.project) { syncUrl(false); return; }
-  if (!overview.projects.some(p => p.id === r.project)) {
-    syncUrl(false);
-    return;
+  if (!r.globalScope) {
+    if (!r.project) { syncUrl(false); return; }
+    if (!overview.projects.some(p => p.id === r.project)) {
+      syncUrl(false);
+      return;
+    }
   }
   routeApplying = true;
   try {
     // 任一步骤被未保存修改守卫取消时，跳过后续切换，最后统一把 URL 规范回当前状态
     let cancelled = false;
-    if (r.project !== currentProject) {
+    if (!r.globalScope && r.project !== currentProject) {
       const switched = await setProject(r.project, false);
       if (switched === false) cancelled = true;   // 用户选择保留未保存修改，取消跳转
     }
 
-    if (!cancelled && r.tab === "chat") {
+    if (!cancelled && !r.globalScope && r.tab === "chat") {
       const findChannel = () => projChannels().find(item =>
         item.id === r.chan || item.id === `${r.project}:${r.chan}`)
         || (!r.chan ? projChannels()[0] : null);
@@ -185,8 +214,10 @@ async function applyRoute() {
 
     const documentChanged = r.tab === "docs" && r.doc !== docSelected;
     if (!cancelled && documentChanged && !await confirmDocDiscard()) cancelled = true;
-    const guidelineChanged = r.tab === "guidelines" && r.guideline
-      && selectedGuidelineName !== undefined && r.guideline !== selectedGuidelineName;
+    const nextGuidelineScope = r.globalScope ? "global" : "project";
+    const guidelineChanged = r.tab === "guidelines"
+      && (nextGuidelineScope !== guidelineScope
+          || (r.guideline && selectedGuidelineName !== undefined && r.guideline !== selectedGuidelineName));
     if (!cancelled && guidelineChanged && !await guidelineViewer.confirmDiscard())
       cancelled = true;
     const routeAutomation = r.tab === "automations" ? projAutomations().find(item =>
@@ -208,17 +239,23 @@ async function applyRoute() {
       boardEditorVisible = false;
     }
     if (r.tab === "guidelines") {
-      const next = (projObj()?.guidelines || [])
-        .some(item => item.name === r.guideline) ? r.guideline : undefined;
-      if (next !== selectedGuidelineName) {
+      const pool = r.globalScope ? globalGuidelines() : effectiveProjGuidelines();
+      const next = pool.some(item => item.name === r.guideline) ? r.guideline : undefined;
+      if (nextGuidelineScope !== guidelineScope || next !== selectedGuidelineName) {
+        guidelineScope = nextGuidelineScope;
         selectedGuidelineName = next;
         guidelineViewer.activate();
       }
     }
     if (r.tab === "skills") {
+      const nextSkillScope = r.globalScope ? "global" : "project";
+      if (nextSkillScope !== skillScope) {
+        skillScope = nextSkillScope;
+        skillLibraryInfo = null;
+      }
       resetSkillHistoryState();
-      selectedSkillId = (projObj()?.skills || [])
-        .some(item => item.id === r.skill) ? r.skill : undefined;
+      const pool = r.globalScope ? globalSkills() : effectiveProjSkills();
+      selectedSkillId = pool.some(item => item.id === r.skill) ? r.skill : undefined;
       skillOpenFile = selectedSkillId ? r.skillFile : null;
     }
     if (r.tab === "automations") {
@@ -227,7 +264,7 @@ async function applyRoute() {
     }
 
     if (r.tab !== "board" || !r.task) closeTaskDialog(false);
-    if (r.tab !== currentTab) switchTab(r.tab);
+    if (r.tab !== currentTab) switchTab(r.tab, { keepScope: true });
     else if (documentChanged) await renderDocuments();
     else if (r.tab === "custom") renderCustomBoards(true);
     else if (r.tab === "guidelines") renderGuidelinesPage(true);
@@ -314,8 +351,10 @@ async function setProject(id, updateRoute = true) {
   firstMsgId = 0; chanHasEarlier = false;
   resetChatComposerUi();
   currentCustomBoard = null; customBoardEditing = false; boardEditMode = false;
+  if (typeof guidelineScope !== "undefined") guidelineScope = "project";
   selectedGuidelineName = undefined;
   guidelineViewer.reset();
+  if (typeof skillScope !== "undefined") skillScope = "project";
   selectedSkillId = undefined;
   selectedAutomationId = undefined;
   automationEditingId = undefined;
@@ -350,8 +389,22 @@ async function setProject(id, updateRoute = true) {
   return true;
 }
 
-function switchTab(tab) {
+function switchTab(tab, options = {}) {
   const previousTab = currentTab;
+  if (!options.keepScope) {
+    if (tab === "guidelines" && typeof guidelineScope !== "undefined" && guidelineScope === "global") {
+      guidelineScope = "project";
+      selectedGuidelineName = undefined;
+      guidelineViewer.activate();
+    }
+    if (tab === "skills" && typeof skillScope !== "undefined" && skillScope === "global") {
+      skillScope = "project";
+      selectedSkillId = undefined;
+      resetSkillHistoryState();
+      skillOpenFile = null;
+      skillLibraryInfo = null;
+    }
+  }
   currentTab = tab;
   if (previousTab !== tab) configChatSelection = null;
   // 看板自己取数;任务列表(直链详情等用)不参与其他页面的轮询,进入看板时拉一次
@@ -377,7 +430,8 @@ function switchTab(tab) {
   document.getElementById("settings-view").style.display = tab === "settings" ? "block" : "none";
   // 全局设置是独立导航项；项目设置是 ⚙；项目内容位于可折叠分区。
   // 任务看板是面板分区中的内置项，因此 board/custom/task-rules 都激活面板标题。
-  document.getElementById("nav-settings").classList.toggle("active", tab === "settings");
+  const isGlobalSub = isGlobalConfigSubpage();
+  document.getElementById("nav-settings").classList.toggle("active", tab === "settings" || isGlobalSub);
   document.getElementById("nav-recycle-bin").classList.toggle(
     "active", tab === "recycle-bin");
   document.getElementById("nav-runtime-status").classList.toggle(
@@ -387,8 +441,8 @@ function switchTab(tab) {
   document.getElementById("sec-boards").classList.toggle(
     "active", tab === "board" || tab === "custom" || tab === "task-rules");
   document.getElementById("sec-docs").classList.toggle("active", tab === "docs");
-  document.getElementById("sec-guides").classList.toggle("active", tab === "guidelines");
-  document.getElementById("sec-skills").classList.toggle("active", tab === "skills");
+  document.getElementById("sec-guides").classList.toggle("active", tab === "guidelines" && !isGlobalSub);
+  document.getElementById("sec-skills").classList.toggle("active", tab === "skills" && !isGlobalSub);
   document.getElementById("sec-automations").classList.toggle("active", tab === "automations");
   if (tab === "chat") void refreshChannelTasks();
   if (tab === "proj") renderProjSettings();
@@ -406,13 +460,14 @@ function switchTab(tab) {
 }
 
 /* ---- 分层加载 ----
-   /api/overview 只含全局数据(projects/backends/role_templates);
-   角色/面板/数据源/自动化走项目内总览,频道/任务按当前筛选状态另取。
+   /api/overview 只含全局数据(projects/backends/role_templates/global_guidelines/global_skills);
+   角色/面板/数据源/自动化/全局停用项走项目内总览,频道/任务按当前筛选状态另取。
    每个加载器在响应落地时校验项目与筛选未变,避免竞态覆盖。 */
 async function loadProjectScope() {
   if (!currentProject) {
     overview.roles = []; overview.channels = []; overview.boards = [];
     overview.board_sources = []; overview.automations = []; overview.tasks = [];
+    overview.disabled_global_guidelines = []; overview.disabled_global_skills = [];
     channelCounts = null; taskCounts = null; tasksScopeKey = null;
     return;
   }
@@ -431,6 +486,8 @@ async function loadProjectScope() {
   overview.boards = scope.boards;
   overview.board_sources = scope.board_sources || [];
   overview.automations = scope.automations;
+  overview.disabled_global_guidelines = scope.disabled_global_guidelines || [];
+  overview.disabled_global_skills = scope.disabled_global_skills || [];
 }
 
 async function refreshChannels() {
@@ -467,6 +524,8 @@ async function loadOverview() {
   overview.projects = global.projects;
   overview.backends = global.backends;
   overview.role_templates = global.role_templates;
+  overview.global_guidelines = global.global_guidelines || [];
+  overview.global_skills = global.global_skills || [];
   const sel = document.getElementById("proj-sel");
   if (!overview.projects.length) {
     sel.innerHTML = `<option>(无项目)</option>`;
@@ -474,6 +533,10 @@ async function loadOverview() {
     await loadProjectScope();
     renderSidebar(); renderBoard(); renderCustomBoards();
     updateConfigChatContext();
+    if (!routeRestored && parsePath().globalScope) {
+      routeRestored = true;
+      applyRoute();
+    }
     return;
   }
   // 项目优先级:URL hash > localStorage > 第一个项目
@@ -585,21 +648,35 @@ function renderSidebar() {
             title="${esc(repoKindLabel(r))}\n${esc(r.path || "")}${r.remote ? "\n远程: " + esc(r.remote) : ""}">
          ${repoIcon(r)} ${esc(r.name || r.id)}</div>`).join("")
       || `<div class="side-item" onclick="quickAddResource()">＋ 添加本地路径或 git 仓…</div>`;
-  // 准则 -> 全页逐篇编辑
-  const guides = projObj()?.guidelines || [];
+  // 准则 -> 全页逐篇编辑（包含继承的全局准则与项目准则）
+  const guides = effectiveProjGuidelines();
   if (!_secState("guides", "guide-list", "cnt-guides", guides.length))
-    document.getElementById("guide-list").innerHTML = guides.map(g =>
-      `<div class="side-item ${g.name === selectedGuidelineName && currentTab === "guidelines" ? "selected" : ""}" data-name="${esc(g.name)}"
-            onclick="openGuidelineFromSidebar(this.dataset.name)" title="${esc(g.description || g.name)}">
-         📜 ${esc(g.name)}${g.enabled === false ? " (停用)" : ""}</div>`).join("")
+    document.getElementById("guide-list").innerHTML = guides.map(g => {
+      const badge = g.inherited ? `<span class="side-scope-pill">全局</span>`
+        : g.overridden ? `<span class="side-scope-pill overridden">覆盖</span>` : "";
+      const title = (g.description || g.name) +
+        (g.inherited ? "\n继承自全局准则" : g.overridden ? "\n已在本项目覆盖全局准则" : "");
+      const selected = g.name === selectedGuidelineName && currentTab === "guidelines"
+        && (typeof guidelineScope === "undefined" || guidelineScope === "project");
+      return `<div class="side-item side-item-scoped ${selected ? "selected" : ""}" data-name="${esc(g.name)}"
+            onclick="openGuidelineFromSidebar(this.dataset.name)" title="${esc(title)}">
+         <span class="side-item-label">📜 ${esc(g.name)}${g.enabled === false ? " (停用)" : ""}</span>${badge}</div>`;
+    }).join("")
       || `<div class="side-item" onclick="quickNewGuideline()">＋ 写第一篇项目准则…</div>`;
-  // Skill -> 全页逐个编辑
-  const skills = projObj()?.skills || [];
+  // Skill -> 全页逐个编辑（包含继承的全局 Skill 与项目 Skill）
+  const skills = effectiveProjSkills();
   if (!_secState("skills", "skill-list", "cnt-skills", skills.length))
-    document.getElementById("skill-list").innerHTML = skills.map(s =>
-      `<div class="side-item ${s.id === selectedSkillId && currentTab === "skills" ? "selected" : ""}" data-id="${esc(s.id)}"
-            onclick="openSkillFromSidebar(this.dataset.id)" title="${esc(s.description || s.id)}">
-         ⚡ ${esc(s.name || s.id)}${s.enabled === false ? " (停用)" : ""}</div>`).join("")
+    document.getElementById("skill-list").innerHTML = skills.map(s => {
+      const badge = s.inherited ? `<span class="side-scope-pill">全局</span>`
+        : s.overridden ? `<span class="side-scope-pill overridden">覆盖</span>` : "";
+      const title = (s.description || s.id) +
+        (s.inherited ? "\n继承自全局 Skill" : s.overridden ? "\n已在本项目覆盖全局 Skill" : "");
+      const selected = s.id === selectedSkillId && currentTab === "skills"
+        && (typeof skillScope === "undefined" || skillScope === "project");
+      return `<div class="side-item side-item-scoped ${selected ? "selected" : ""}" data-id="${esc(s.id)}"
+            onclick="openSkillFromSidebar(this.dataset.id)" title="${esc(title)}">
+         <span class="side-item-label">⚡ ${esc(s.name || s.id)}${s.enabled === false ? " (停用)" : ""}</span>${badge}</div>`;
+    }).join("")
       || `<div class="side-item" onclick="quickNewSkill()">＋ 添加第一个 Skill…</div>`;
   // 自动化 -> 独立详情页。
   const automations = projAutomations();

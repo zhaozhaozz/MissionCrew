@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+from typing import TYPE_CHECKING
 
 from .credentials import credential_context_dir
 from .github import github_cli_dir
@@ -13,10 +14,14 @@ from .documents import DocumentLibrary, document_resource_url
 from .platform_docs import platform_docs_dir
 from .resource_urls import (guideline_resource_url, missioncrew_project_url,
                             skill_resource_url)
-from .skills import (project_skill_library_dir, skill_context_dir,
+from .skills import (effective_skills, global_skill_library_dir,
+                     project_skill_library_dir, skill_context_dir,
                      skill_directory_version, write_skill_context)
 from ..core.config import projects_dir
 from ..core.models import GuidelineDocument, Project, ProjectSkill
+
+if TYPE_CHECKING:
+    from ..core.store import Store
 
 
 _GUIDELINE_FILE_NAME_RE = re.compile(r"[\w-]+")
@@ -60,16 +65,26 @@ def _atomic_write_text(path: Path, content: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def write_guideline_context(project: Project) -> dict[str, Path]:
-    """把每篇已启用准则原子物化为带 Skill 风格 frontmatter 的 Markdown。"""
+def _effective_project_guidelines(
+        project: Project, store: "Store | None", *, sync: bool = False
+) -> list[GuidelineDocument]:
+    if store is None:
+        return list(project.guidelines)
+    from .guidelines import effective_guidelines
+    return [doc for doc, _meta in effective_guidelines(store, project, sync=sync)]
+
+
+def write_guideline_context(project: Project, store: "Store | None" = None) -> dict[str, Path]:
+    """把每篇已启用准则(含继承的全局准则)原子物化为带 Skill 风格 frontmatter 的 Markdown。"""
     directory = guideline_context_dir(project)
     directory.mkdir(parents=True, exist_ok=True)
+    guidelines = _effective_project_guidelines(project, store, sync=False)
     with _guideline_context_lock(project.id):
         paths = {
             doc.name: _guideline_file_path(project, doc)
-            for doc in project.guidelines if doc.enabled
+            for doc in guidelines if doc.enabled
         }
-        for doc in project.guidelines:
+        for doc in guidelines:
             if doc.enabled:
                 _atomic_write_text(paths[doc.name], doc.render_markdown())
 
@@ -87,18 +102,22 @@ def write_guideline_context(project: Project) -> dict[str, Path]:
 
 
 def project_allowed_dirs(project: Project, library: DocumentLibrary,
-                         workspace_dir: Path | None = None) -> list[str]:
+                         workspace_dir: Path | None = None,
+                         store: "Store | None" = None) -> list[str]:
     """返回项目显式授权给 Runtime 的现存本地目录，解析后去重。"""
     found = []
     seen = set()
-    write_guideline_context(project)
-    write_skill_context(project)
+    write_guideline_context(project, store=store)
+    write_skill_context(project, store=store)
     context_dirs = ([str(workspace_dir), str(guideline_context_dir(project)),
                      str(skill_context_dir(project))]
                     if workspace_dir is not None
                     else [str(guideline_context_dir(project)),
                           str(skill_context_dir(project))])
     context_dirs.append(str(project_skill_library_dir(project.id)))
+    global_skills = global_skill_library_dir()
+    if global_skills.is_dir():
+        context_dirs.append(str(global_skills))
     if workspace_dir is not None:
         context_dirs.append(str(credential_context_dir(project.id)))   # 工作区 credentials/ 的链接目标
         # 项目有 GitHub 身份时 gh 从这里读登录状态(GH_CONFIG_DIR);没有时目录不存在,下面自动跳过
@@ -135,32 +154,40 @@ def _render_skill_summary(skill: ProjectSkill) -> str:
     return f"- `{skill.id}` · {name} · {description}"
 
 
-def project_resource_versions(project: Project) -> dict[str, str]:
-    """已启用准则与 Skill 的正文版本表(键 `guideline:<name>` / `skill:<id>`)。
+def project_resource_versions(project: Project,
+                              store: "Store | None" = None) -> dict[str, str]:
+    """已启用准则与 Skill(含继承全局项)的正文版本表(键 `guideline:<name>` / `skill:<id>`)。
 
     会话按轮保存该表;下一轮比对得出哪些正文改了,只在本轮输入里提示一句,
     公共上下文(只含索引)的版本号不受正文影响。"""
+    guidelines = _effective_project_guidelines(project, store, sync=False)
     versions = {
         f"guideline:{doc.name}": _guideline_content_version(doc)
-        for doc in project.guidelines if doc.enabled
+        for doc in guidelines if doc.enabled
     }
-    canonical_skills = project_skill_library_dir(project.id)
-    for skill in project.skills:
-        if skill.enabled and (canonical_skills / skill.id).is_dir():
-            versions[f"skill:{skill.id}"] = skill_directory_version(
-                canonical_skills / skill.id)
+    if store is not None:
+        for skill, directory, _meta in effective_skills(store, project, sync=False):
+            if skill.enabled and directory.is_dir():
+                versions[f"skill:{skill.id}"] = skill_directory_version(directory)
+    else:
+        canonical_skills = project_skill_library_dir(project.id)
+        for skill in project.skills:
+            if skill.enabled and (canonical_skills / skill.id).is_dir():
+                versions[f"skill:{skill.id}"] = skill_directory_version(
+                    canonical_skills / skill.id)
     return versions
 
 
 def render_project_context(project: Project, library: DocumentLibrary,
                            workspace_dir: Path | None = None,
-                           extra_dirs: list[str] | None = None) -> str:
+                           extra_dirs: list[str] | None = None,
+                           store: "Store | None" = None) -> str:
     """生成 Channel 角色共用的三段:必须遵守的规则、项目资料索引、工作区一览。
 
     身份、工作流和 Agent Tool 由 chat.py 装配;这里只放与角色无关的项目规则。
     extra_dirs 是项目之外额外授权的目录(如 Runtime 工具自有目录)。
     """
-    write_guideline_context(project)
+    write_guideline_context(project, store=store)
     guideline_dir = (workspace_dir / "guidelines" if workspace_dir is not None
                      else guideline_context_dir(project))
     documents_dir = (workspace_dir / "documents" if workspace_dir is not None
@@ -168,16 +195,19 @@ def render_project_context(project: Project, library: DocumentLibrary,
     skills_dir = workspace_dir / "skills" if workspace_dir is not None else None
     documents_url = document_resource_url(project.id)
     project_url = missioncrew_project_url(project.id)
-    allowed_dirs = project_allowed_dirs(project, library, workspace_dir)
+    allowed_dirs = project_allowed_dirs(project, library, workspace_dir, store=store)
     for raw in extra_dirs or []:
         if raw and raw not in allowed_dirs:
             allowed_dirs.append(raw)
     dirs_section = "\n".join(f"  - {path}" for path in allowed_dirs) or "  (no local directories)"
+    guidelines = _effective_project_guidelines(project, store, sync=False)
     guideline_summaries = [
-        _render_guideline_summary(doc) for doc in project.guidelines if doc.enabled
+        _render_guideline_summary(doc) for doc in guidelines if doc.enabled
     ]
+    skills = ([skill for skill, _path, _meta in effective_skills(store, project, sync=False)]
+              if store is not None else list(project.skills))
     skill_summaries = [
-        _render_skill_summary(skill) for skill in project.skills if skill.enabled
+        _render_skill_summary(skill) for skill in skills if skill.enabled
     ]
     legacy = []
     if project.charter:

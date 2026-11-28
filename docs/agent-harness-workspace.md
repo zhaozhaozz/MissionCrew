@@ -136,9 +136,9 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 
 ### `guidelines/` 与 `skills/`
 
-`guidelines/` 指向项目级共享实时视图，保存所有已启用准则的完整 Markdown，frontmatter 使用 `name` 和 `description`。准则源文件由普通工作树和独立 bare Git 历史管理；保存、恢复、启停或删除时，平台先更新事实源和项目索引，再以原子文件替换刷新实时视图，最后才返回成功。所有 Channel 角色工作区都链接到同一视图，所以同一 Agent 回合在 `guideline.save` 返回后重新读取即可得到新版，不需要等待下一次装配；删除或停用也会立即从视图消失；停用的准则不在视图里，主控用 `guideline.list` 读取（Skill 同理用 `skill.list`）。公共上下文只提供准则摘要、内容版本和文件路径，Agent 先根据 `description` 判断相关性，需要时再读取全文。
+`guidelines/` 指向项目级共享实时视图，保存所有已启用准则（合并全局准则与项目覆盖后的生效集合）的完整 Markdown，frontmatter 使用 `name` 和 `description`。全局准则位于 `global/guidelines/`（历史仓 `global/guideline-history.git`），项目准则位于 `projects/<project>/guidelines/`（历史仓 `projects/<project>/guideline-history.git`）；保存、恢复、启停或删除时，平台先更新事实源和索引，再以原子文件替换刷新受影响项目的实时视图（全局改动刷新全部项目），最后才返回成功。所有 Channel 角色工作区都链接到同一视图，所以同一 Agent 回合在 `guideline.save` 返回后重新读取即可得到新版，不需要等待下一次装配；删除或停用也会立即从视图消失；停用的准则不在视图里，主控用 `guideline.list` 读取（Skill 同理用 `skill.list`）。公共上下文只提供准则摘要、内容版本和文件路径，Agent 先根据 `description` 判断相关性，需要时再读取全文。
 
-`skills/` 同样指向项目级共享实时视图，其中每个已启用 Skill 都链接到项目的完整 Skill 目录，除 `SKILL.md` 外还可包含 `scripts/`、`references/`、`assets/` 等相对文件。Skill 事实源另有独立 bare Git 历史，保存整个包及文件可执行权限；`skill.save`、`skill.delete`、Web 编辑、导入和扫描完成前都会提交内容变化并刷新共享视图，因此动作成功返回后，新建、启停、内容更新和删除都已对所有既有工作区可见。准则和 Skill 不绑定角色或 Runtime，由 Agent 结合当前任务判断是否适用。直接复制到项目 Skill 投放目录的新包会在下一次扫描或执行装配时进入项目索引和版本历史。导入、直接投放和历史恢复规则见 [项目 Skill 完整目录](skills.md)。
+`skills/` 同样指向项目级共享实时视图，其中每个已启用 Skill 按相对路径链接到对应的完整 Skill 目录（项目覆盖/独有项链接到 `projects/<project>/skills/<id>/`，继承的全局项链接到 `global/skills/<id>/`），除 `SKILL.md` 外还可包含 `scripts/`、`references/`、`assets/` 等相对文件。项目与全局 Skill 事实源各有独立 bare Git 历史，保存整个包及文件可执行权限；`skill.save`、`skill.delete`、Web 编辑、导入和扫描完成前都会提交内容变化并刷新受影响项目的共享视图，因此动作成功返回后，新建、启停、内容更新和删除都已对所有既有工作区可见。准则和 Skill 不绑定角色或 Runtime，由 Agent 结合当前任务判断是否适用。直接复制到全局或项目 Skill 投放目录的新包会在下一次扫描或执行装配时进入索引和版本历史。导入、继承覆盖、直接投放和历史恢复规则见 [项目与全局 Skill 完整目录](skills.md)。
 
 ## 一致性边界
 
@@ -181,7 +181,7 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 | `MISSIONCREW_CHANNEL_HISTORY` | 当前角色可见的频道历史文件；仅聊天执行 |
 | `MISSIONCREW_CHANNEL_ID` | 当前频道 id |
 | `MISSIONCREW_SESSION_KEY` | 当前 channel×role 的 Runtime 会话键 |
-| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、准则/Skill 视图、Skill 投放目录、平台文档副本、频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
+| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、准则/Skill 视图、项目与全局 Skill 投放目录、平台文档副本、频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
 | `MISSIONCREW_READABLE_DIRS` / `MISSIONCREW_WRITABLE_DIRS` | 统一策略解析后的只读 / 可写目录 JSON 数组 |
 | `MISSIONCREW_SKILL_DIRS` | 本次装配的 Skill 目录 JSON 数组 |
 | `MISSIONCREW_RUNTIME_PERMISSIONS` | approval / filesystem / network 权限意图 JSON |

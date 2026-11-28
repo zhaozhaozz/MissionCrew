@@ -16,7 +16,7 @@ let roleTransferState = null;
 
 function roleTransferSource(scope) {
   return scope === "global"
-    ? { roles: globalRoleTemplates(), label: "全局角色模板", projectId: "" }
+    ? { roles: globalRoleTemplates(), label: "全局角色", projectId: "" }
     : { roles: projRoles(), label: `项目「${currentProject}」角色`, projectId: currentProject };
 }
 
@@ -166,7 +166,7 @@ async function previewRoleImportFile(scope, file) {
     roles: payload.roles.map(roleFileItem), conflicts,
   };
   const sourceLabel = payload.scope === "global"
-    ? "全局角色模板" : `项目角色${payload.project_id ? `（${esc(payload.project_id)}）` : ""}`;
+    ? "全局角色" : `项目角色${payload.project_id ? `（${esc(payload.project_id)}）` : ""}`;
   openFormDialog(`导入到${target.label}`, `
     <p class="muted">文件来源：${sourceLabel}。请勾选要导入的角色；红色项目会覆盖目标中的同 id 角色。</p>
     <div class="role-transfer-toolbar">
@@ -225,6 +225,8 @@ function renderRoleTable() {
       <td><span class="role-dot" style="background:${esc(r.color || "#888")};display:inline-block"></span>
           <b>@${esc(r.id)}</b> ${esc(r.name)}
           ${isOrchestrator ? `<span class="pill">主控</span>` : ""}
+          ${r.inherited ? `<span class="pill role-inherit-pill" title="当前随全局角色同步更新">继承全局</span>` : ""}
+          ${r.overridden ? `<span class="pill role-override-pill" title="已在本项目单独修改，不再随全局角色更新">已覆盖全局</span>` : ""}
           ${r.usage_linkage_enabled ? `<span class="pill">用量联动</span>` : ""}
           ${r.manual_only ? `<span class="pill" title="只有人类能 @ 它,其他 Agent 看不到">仅人工</span>` : ""}
           ${roleConcurrencyPill(r)}
@@ -237,7 +239,9 @@ function renderRoleTable() {
           title="${!enabled ? esc(disabledReason) : (isOrchestrator ? "项目主控不能直接停用，请先切换主控" :
             "已启用，点击临时停用；不会中断当前运行")}"
           onclick="toggleRoleEnabled(event,'${r.id}',${!enabled})"></span></td>
-      <td><button class="ghost" onclick="editRole('${r.id}')">编辑</button></td></tr>`;
+      <td><button class="ghost" onclick="editRole('${r.id}')">编辑</button>${
+        r.overridden ? ` <button class="ghost" onclick="resetRoleToGlobal('${r.id}')">恢复继承全局</button>` : ""
+      }</td></tr>`;
   }).join("");
   const table = document.getElementById("role-table");
   table.innerHTML =
@@ -315,7 +319,7 @@ function editRole(id, templateId = "") {
     ? globalRoleTemplates().find(role => role.id === templateId)
     : null;
   if (templateId && !template) {
-    uiAlert(`全局角色模板 @${templateId} 不存在，可能已被删除。`);
+    uiAlert(`全局角色 @${templateId} 不存在，可能已被删除。`);
     return;
   }
   const r = projRoles().find(x => x.id === id) || template || {
@@ -334,6 +338,7 @@ function editRole(id, templateId = "") {
   window._editingRoleModel = r.model;    // 供模型下拉初始化选中
   window._editingRoleEffort = r.effort;  // 供 effort 下拉初始化选中
   window._editingProjectRoleId = id || "";  // 新建流程遇到同 id 时要求用户确认覆盖
+  window._editingRoleWasInherited = Boolean(id && r.inherited);
   const existingIds = new Set(projRoles().map(role => role.id));
   const templateOptions = globalRoleTemplates().map(role =>
     `<option value="${esc(role.id)}" ${templateId === role.id ? "selected" : ""}>` +
@@ -341,13 +346,27 @@ function editRole(id, templateId = "") {
     `${existingIds.has(role.id) ? "（项目已有同名角色，保存时可确认覆盖）" : ""}</option>`
   ).join("");
   const importControl = id ? "" : `
-    <label>从全局角色模板导入（可选）</label>
+    <label>从全局角色预填（可选）</label>
     <select id="rf-template" onchange="importGlobalRoleTemplate(this.value)">
-      <option value="" ${templateId ? "" : "selected"}>不使用模板，从空白角色开始</option>
+      <option value="" ${templateId ? "" : "selected"}>不预填，从空白角色开始</option>
       ${templateOptions}
     </select>
-    <p class="muted">导入只会把模板配置填入下方表单，全局模板不会被改动；若 id 与项目现有角色相同，保存时需确认覆盖。</p>`;
+    <p class="muted">预填只会把全局角色配置填入下方表单，全局角色不会被改动；若 id 与项目现有角色相同，保存时需确认覆盖。</p>`;
+  const inheritNotice = !id ? ""
+    : r.inherited
+      ? `<div class="config-inherit-banner"><span>此角色当前继承自<strong>全局角色</strong>。保存修改后将转为本项目覆盖，不再随全局角色更新；之后可随时点击「恢复继承全局」。</span></div>`
+      : r.overridden
+        ? `<div class="config-inherit-banner overridden"><span>此角色已在本项目覆盖全局配置，不再跟随全局角色更新。</span></div>`
+        : "";
+  const saveLabel = id && r.inherited ? "保存为项目覆盖" : "保存";
+  const actionButtons = [
+    `<button class="action" onclick="saveRole()">${saveLabel}</button>`,
+    id && r.overridden ? `<button class="ghost" onclick="resetRoleToGlobal('${esc(id)}')">恢复继承全局</button>` : "",
+    `<button class="ghost" onclick="fdlg.close()">取消</button>`,
+    id && !r.has_global ? `<button class="danger" onclick="deleteRole('${esc(id)}')">删除角色</button>` : "",
+  ].filter(Boolean).join("\n     ");
   openFormDialog(id ? `编辑角色 @${id}` : "新建角色", `
+    ${inheritNotice}
     ${importControl}
     <div class="row">
       <div><label>角色 id(@ 提及名)</label><input type="text" id="rf-id" value="${esc(r.id)}" ${id ? "disabled" : ""}></div>
@@ -371,9 +390,7 @@ function editRole(id, templateId = "") {
     <input type="text" id="rf-pref" value="${esc(r.preference || "")}">
     <label>角色能力(固定选项,同样给主控选人看;名册中与偏好并列展示为标签)</label>
     <div class="chips" id="rf-caps">${abilityChips}</div>`,
-    `<button class="action" onclick="saveRole()">保存</button>
-     <button class="ghost" onclick="fdlg.close()">取消</button>
-     ${id ? `<button class="danger" onclick="deleteRole('${id}')">删除角色</button>` : ""}`);
+    actionButtons);
   refreshModelOptions();
   refreshEffortOptions();
 }
@@ -522,7 +539,25 @@ async function saveRole() {
   await loadOverview();
   fdlg.close();
   renderRoleTable(); renderSidebar();
-  toast(overwriting ? "角色已覆盖" : "角色已保存", "success");
+  refreshProjectOrchestratorOptions();
+  toast(window._editingRoleWasInherited
+    ? "已保存为本项目覆盖，不再跟随全局更新"
+    : (overwriting ? "角色已覆盖" : "角色已保存"), "success");
+}
+
+async function resetRoleToGlobal(id) {
+  if (!await uiConfirm(
+    `放弃项目「${currentProject}」对 @${id} 的单独修改，恢复继承全局角色？恢复后该角色会重新跟随全局角色同步更新。`,
+    "恢复继承全局",
+  )) return;
+  await api("POST", `/api/roles/${encodeURIComponent(id)}/reset`, {
+    project_id: currentProject,
+  });
+  await loadOverview();
+  if (fdlg.open) fdlg.close();
+  renderRoleTable(); renderSidebar();
+  refreshProjectOrchestratorOptions();
+  toast(`@${id} 已恢复继承全局角色`, "success");
 }
 
 async function deleteRole(id) {
@@ -531,5 +566,6 @@ async function deleteRole(id) {
   await loadOverview();
   fdlg.close();
   renderRoleTable(); renderSidebar();
+  refreshProjectOrchestratorOptions();
   toast("角色已移入回收站", "success");
 }

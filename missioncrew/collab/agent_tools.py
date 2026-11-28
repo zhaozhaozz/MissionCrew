@@ -27,8 +27,9 @@ from .content_channels import content_channel, rebind_content_channel
 from .credentials import request_environment
 from .documents import (document_resource_url, library_for,
                         normalize_document_resource_urls, safe_relative_path)
-from .guidelines import (guideline_history, read_guideline_version, save_guideline,
-                         sync_guideline_library)
+from .guidelines import (effective_guidelines, guideline_history,
+                         read_guideline_version, save_guideline,
+                         sync_global_guideline_library, sync_guideline_library)
 from .recycle_bin import (RecycleConflictError, list_recycle_items,
                           purge_recycle_item, recycle_bin_url,
                           recycle_dashboard, recycle_document,
@@ -38,9 +39,10 @@ from .resource_urls import (automation_resource_url, channel_resource_url,
                             dashboard_resource_url, guideline_resource_url,
                             settings_resource_url, skill_resource_url,
                             task_resource_url)
-from .skill_versions import skill_version_library
-from .skills import (read_skill_version, save_project_skill, save_project_skill_markdown,
-                     skill_history, skill_package, sync_project_skill_library)
+from .skill_versions import global_skill_version_library, skill_version_library
+from .skills import (effective_skills, read_skill_version, save_project_skill,
+                     save_project_skill_markdown, skill_history, skill_package,
+                     sync_global_skill_library, sync_project_skill_library)
 from .webhooks import webhook_path
 from .workspace import chat_workspace_dir, write_task_files
 from ..core.models import (AUTOMATION_DEFAULT_ACTIONS, BOARD_KINDS,
@@ -2586,6 +2588,12 @@ class AgentActionService:
     def _delete_guideline(self, project: Project, identity: AgentIdentity,
                           arguments: dict, _context: AgentRunContext) -> dict:
         name = self._control_id(arguments.get("name"))
+        if not any(g.name == name for g in project.guidelines):
+            sync_global_guideline_library(self.store)
+            if self.store.get_global_guideline(name) is not None:
+                raise AgentToolError(
+                    "conflict",
+                    "该准则继承自全局，不能在项目内删除；请到全局设置修改或删除", 409)
         try:
             item = recycle_guideline(
                 self.store, project, name, actor=identity.actor)
@@ -2599,13 +2607,12 @@ class AgentActionService:
             "resource_url": guideline_resource_url(project.id, name),
         }
 
-
     def _list_guidelines(self, project: Project, _identity: AgentIdentity,
                          arguments: dict, _context: AgentRunContext) -> dict:
-        sync_guideline_library(self.store, project)
+        items = effective_guidelines(self.store, project)
         name = str(arguments.get("name") or "").strip()
         if name:
-            for guideline in project.guidelines:
+            for guideline, meta in items:
                 if guideline.name == name:
                     url = guideline_resource_url(project.id, guideline.name)
                     return {"summary": f"准则 [{guideline.name}]({url}) 全文",
@@ -2613,11 +2620,12 @@ class AgentActionService:
                                           "description": guideline.description,
                                           "enabled": guideline.enabled,
                                           "markdown": guideline.render_markdown(),
-                                          "resource_url": url}}
+                                          "resource_url": url,
+                                          **meta}}
             raise AgentToolError("not_found", f"准则不存在: {name}", 404)
         rows = [{"name": g.name, "description": g.description, "enabled": g.enabled,
-                 "resource_url": guideline_resource_url(project.id, g.name)}
-                for g in project.guidelines]
+                 "resource_url": guideline_resource_url(project.id, g.name), **meta}
+                for g, meta in items]
         enabled = sum(1 for row in rows if row["enabled"])
         return {"summary": f"项目 {project.id} 共 {len(rows)} 篇准则(启用 {enabled} 篇)",
                 "guidelines": rows}
@@ -2652,6 +2660,13 @@ class AgentActionService:
     def _delete_skill(self, project: Project, identity: AgentIdentity,
                       arguments: dict, _context: AgentRunContext) -> dict:
         skill_id = self._control_id(arguments.get("id"))
+        project, _ = sync_project_skill_library(self.store, project)
+        if not any(item.id == skill_id for item in project.skills):
+            sync_global_skill_library(self.store)
+            if self.store.get_global_skill(skill_id) is not None:
+                raise AgentToolError(
+                    "conflict",
+                    "该 Skill 继承自全局，不能在项目内删除；请到全局设置修改或删除", 409)
         try:
             item = recycle_skill(
                 self.store, project, skill_id,
@@ -2666,25 +2681,27 @@ class AgentActionService:
             "resource_url": skill_resource_url(project.id, skill_id),
         }
 
-
     def _list_skills(self, project: Project, _identity: AgentIdentity,
                      arguments: dict, _context: AgentRunContext) -> dict:
-        project, _issues = sync_project_skill_library(self.store, project)
+        items = effective_skills(self.store, project)
         skill_id = str(arguments.get("id") or "").strip()
         if skill_id:
-            skill = next((item for item in project.skills if item.id == skill_id), None)
-            if skill is None:
+            hit = next(((item, meta) for item, _path, meta in items
+                        if item.id == skill_id), None)
+            if hit is None:
                 raise AgentToolError("not_found", f"Skill 不存在: {skill_id}", 404)
+            skill, meta = hit
             markdown, files = skill_package(project.id, skill.id)
             url = skill_resource_url(project.id, skill.id)
             return {"summary": f"Skill [{skill.name or skill.id}]({url}) 的 SKILL.md 与文件清单",
                     "skill": {"id": skill.id, "name": skill.name,
                               "description": skill.description, "enabled": skill.enabled,
-                              "markdown": markdown, "files": files, "resource_url": url}}
+                              "markdown": markdown, "files": files, "resource_url": url,
+                              **meta}}
         rows = [{"id": item.id, "name": item.name, "description": item.description,
                  "enabled": item.enabled,
-                 "resource_url": skill_resource_url(project.id, item.id)}
-                for item in project.skills]
+                 "resource_url": skill_resource_url(project.id, item.id), **meta}
+                for item, _path, meta in items]
         enabled = sum(1 for row in rows if row["enabled"])
         return {"summary": f"项目 {project.id} 共 {len(rows)} 个 Skill(启用 {enabled} 个)",
                 "skills": rows}
@@ -2773,7 +2790,11 @@ class AgentActionService:
                     if file not in package["files"]:
                         raise AgentToolError(
                             "not_found", f"该版本的 Skill 包里没有文件: {file}", 404)
-                    data = skill_version_library(project.id).read_bytes(
+                    project, _ = sync_project_skill_library(self.store, project)
+                    versions = (skill_version_library(project.id)
+                                if any(item.id == skill_id for item in project.skills)
+                                else global_skill_version_library())
+                    data = versions.read_bytes(
                         skill_id, file, package["revision"])
                     result.update(file=file, **self._history_content(data))
                 return result

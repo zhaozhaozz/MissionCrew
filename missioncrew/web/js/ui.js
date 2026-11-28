@@ -274,6 +274,8 @@ function isNearScrollBottom(element, threshold = 40) {
 
 let overview = {
   projects: [], tasks: [], roles: [], role_templates: [],
+  global_guidelines: [], global_skills: [],
+  disabled_global_guidelines: [], disabled_global_skills: [],
   channels: [], backends: [], boards: [], board_sources: [], automations: [],
 };
 let currentProject = localStorage.getItem("mc.project") || null;
@@ -298,6 +300,98 @@ let tasksScopeKey = null;
 const projRoles = () => overview.roles.filter(r => r.project_id === currentProject);
 const activeProjRoles = () => projRoles().filter(role => role.enabled !== false);
 const globalRoleTemplates = () => overview.role_templates || [];
+const globalGuidelines = () => overview.global_guidelines || [];
+const globalSkills = () => overview.global_skills || [];
+
+// 项目生效准则：全局准则与项目准则合并，同名以项目覆盖为准；未覆盖时按本项目启停叠加。
+function effectiveProjGuidelines() {
+  const project = projObj();
+  if (!project) return [];
+  const localItems = project.guidelines || [];
+  const localMap = new Map(localItems.map(item => [item.name, item]));
+  const globalMap = new Map(globalGuidelines().map(item => [item.name, item]));
+  const disabled = new Set(overview.disabled_global_guidelines || []);
+  const result = [];
+  for (const item of globalGuidelines()) {
+    if (localMap.has(item.name)) {
+      result.push({
+        ...localMap.get(item.name),
+        scope: "project",
+        inherited: false,
+        overridden: true,
+        has_global: true,
+        global_enabled: item.enabled !== false,
+      });
+    } else {
+      result.push({
+        ...item,
+        scope: "global",
+        inherited: true,
+        overridden: false,
+        has_global: true,
+        global_enabled: item.enabled !== false,
+        enabled: item.enabled !== false && !disabled.has(item.name),
+      });
+    }
+  }
+  for (const local of localItems) {
+    if (globalMap.has(local.name)) continue;
+    result.push({
+      ...local,
+      scope: "project",
+      inherited: false,
+      overridden: false,
+      has_global: false,
+      global_enabled: null,
+    });
+  }
+  return result.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+
+// 项目生效 Skills：全局 Skill 与项目 Skill 合并，同 id 以项目覆盖为准；未覆盖时按本项目启停叠加。
+function effectiveProjSkills() {
+  const project = projObj();
+  if (!project) return [];
+  const localItems = project.skills || [];
+  const localMap = new Map(localItems.map(item => [item.id, item]));
+  const globalMap = new Map(globalSkills().map(item => [item.id, item]));
+  const disabled = new Set(overview.disabled_global_skills || []);
+  const result = [];
+  for (const item of globalSkills()) {
+    if (localMap.has(item.id)) {
+      result.push({
+        ...localMap.get(item.id),
+        scope: "project",
+        inherited: false,
+        overridden: true,
+        has_global: true,
+        global_enabled: item.enabled !== false,
+      });
+    } else {
+      result.push({
+        ...item,
+        scope: "global",
+        inherited: true,
+        overridden: false,
+        has_global: true,
+        global_enabled: item.enabled !== false,
+        enabled: item.enabled !== false && !disabled.has(item.id),
+      });
+    }
+  }
+  for (const local of localItems) {
+    if (globalMap.has(local.id)) continue;
+    result.push({
+      ...local,
+      scope: "project",
+      inherited: false,
+      overridden: false,
+      has_global: false,
+      global_enabled: null,
+    });
+  }
+  return result.sort((a, b) => String(a.id).toLowerCase().localeCompare(String(b.id).toLowerCase()));
+}
 const channelIsGeneral = channel => channel.id === "general" || channel.id.endsWith(":general");
 const channelIsContent = channel => Boolean(channel.content_kind && channel.content_key);
 const channelActivity = channel => Number(channel.last_message_at || channel.created_at || 0);

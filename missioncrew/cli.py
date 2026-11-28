@@ -159,27 +159,27 @@ def project_add(file: Path = typer.Option(..., help="项目定义 YAML 文件"))
     p = Project.from_dict(data)
     store = _store()
     is_new = store.get_project(p.id) is None
-    new_roles = None
+    global_roles = None
     if is_new:
         try:
-            new_roles = seed_mod.project_roles_from_templates(store, p.id)
+            global_roles = seed_mod.validate_global_roles(store)
         except RuntimeError as exc:
             raise typer.BadParameter(str(exc))
-        # YAML 未写该键时用模板首项;显式写空字符串即无主控模式
+        # YAML 未写该键时用全局角色首项;显式写空字符串即无主控模式
         p.orchestrator_role_id = (str(data.get("orchestrator_role_id") or "")
                                   if "orchestrator_role_id" in data
-                                  else new_roles[0].id)
+                                  else global_roles[0].id)
     if (not is_new and p.orchestrator_role_id
             and store.get_role(p.id, p.orchestrator_role_id) is None):
         raise typer.BadParameter(f"主控角色不属于当前项目: @{p.orchestrator_role_id}")
     if (is_new and p.orchestrator_role_id
-            and p.orchestrator_role_id not in {role.id for role in new_roles}):
-        raise typer.BadParameter(f"主控角色不属于全局角色模板: @{p.orchestrator_role_id}")
+            and p.orchestrator_role_id not in {role.id for role in global_roles}):
+        raise typer.BadParameter(f"主控角色不属于全局角色: @{p.orchestrator_role_id}")
     store.put_project(p)
     materialize_project_skills(p, overwrite=True)
     sync_project_skill_library(store, p)
     if is_new:
-        seed_mod.init_project(store, p.id, new_roles)
+        seed_mod.init_project(store, p.id)
         library_for(p.id)
     typer.echo(f"项目已保存: {p.id}")
 
@@ -330,12 +330,17 @@ def chat_channels(create: Optional[str] = typer.Option(None, help="创建频道�
 
 @role_app.command("list")
 def role_list(project: Optional[str] = typer.Option(None, "-p", "--project")):
-    for r in _store().list_roles(project):
+    store = _store()
+    global_ids = {r.id for r in store.list_role_templates()}
+    explicit_keys = {(r.project_id, r.id) for r in store.list_project_roles()}
+    for r in store.list_roles(project):
         model = r.model or "(CLI 默认)"
         fixed = f" runtime={r.runtime_id or '(未配置)'}/{model}"
         if r.effort:
             fixed += f"/effort={r.effort}"
         state = " 状态=启用" if r.enabled else " 状态=停用"
+        if r.id in global_ids:
+            state += " [覆盖全局]" if (r.project_id, r.id) in explicit_keys else " [继承全局]"
         if r.manual_only:
             state += " 仅人工点名"
         if r.max_concurrency:

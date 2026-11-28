@@ -1,4 +1,4 @@
-"""角色端点:定义时固定 runtime/model 的角色 CRUD。"""
+"""角色端点:全局角色与项目角色的继承-覆盖 CRUD。"""
 from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
@@ -8,14 +8,30 @@ from ..core.models import ROLE_ABILITIES, Role
 from ..runtime import runtime_manager
 from .context import MENTION_ID_RE, ApiContext
 from .schemas import (RoleEnabledInput, RoleImport, RoleInput, RoleReorder,
-                      RoleTemplateImport, RoleTemplateInput, RoleTemplateReorder)
+                      RoleResetInput, RoleTemplateImport, RoleTemplateInput,
+                      RoleTemplateReorder)
 
 
 def register(app: FastAPI, ctx: ApiContext) -> None:
     store = ctx.store
 
+    def role_payload(role: Role, *,
+                     global_ids: set[str] | None = None,
+                     explicit_keys: set[tuple[str, str]] | None = None) -> dict:
+        has_global = (role.id in global_ids if global_ids is not None
+                      else store.get_role_template(role.id) is not None)
+        is_explicit = ((role.project_id, role.id) in explicit_keys
+                       if explicit_keys is not None
+                       else store.get_project_role(role.project_id, role.id) is not None)
+        return {
+            **role.to_dict(),
+            "has_global": has_global,
+            "inherited": has_global and not is_explicit,
+            "overridden": has_global and is_explicit,
+        }
+
     def validate_config(body: RoleInput | RoleTemplateInput) -> None:
-        """项目角色与全局模板共用同一套固定执行组合校验。"""
+        """项目角色与全局角色共用同一套固定执行组合校验。"""
         if not body.id.strip() or not MENTION_ID_RE.fullmatch(body.id):
             raise HTTPException(400, "角色 id 只能包含字母、数字、下划线、连字符")
         bad = [c for c in body.capabilities if c not in ROLE_ABILITIES]
@@ -53,6 +69,31 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             raise HTTPException(
                 409, f"主控角色 @{body.id} 不能设为仅人工点名；请先为项目选择其他主控")
 
+    def inheriting_orchestrator_projects(role_id: str) -> list[str]:
+        """找出把 role_id 设为项目主控且尚未在项目内覆盖该角色的项目 id。"""
+        projects = []
+        for project in store.list_projects():
+            if (project.orchestrator_role_id == role_id
+                    and store.get_project_role(project.id, role_id) is None):
+                projects.append(project.id)
+        return projects
+
+    def notify_global_role_updated(role_id: str, previous_global: Role | None) -> None:
+        """全局角色改动后通知所有继承它的项目刷新用量联动与并发调度。"""
+        for project in store.list_projects():
+            if store.get_project_role(project.id, role_id) is not None:
+                continue
+            resolved = store.get_role(project.id, role_id)
+            if resolved is None:
+                continue
+            prev = None
+            if previous_global is not None:
+                prev_data = previous_global.to_dict()
+                prev_data["project_id"] = project.id
+                prev = Role.from_dict(prev_data)
+            ctx.role_usage_linkage.role_updated(resolved, previous=prev)
+        ctx.chat.reschedule()
+
     def validate_import_roles(
             roles: list[RoleTemplateInput], existing_ids: set[str],
             overwrite_ids: list[str]) -> set[str]:
@@ -74,7 +115,12 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
 
     @app.get("/api/roles")
     def roles():
-        return [r.to_dict() for r in store.list_roles()]
+        global_ids = {r.id for r in store.list_role_templates()}
+        explicit_keys = {(r.project_id, r.id) for r in store.list_project_roles()}
+        return [
+            role_payload(r, global_ids=global_ids, explicit_keys=explicit_keys)
+            for r in store.list_roles()
+        ]
 
     @app.post("/api/roles")
     def save_role(body: RoleInput):
@@ -96,7 +142,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         ctx.role_usage_linkage.role_updated(role, previous=existing)
         ctx.chat.reschedule()   # 并发上限调高后,等待中的频道立即按新上限派发
         store.audit("human", "role_saved", detail=f"project={role.project_id} role={role.id}")
-        return store.get_role(role.project_id, role.id).to_dict()
+        return role_payload(store.get_role(role.project_id, role.id))
 
     @app.post("/api/roles/{role_id}/enabled")
     def set_role_enabled(role_id: str, body: RoleEnabledInput):
@@ -112,7 +158,28 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             "human", "role_enabled_changed",
             detail=f"project={project.id} role={role.id} enabled={str(role.enabled).lower()}",
         )
-        return role.to_dict()
+        return role_payload(role)
+
+    @app.post("/api/roles/{role_id}/reset")
+    def reset_role_to_global(role_id: str, body: RoleResetInput):
+        """放弃项目对同名全局角色的覆盖，恢复跟随全局角色。"""
+        project = ctx.must_project(body.project_id)
+        global_role = store.get_role_template(role_id)
+        if global_role is None:
+            raise HTTPException(404, f"不存在全局角色 @{role_id}")
+        if project.orchestrator_role_id == role_id and global_role.manual_only:
+            raise HTTPException(
+                409, f"全局角色 @{role_id} 已设为仅人工点名，不能作为项目主控；"
+                     "请先切换项目主控后再恢复继承全局")
+        previous = store.get_role(project.id, role_id)
+        restored = store.reset_role_override(project.id, role_id)
+        if restored is None:
+            raise HTTPException(404, "角色不存在")
+        ctx.role_usage_linkage.role_updated(restored, previous=previous)
+        ctx.chat.reschedule()
+        store.audit("human", "role_reset_to_global",
+                    detail=f"project={project.id} role={role_id}")
+        return role_payload(restored)
 
     @app.post("/api/roles/reorder")
     def reorder_roles(body: RoleReorder):
@@ -121,8 +188,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         if set(body.ids) != set(current) or len(body.ids) != len(current):
             raise HTTPException(400, "ids 必须恰好包含该项目的全部角色,不重不漏")
         for i, rid in enumerate(body.ids):
-            current[rid].sort_order = (i + 1) * 10
-            store.put_role(current[rid])
+            store.set_role_sort_order(body.project_id, rid, (i + 1) * 10)
         store.audit("human", "roles_reordered",
                     detail=f"project={body.project_id} order={','.join(body.ids)}")
         return {"ok": True, "ids": body.ids}
@@ -166,12 +232,18 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
 
     @app.delete("/api/roles/{role_id}")
     def delete_role(role_id: str, project_id: str):
-        if store.get_role(project_id, role_id) is None:
+        role = store.get_role(project_id, role_id)
+        if role is None:
             raise HTTPException(404, "角色不存在")
         project = ctx.must_project(project_id)
         if project.orchestrator_role_id == role_id:
             raise HTTPException(409, "不能删除项目主控角色；请先为项目选择其他主控")
-        role = store.get_role(project_id, role_id)
+        if store.get_role_template(role_id) is not None:
+            if store.get_project_role(project_id, role_id) is not None:
+                raise HTTPException(
+                    409, "该角色覆盖了全局角色，不能删除；如需改回跟随全局请点击「恢复继承全局」，或临时停用")
+            raise HTTPException(
+                409, "该角色继承自全局，不能在项目内删除；可临时停用，或在全局设置中删除")
         item = recycle_role(store, project, role, actor="human")
         return {"ok": True, "recycle_item": item}
 
@@ -182,14 +254,21 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     @app.post("/api/role-templates")
     def save_role_template(body: RoleTemplateInput):
         validate_config(body)
+        if body.manual_only:
+            blocked = inheriting_orchestrator_projects(body.id)
+            if blocked:
+                raise HTTPException(
+                    409, f"全局角色 @{body.id} 正被项目 {', '.join(blocked)} 继承为主控，"
+                         "不能设为仅人工点名；请先切换项目主控")
         data = body.model_dump()
         data["project_id"] = ""
+        existing = store.get_role_template(body.id)
         if data["sort_order"] is None:
-            existing = store.get_role_template(body.id)
             data["sort_order"] = existing.sort_order if existing else 10 + max(
                 (role.sort_order for role in store.list_role_templates()), default=0)
         role = Role(**data)
         store.put_role_template(role)
+        notify_global_role_updated(role.id, existing)
         store.audit("human", "role_template_saved", detail=f"role={role.id}")
         return role.to_dict()
 
@@ -197,7 +276,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     def reorder_role_templates(body: RoleTemplateReorder):
         current = {role.id: role for role in store.list_role_templates()}
         if set(body.ids) != set(current) or len(body.ids) != len(current):
-            raise HTTPException(400, "ids 必须恰好包含全部全局角色模板,不重不漏")
+            raise HTTPException(400, "ids 必须恰好包含全部全局角色,不重不漏")
         for i, role_id in enumerate(body.ids):
             current[role_id].sort_order = (i + 1) * 10
             store.put_role_template(current[role_id])
@@ -210,6 +289,13 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         current = {role.id: role for role in store.list_role_templates()}
         overwritten = validate_import_roles(
             body.roles, set(current), body.overwrite_ids)
+        for item in body.roles:
+            if item.manual_only:
+                blocked = inheriting_orchestrator_projects(item.id)
+                if blocked:
+                    raise HTTPException(
+                        409, f"全局角色 @{item.id} 正被项目 {', '.join(blocked)} 继承为主控，"
+                             "不能设为仅人工点名；请先切换项目主控")
         next_order = 10 + max((role.sort_order for role in current.values()), default=0)
         imported: list[str] = []
         for item in body.roles:
@@ -223,6 +309,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             if previous is None:
                 next_order += 10
             store.put_role_template(role)
+            notify_global_role_updated(role.id, previous)
             imported.append(role.id)
         store.audit(
             "human", "role_templates_imported",
@@ -238,9 +325,14 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     @app.delete("/api/role-templates/{role_id}")
     def delete_role_template(role_id: str):
         if store.get_role_template(role_id) is None:
-            raise HTTPException(404, "全局角色模板不存在")
+            raise HTTPException(404, "全局角色不存在")
         if len(store.list_role_templates()) <= 1:
-            raise HTTPException(409, "至少保留一个全局角色模板,用于新项目主控")
+            raise HTTPException(409, "至少保留一个全局角色,用于新项目主控")
+        blocked = inheriting_orchestrator_projects(role_id)
+        if blocked:
+            raise HTTPException(
+                409, f"全局角色 @{role_id} 正被项目 {', '.join(blocked)} 继承为主控，"
+                     "请先切换该项目主控或在该项目中覆盖后再删除")
         store.delete_role_template(role_id)
         store.audit("human", "role_template_deleted", detail=f"role={role_id}")
         return {"ok": True}

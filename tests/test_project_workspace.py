@@ -733,6 +733,8 @@ def test_all_project_directories_are_assembled_for_chat(seeded, tmp_path):
     )
     shared = [str(repo_a.resolve()), str(repo_b.resolve()), str(library.root.resolve())]
     skill_root = str(project_skill_library_dir("webshop").resolve())
+    from missioncrew.collab.skills import global_skill_library_dir
+    global_skill_root = str(global_skill_library_dir().resolve())
     guideline_view = str(guideline_context_dir(project))
     skill_view = str(skill_context_dir(project))
     chat_workspace = str(Path(chat_cfg.env["MISSIONCREW_WORKSPACE"]).resolve())
@@ -741,8 +743,8 @@ def test_all_project_directories_are_assembled_for_chat(seeded, tmp_path):
     credential_view = str(credential_context_dir("webshop"))
     channel_workdir = str(Path(chat_cfg.workdir).resolve())
     assert chat_cfg.allowed_dirs == [
-        *shared, chat_workspace, guideline_view, skill_view, skill_root, credential_view,
-        platform_docs, channel_workdir]
+        *shared, chat_workspace, guideline_view, skill_view, skill_root,
+        global_skill_root, credential_view, platform_docs, channel_workdir]
     assert chat_cfg.runtime_policy.readable_paths == chat_cfg.allowed_dirs
     assert chat_cfg.runtime_policy.writable_paths == chat_cfg.allowed_dirs
     assert chat_cfg.runtime_policy.permissions.filesystem == "full-access"
@@ -2332,7 +2334,8 @@ def test_overview_is_layered_thin_with_on_demand_content_and_etag(seeded):
     # 全局总览只含全局集合;项目内数据走分层端点
     response = client.get("/api/overview")
     overview = response.json()
-    assert sorted(overview) == ["backends", "projects", "role_templates"]
+    assert sorted(overview) == [
+        "backends", "global_guidelines", "global_skills", "projects", "role_templates"]
     project = next(p for p in overview["projects"] if p["id"] == "webshop")
     guideline = next(g for g in project["guidelines"]
                      if g["name"] == "release-flow")
@@ -2346,9 +2349,12 @@ def test_overview_is_layered_thin_with_on_demand_content_and_etag(seeded):
     repeat = client.get("/api/overview", headers={"If-None-Match": etag})
     assert repeat.status_code == 304 and not repeat.content
 
-    # 项目内总览:角色/面板/自动化
+    # 项目内总览:角色/面板/自动化/本项目停用的全局项
     scoped = client.get("/api/projects/webshop/overview").json()
-    assert {"roles", "boards", "automations"} <= set(scoped)
+    assert {
+        "roles", "boards", "automations",
+        "disabled_global_guidelines", "disabled_global_skills",
+    } <= set(scoped)
     assert any(role["id"] == "dev" for role in scoped["roles"])
 
     # 任务按项目 + 归档态取:默认 active,不带 body,counts 是全量口径

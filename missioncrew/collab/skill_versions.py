@@ -10,7 +10,7 @@ import tempfile
 import threading
 from pathlib import Path, PurePosixPath
 
-from ..core.config import projects_dir
+from ..core.config import global_dir, projects_dir
 
 
 _ID_RE = re.compile(r"[\w-]+")
@@ -42,14 +42,20 @@ def _safe_relative(value: str) -> str:
 class SkillVersionLibrary:
     """以临时工作树提交有效 Skill 包，历史仓库不暴露给 Runtime。"""
 
-    def __init__(self, project_id: str):
-        if not _ID_RE.fullmatch(project_id):
-            raise ValueError("项目 id 只能包含字母、数字、下划线、连字符")
-        self.project_id = project_id
-        self.project_root = projects_dir() / project_id
+    def __init__(self, project_id: str, *, root_dir: Path | None = None):
+        if root_dir is None:
+            if not _ID_RE.fullmatch(project_id):
+                raise ValueError("项目 id 只能包含字母、数字、下划线、连字符")
+            self.project_id = project_id
+            self.project_root = projects_dir() / project_id
+            lock_key = project_id
+        else:
+            self.project_id = ""
+            self.project_root = root_dir
+            lock_key = f"root:{self.project_root.resolve()}"
         self.repo = self.project_root / "skill-history.git"
         self.marker = self.project_root / ".skill-history-version"
-        self._lock = _project_lock(project_id)
+        self._lock = _project_lock(lock_key)
         with self._lock:
             self.project_root.mkdir(parents=True, exist_ok=True)
             if not self.repo.exists():
@@ -61,7 +67,7 @@ class SkillVersionLibrary:
                         dir=self.project_root, prefix=".skill-history-init-") as worktree:
                     self._commit(
                         Path(worktree), "platform",
-                        "Initialize project Skill history", allow_empty=True)
+                        "Initialize Skill history", allow_empty=True)
 
     def _git(self, *args: str, worktree: Path | None = None,
              check: bool = True, text: bool = True) -> subprocess.CompletedProcess:
@@ -323,3 +329,7 @@ class SkillVersionLibrary:
 
 def skill_version_library(project_id: str) -> SkillVersionLibrary:
     return SkillVersionLibrary(project_id)
+
+
+def global_skill_version_library() -> SkillVersionLibrary:
+    return SkillVersionLibrary("", root_dir=global_dir())

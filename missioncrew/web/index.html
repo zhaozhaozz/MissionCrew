@@ -237,7 +237,7 @@
           <button class="ghost" style="margin-left:8px" onclick="editRole(null)">+ 新建角色</button>
           <button class="ghost" onclick="chooseRoleImportFile('project')">导入</button>
           <button class="ghost" onclick="openRoleExportDialog('project')">导出</button></h2>
-        <p class="muted">新增角色时可从全局角色模板导入后再调整；角色定位(人格)是"选人"的专长画像,供人类或主控调度时挑人,不是任务描述。启停开关只控制新任务，不中断当前运行，也不删除角色配置和历史；项目主控需先切换后才能停用。</p>
+        <p class="muted">项目默认继承全局角色；在项目里修改某个继承角色后会转为本项目覆盖，不再随全局更新，可随时点击「恢复继承全局」。新增角色时也可从全局角色预填后再调整；角色定位(人格)是"选人"的专长画像，供人类或主控调度时挑人，不是任务描述。启停开关只控制本项目的新任务且不解除全局继承，不中断当前运行；项目主控需先切换后才能停用。</p>
         <table class="mgr" id="role-table"></table>
       </div>
       <div class="section" id="sec-proj-credentials">
@@ -259,23 +259,27 @@
 
     <div id="guidelines-view" class="page">
       <div class="section content-workspace">
-        <section class="config-editor-pane form single-pane-editor guideline-workspace" id="guideline-editor"></section>
+        <div class="guideline-workspace">
+          <div class="config-scope-bar" id="guideline-scope-bar" hidden></div>
+          <section class="config-editor-pane form single-pane-editor guideline-editor-pane" id="guideline-editor"></section>
+        </div>
       </div>
     </div>
 
     <div id="skills-view" class="page">
       <div class="section content-workspace">
         <div class="guideline-workspace skill-workspace">
+          <div class="config-scope-bar" id="skill-scope-bar" hidden></div>
           <div class="skill-page-head">
             <div class="skill-head-row">
-              <h2>项目 Skills <span class="muted" id="skill-proj-label"></span></h2>
+              <h2><span id="skill-page-title">项目 Skills</span> <span class="muted" id="skill-proj-label"></span></h2>
               <div class="content-topbar-actions">
                 <input id="skill-zip-input" type="file" accept=".zip,application/zip" hidden
                   onchange="importSkillZip(this)">
                 <button class="ghost compact" onclick="document.getElementById('skill-zip-input').click()">上传 ZIP</button>
                 <button class="ghost compact" onclick="openSkillFolderImport()">导入本地目录</button>
                 <button class="ghost compact" onclick="rescanSkillLibrary()">重新扫描</button>
-                <button class="ghost compact" onclick="editSkill(null)">＋ 新建</button>
+                <button class="ghost compact" onclick="newSkillInCurrentScope()">＋ 新建</button>
               </div>
             </div>
             <div class="skill-library-box" id="skill-library-info"></div>
@@ -362,22 +366,50 @@
     </div>
 
     <div id="settings-view" class="page">
-      <div class="section">
-        <h2>新项目角色模板
+      <div class="subnav">
+        <a onclick="scrollToSec('sec-global-roles')">全局角色</a>
+        <a onclick="scrollToSec('sec-global-guidelines')">全局准则</a>
+        <a onclick="scrollToSec('sec-global-skills')">全局 Skills</a>
+        <a onclick="scrollToSec('sec-global-runtimes')">运行时</a>
+        <a onclick="scrollToSec('sec-global-models')">自定义模型</a>
+        <a onclick="scrollToSec('webhook-source-section')">Webhook 来源</a>
+        <a onclick="scrollToSec('notify-settings-section')">浏览器通知</a>
+        <a onclick="scrollToSec('global-credential-section')">凭据</a>
+      </div>
+      <div class="section" id="sec-global-roles">
+        <h2>全局角色（所有项目默认继承）
           <button class="ghost" style="margin-left:8px" onclick="editGlobalRoleTemplate(null)">＋ 新建角色</button>
           <button class="ghost" onclick="chooseRoleImportFile('global')">导入</button>
           <button class="ghost" onclick="openRoleExportDialog('global')">导出</button></h2>
-        <p class="muted">新项目创建时会复制这里的角色列表；拖动可调整顺序，第一项是新项目的默认主控。修改模板不会影响已有项目。</p>
+        <p class="muted">所有项目默认继承这里的角色，修改或新增会实时生效到未覆盖的项目；拖动可调整顺序，第一项是新项目的默认主控。项目单独修改过同名角色后即变为项目覆盖，不再跟随全局变化，但可在项目设置里随时点击「恢复继承全局」。</p>
         <table class="mgr" id="global-role-table"></table>
       </div>
-      <div class="section">
+      <div class="section" id="sec-global-guidelines">
+        <h2>全局准则（所有项目默认继承）
+          <button class="ghost" style="margin-left:8px" onclick="openGlobalGuidelineEditor(null)">＋ 新建全局准则</button></h2>
+        <p class="muted">全局准则对所有项目默认生效并装配到各项目 Agent 工作区；项目里可单独停用或按同名覆盖，覆盖后可在项目准则页随时点击「恢复继承全局」。</p>
+        <div class="runtime-table-wrap"><table class="mgr" id="global-guideline-table"></table></div>
+      </div>
+      <div class="section" id="sec-global-skills">
+        <h2>全局 Skills（所有项目默认继承）
+          <input id="global-skill-zip-input" type="file" accept=".zip,application/zip" hidden
+            onchange="importGlobalSkillZip(this)">
+          <button class="ghost" style="margin-left:8px" onclick="openGlobalSkillEditor(null)">＋ 新建全局 Skill</button>
+          <button class="ghost" onclick="document.getElementById('global-skill-zip-input').click()">上传 ZIP</button>
+          <button class="ghost" onclick="openGlobalSkillFolderImport()">导入本地目录</button>
+          <button class="ghost" onclick="rescanGlobalSkillLibrary()">重新扫描</button></h2>
+        <p class="muted">全局 Skill 对所有项目默认生效并链接到各项目工作区 <code>.missioncrew/skills/</code>；项目里可单独停用或按同 id 覆盖（会复制附属文件），覆盖后可在项目 Skill 页随时点击「恢复继承全局」。</p>
+        <div class="skill-library-box" id="global-skill-library-info"></div>
+        <div class="runtime-table-wrap" style="margin-top:8px"><table class="mgr" id="global-skill-table"></table></div>
+      </div>
+      <div class="section" id="sec-global-runtimes">
         <h2>运行时(本机 Agent CLI 工具,全局共享)
           <button class="ghost" style="margin-left:8px" onclick="detectBackends()">重新检测</button>
           <button class="ghost" id="btn-check-updates" onclick="checkUpdates()">检查更新</button></h2>
-        <p class="muted">这里只做工具的检测、启停与更新；固定执行组合、角色定位与偏好在上方的新项目角色模板或各项目角色配置中定义。</p>
+        <p class="muted">这里只做工具的检测、启停与更新；固定执行组合、角色定位与偏好在上方的全局角色或各项目角色配置中定义。</p>
         <table class="mgr" id="backend-table"></table>
       </div>
-      <div class="section">
+      <div class="section" id="sec-global-models">
         <h2>自定义模型接入(OpenAI / Anthropic 兼容 API)
           <button class="ghost" style="margin-left:8px" onclick="editModelProvider(null)">＋ 接入 API</button></h2>
         <p class="muted">接入任意 OpenAI / Anthropic 兼容的 API 端点：自建推理服务、网关代理、第三方托管都可以。
@@ -466,7 +498,7 @@
     <label>项目 id(创建后不可改)</label><input type="text" id="np-id" placeholder="例如 webshop">
     <label>名称</label><input type="text" id="np-name" placeholder="例如 WebShop 电商站">
     <label>一句话描述</label><input type="text" id="np-desc">
-    <p class="muted" id="np-role-summary">创建后复制全局角色模板并获得 general 频道；章程和准则到「项目设置」页补充。</p>
+    <p class="muted" id="np-role-summary">创建后默认继承全局角色、全局准则和全局 Skill，并获得 general 频道；章程和项目专属配置可到「项目设置」页补充。</p>
   </div>
   <div class="actions"><button class="action" onclick="createProject()">创建项目</button></div>
 </dialog>

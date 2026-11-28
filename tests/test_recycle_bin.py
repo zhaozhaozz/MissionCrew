@@ -58,8 +58,15 @@ def test_project_resources_share_one_recycle_bin_and_restore(seeded, tmp_path):
     resource = client.post(f"/api/projects/{project_id}/resources", json={
         "target": str(resource_dir), "name": "回收资源",
     }).json()
-    role = seeded.get_role(project_id, "reviewer")
-    assert role is not None
+    # 继承自全局的角色不能在项目内直接删除（需停用或全局删除）；新建一个项目独有角色测试回收站
+    assert client.delete(
+        "/api/roles/reviewer", params={"project_id": project_id}
+    ).status_code == 409
+    assert client.post("/api/roles", json={
+        "id": "custom-helper", "project_id": project_id,
+        "name": "项目助手", "runtime_id": "std-1", "capabilities": ["coding"],
+    }).status_code == 200
+    assert seeded.get_role(project_id, "custom-helper") is not None
 
     content_channels = {}
     for kind, key in (
@@ -83,7 +90,7 @@ def test_project_resources_share_one_recycle_bin_and_restore(seeded, tmp_path):
         client.delete(f"/api/projects/{project_id}/boards/recycle-board",
                       params={"actor_role_id": "lead"}),
         client.delete(f"/api/chat/channels/{channel['id']}"),
-        client.delete("/api/roles/reviewer", params={"project_id": project_id}),
+        client.delete("/api/roles/custom-helper", params={"project_id": project_id}),
         client.delete(f"/api/projects/{project_id}/resources/{resource['id']}"),
     ]
     assert all(response.status_code == 200 for response in responses)
@@ -129,7 +136,7 @@ def test_project_resources_share_one_recycle_bin_and_restore(seeded, tmp_path):
         "Restore", "Delete", "Save"]
     assert seeded.get_board(f"{project_id}:recycle-board") is not None
     assert seeded.get_channel(channel["id"]) is not None
-    assert seeded.get_role(project_id, "reviewer") is not None
+    assert seeded.get_role(project_id, "custom-helper") is not None
     assert any(item.id == resource["id"] for item in seeded.get_project(project_id).repos)
     # 页面对话频道也随回收站恢复,历史消息一并还原
     for (kind, key), old_channel_id in content_channels.items():

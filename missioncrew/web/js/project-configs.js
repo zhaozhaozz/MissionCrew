@@ -1,4 +1,6 @@
-/* ---- 项目准则 / Skills 全页管理与底部页面对话 ---- */
+/* ---- 项目/全局准则 / Skills 全页管理与底部页面对话 ---- */
+let guidelineScope = "project";   // "project" | "global"
+let skillScope = "project";       // "project" | "global"
 let selectedGuidelineName;
 let selectedSkillId;
 const GUIDELINE_MARKDOWN_PLACEHOLDER = "---\nname: \ndescription: \n---\n\n";
@@ -103,6 +105,8 @@ function renderProjectConfigPage(tab, force = false) {
 }
 
 function configChatContext() {
+  if (currentTab === "guidelines" && guidelineScope === "global") return null;
+  if (currentTab === "skills" && skillScope === "global") return null;
   const project = projObj();
   const target = CONFIG_CHAT_TARGETS[currentTab];
   if (!project || !CONFIG_CHAT_TABS.has(currentTab) || !target) return null;
@@ -110,7 +114,7 @@ function configChatContext() {
   let itemKey = "none";
   let contentKey = null;
   if (currentTab === "guidelines") {
-    const guideline = project.guidelines?.find(value => value.name === selectedGuidelineName);
+    const guideline = effectiveProjGuidelines().find(value => value.name === selectedGuidelineName);
     const draftName = guidelineFrontmatterValue(valueOf("gf-content"), "name");
     item = guideline ? `${guideline.name}（Markdown 文件${guidelineViewer.viewingRevision
       ? `，历史版本 ${guidelineViewer.viewingRevision.slice(0, 10)}` : ""}）`
@@ -118,7 +122,7 @@ function configChatContext() {
     itemKey = guideline?.name || "new";
     contentKey = guideline?.name || null;
   } else if (currentTab === "skills") {
-    const skill = project.skills?.find(value => value.id === selectedSkillId);
+    const skill = effectiveProjSkills().find(value => value.id === selectedSkillId);
     const draftName = guidelineFrontmatterValue(valueOf("sf-content"), "name");
     const draftId = skill ? skill.id : valueOf("sf-id").trim();
     item = skill ? `${draftName || skill.name || skill.id}（id: ${skill.id}${
@@ -193,8 +197,8 @@ function clippedConfigText(value, limit = 30000) {
 
 function configPageSnapshot(context) {
   if (context.tab === "guidelines") {
-    const guideline = projObj()?.guidelines
-      ?.find(value => value.name === selectedGuidelineName);
+    const guideline = effectiveProjGuidelines()
+      .find(value => value.name === selectedGuidelineName);
     const pageKey = selectedGuidelineName
       || guidelineFrontmatterValue(valueOf("gf-content"), "name") || "new-guideline.md";
     return {
@@ -946,23 +950,37 @@ bindDropZone("config-chat-input-wrap", configChatOnFiles);
 window.addEventListener("resize", applyConfigChatLayout);
 applyConfigChatLayout();
 
-/* ---- 准则文档：与版本化文档库共用 viewer.js 统一组件 ---- */
+/* ---- 准则文档：与版本化文档库共用 viewer.js 统一组件（支持项目与全局两层） ---- */
 let guidelineEditorSignature = null;
 
+function guidelineApiBase() {
+  return guidelineScope === "global"
+    ? "/api/global/guidelines"
+    : `/api/projects/${encodeURIComponent(currentProject)}/guidelines`;
+}
+
+function currentGuidelinesList() {
+  return guidelineScope === "global" ? globalGuidelines() : effectiveProjGuidelines();
+}
+
 function guidelineEditorStateSignature(guideline) {
-  return JSON.stringify([currentProject, selectedGuidelineName, guideline || null]);
+  return JSON.stringify([
+    guidelineScope,
+    guidelineScope === "global" ? "global" : currentProject,
+    selectedGuidelineName,
+    guideline || null,
+  ]);
 }
 
 function selectedGuideline() {
-  return (projObj()?.guidelines || []).find(item => item.name === selectedGuidelineName);
+  return currentGuidelinesList().find(item => item.name === selectedGuidelineName);
 }
 
 // 总览只带准则元信息与内容指纹,正文在进入查看/编辑时按需拉取。
 // 404(已被他处删除)回退占位内容;其他失败抛错,避免用占位文本覆盖真实正文。
 async function fetchGuidelineMarkdown() {
-  if (!currentProject || !selectedGuidelineName) return null;
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProject)}` +
-    `/guidelines/${encodeURIComponent(selectedGuidelineName)}`);
+  if ((guidelineScope !== "global" && !currentProject) || !selectedGuidelineName) return null;
+  const r = await fetch(`${guidelineApiBase()}/${encodeURIComponent(selectedGuidelineName)}`);
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`准则读取失败 (${r.status})`);
   return (await r.json()).markdown || null;
@@ -974,20 +992,24 @@ const guidelineViewer = createTextViewer({
   editorClass: "guideline-markdown-editor",
   previewClass: "guideline-markdown-preview",
   surfaceClass: "guideline-markdown-surface",
-  identity: () => JSON.stringify(
-    [currentProject, selectedGuidelineName, guidelineViewer.viewingRevision]),
+  identity: () => JSON.stringify([
+    guidelineScope,
+    guidelineScope === "global" ? "global" : currentProject,
+    selectedGuidelineName,
+    guidelineViewer.viewingRevision,
+  ]),
   // 总览里的内容指纹作版本标记:准则在别处被改写后按新指纹重新读取正文
   version: () => guidelineViewer.viewingRevision
     ? null : (selectedGuideline()?.markdown_fingerprint ?? null),
-  title: () => selectedGuidelineName || "新建准则",
+  title: () => selectedGuidelineName || (guidelineScope === "global" ? "新建全局准则" : "新建准则"),
   metaLine: () => "",
   editKind: () => "markdown",
   hasHistory: () => Boolean(selectedGuidelineName),
+  canRestore: () => guidelineScope === "global" || !selectedGuideline()?.inherited,
   loadView: async revision => {
     if (revision) {
       const version = await api("GET",
-        `/api/projects/${encodeURIComponent(currentProject)}/guidelines/` +
-        `${encodeURIComponent(selectedGuidelineName)}/history/${encodeURIComponent(revision)}`);
+        `${guidelineApiBase()}/${encodeURIComponent(selectedGuidelineName)}/history/${encodeURIComponent(revision)}`);
       return { kind: "markdown", content: version.markdown };
     }
     return { kind: "markdown",
@@ -996,51 +1018,108 @@ const guidelineViewer = createTextViewer({
   loadEdit: async () =>
     (await fetchGuidelineMarkdown()) || GUIDELINE_MARKDOWN_PLACEHOLDER,
   save: async content => {
-    const saved = await api("POST",
-      `/api/projects/${encodeURIComponent(currentProject)}/guidelines`, {
-        original_name: selectedGuidelineName,
-        markdown: content,
-        enabled: document.getElementById("gf-enabled")?.classList.contains("on") ?? true,
-      });
+    const wasInherited = guidelineScope === "project" && Boolean(selectedGuideline()?.inherited);
+    const saved = await api("POST", guidelineApiBase(), {
+      original_name: selectedGuidelineName,
+      markdown: content,
+      enabled: document.getElementById("gf-enabled")?.classList.contains("on") ?? true,
+    });
     selectedGuidelineName = saved.name;
     configEditorDirty.guidelines = false;
     await loadOverview();
     syncUrl();
-    toast("准则文档已保存", "success");
+    toast(guidelineScope === "global"
+      ? "全局准则已保存（已同步到所有继承项目）"
+      : (wasInherited ? "已保存为本项目覆盖，不再跟随全局准则更新" : "准则文档已保存"), "success");
   },
   listHistory: () => api("GET",
-    `/api/projects/${encodeURIComponent(currentProject)}/guidelines/` +
-    `${encodeURIComponent(selectedGuidelineName)}/history`),
+    `${guidelineApiBase()}/${encodeURIComponent(selectedGuidelineName)}/history`),
   compare: (from, to) => api("POST",
-    `/api/projects/${encodeURIComponent(currentProject)}/guidelines/` +
-    `${encodeURIComponent(selectedGuidelineName)}/compare`,
+    `${guidelineApiBase()}/${encodeURIComponent(selectedGuidelineName)}/compare`,
     { from_revision: from, to_revision: to }),
   restore: async revision => {
     if (!await uiConfirm(
       `把准则恢复到版本 ${revision.slice(0, 10)}？恢复会写入一个新版本，后续历史仍保留。`))
       throw new Error("cancelled");
     const restored = await api("POST",
-      `/api/projects/${encodeURIComponent(currentProject)}/guidelines/` +
-      `${encodeURIComponent(selectedGuidelineName)}/restore`, { revision });
+      `${guidelineApiBase()}/${encodeURIComponent(selectedGuidelineName)}/restore`, { revision });
     selectedGuidelineName = restored.name;
     configEditorDirty.guidelines = false;
     await loadOverview();
     syncUrl();
     toast(`准则已恢复，新版本 ${restored.revision.slice(0, 10)}`, "success");
   },
+  bannerHtml: mode => {
+    if (guidelineScope === "global") return "";
+    const guideline = selectedGuideline();
+    if (!guideline) return "";
+    if (guideline.inherited) {
+      if (mode === "edit") {
+        return `<div class="config-inherit-banner">
+          <span>保存修改后将在项目「${esc(currentProject)}」创建同名覆盖，不再随全局准则更新；之后可随时恢复继承全局。</span>
+          <span><button class="ghost compact" type="button" data-name="${esc(guideline.name)}"
+            onclick="openGlobalGuidelineEditor(this.dataset.name)">去全局编辑</button></span></div>`;
+      }
+      const statusHint = guideline.global_enabled === false
+        ? "（当前已在全局停用）"
+        : guideline.enabled === false ? "（已在本项目停用）" : "";
+      return `<div class="config-inherit-banner">
+        <span>此准则继承自<strong>全局准则</strong>${statusHint}，会随全局修改同步更新。</span>
+        <span><button class="ghost compact" type="button" data-name="${esc(guideline.name)}"
+          onclick="openGlobalGuidelineEditor(this.dataset.name)">去全局编辑</button></span></div>`;
+    }
+    if (guideline.overridden) {
+      return `<div class="config-inherit-banner overridden">
+        <span>此准则已在本项目覆盖同名全局准则，不再随全局更新。</span>
+        <span><button class="ghost compact" type="button" data-name="${esc(guideline.name)}"
+          onclick="resetProjectGuidelineToGlobal(this.dataset.name)">恢复继承全局</button>
+          <button class="ghost compact" type="button" data-name="${esc(guideline.name)}"
+          onclick="openGlobalGuidelineEditor(this.dataset.name)">查看全局版</button></span></div>`;
+    }
+    return "";
+  },
   extrasHtml: mode => {
     const guideline = selectedGuideline();
-    const deleteButton = guideline
+    const scopePill = guidelineScope === "global"
+      ? `<span class="pill role-inherit-pill">全局准则</span>`
+      : guideline?.inherited ? `<span class="pill role-inherit-pill">继承全局</span>`
+      : guideline?.overridden ? `<span class="pill role-override-pill">已覆盖全局</span>` : "";
+    const canDelete = Boolean(guideline) && (guidelineScope === "global" || !guideline.inherited);
+    const deleteButton = canDelete
       ? `<button class="danger" type="button" data-name="${esc(guideline.name)}"
           onclick="deleteGuideline(this.dataset.name)">删除</button>` : "";
+    const resetButton = guidelineScope === "project" && guideline?.overridden
+      ? `<button class="ghost compact" type="button" data-name="${esc(guideline.name)}"
+          onclick="resetProjectGuidelineToGlobal(this.dataset.name)">恢复继承全局</button>` : "";
     if (mode === "edit") {
-      return `<label class="guideline-enabled"><span>启用</span>
+      return `${scopePill}
+        <label class="guideline-enabled"><span>启用</span>
           <span class="switch ${guideline?.enabled === false ? "" : "on"}" id="gf-enabled"
             role="switch" tabindex="0"
             onclick="this.classList.toggle('on');guidelineViewer.markDirty()"></span></label>
+        ${resetButton}${deleteButton}`;
+    }
+    // 查看模式：全局准则与继承全局准则可直接切换启停，无需进入编辑或创建项目覆盖
+    if (guideline && guidelineScope === "global") {
+      const enabled = guideline.enabled !== false;
+      return `${scopePill}
+        <label class="guideline-enabled"><span>启用</span>
+          <span class="switch ${enabled ? "on" : ""}" role="switch" tabindex="0"
+            aria-checked="${enabled}"
+            onclick="toggleGlobalGuidelineEnabled(event, '${esc(guideline.name)}', ${!enabled})"></span></label>
         ${deleteButton}`;
     }
-    return deleteButton;
+    if (guideline && guideline.inherited) {
+      const enabled = guideline.enabled !== false;
+      const globalDisabled = guideline.global_enabled === false;
+      return `${scopePill}
+        <label class="guideline-enabled" title="${globalDisabled ? "该准则已在全局停用" : "只在本项目启停，不解除全局继承"}">
+          <span>本项目启用</span>
+          <span class="switch ${enabled ? "on" : ""}" role="switch" tabindex="0"
+            aria-checked="${enabled}" ${globalDisabled ? `aria-disabled="true"` : ""}
+            ${globalDisabled ? "" : `onclick="toggleProjectGuidelineEnabled(event, '${esc(guideline.name)}', ${!enabled})"`}></span></label>`;
+    }
+    return `${scopePill}${resetButton}${deleteButton}`;
   },
   scrollSelectors: () => ["#guidelines-view", "#gf-content", ".viewer-edit-preview"],
   onChange: () => updateConfigChatContext(),
@@ -1050,8 +1129,38 @@ const guidelineViewer = createTextViewer({
   },
 });
 
+function renderGuidelineScopeBar() {
+  const bar = document.getElementById("guideline-scope-bar");
+  if (!bar) return;
+  if (guidelineScope !== "global") {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const items = globalGuidelines();
+  const options = items.map(item =>
+    `<option value="${esc(item.name)}" ${item.name === selectedGuidelineName ? "selected" : ""}>${
+      esc(item.name)}${item.enabled === false ? " (停用)" : ""}</option>`).join("");
+  bar.hidden = false;
+  bar.innerHTML = `
+    <button class="ghost compact" type="button" onclick="switchTab('settings')">← 返回全局设置</button>
+    <strong>全局准则</strong>
+    <span class="muted">所有项目默认继承</span>
+    ${items.length ? `<select aria-label="切换全局准则" onchange="switchGlobalGuidelineFromBar(this.value)">
+      ${selectedGuidelineName === null ? `<option value="" selected>（新建全局准则）</option>` : ""}
+      ${options}</select>` : ""}
+    <span class="guideline-toolbar-spacer"></span>
+    <button class="ghost compact" type="button" onclick="openGlobalGuidelineEditor(null)">＋ 新建全局准则</button>`;
+}
+
+function switchGlobalGuidelineFromBar(name) {
+  if (!name) return;
+  void openGlobalGuidelineEditor(name);
+}
+
 function renderGuidelinesPage(force = false) {
-  const guidelines = projObj()?.guidelines || [];
+  renderGuidelineScopeBar();
+  const guidelines = currentGuidelinesList();
   if (selectedGuidelineName === undefined
       || (selectedGuidelineName !== null
           && !guidelines.some(item => item.name === selectedGuidelineName)))
@@ -1068,27 +1177,81 @@ function renderGuidelinesPage(force = false) {
 
 async function editGuideline(name) {
   if (!await guidelineViewer.confirmDiscard()) return;
+  guidelineScope = "project";
   selectedGuidelineName = name;
   guidelineViewer.activate();
   if (!name) guidelineViewer.mode = "edit";   // 新建准则直接进入编辑模式
   configChatSelection = null;
   configEditorDirty.guidelines = false;
-  if (currentTab !== "guidelines") switchTab("guidelines");
-  else { renderGuidelinesPage(true); syncUrl(); }
+  if (currentTab !== "guidelines") switchTab("guidelines", { keepScope: true });
+  else { renderGuidelinesPage(true); renderSidebar(); syncUrl(); }
 }
 
-async function deleteGuideline(name) {
+async function openGlobalGuidelineEditor(name) {
+  if (!await guidelineViewer.confirmDiscard()) return;
+  guidelineScope = "global";
+  selectedGuidelineName = name;
+  guidelineViewer.activate();
+  if (!name) guidelineViewer.mode = "edit";
+  configChatSelection = null;
+  configEditorDirty.guidelines = false;
+  if (currentTab !== "guidelines") switchTab("guidelines", { keepScope: true });
+  else { renderGuidelinesPage(true); renderSidebar(); syncUrl(); }
+}
+
+async function toggleProjectGuidelineEnabled(event, name, enabled) {
+  event?.stopPropagation?.();
+  await api("POST",
+    `/api/projects/${encodeURIComponent(currentProject)}/guidelines/${encodeURIComponent(name)}/enabled`,
+    { enabled });
+  await loadOverview();
+  renderGuidelinesPage(true);
+  toast(enabled ? `已在本项目启用「${name}」` : `已在本项目停用「${name}」（仍保持全局继承）`, "success");
+}
+
+async function resetProjectGuidelineToGlobal(name) {
   if (!await uiConfirm(
-      `将准则文档「${name}」移入项目回收站？（关联的页面对话频道也会移入回收站）`)) return;
-  const context = configChatContext();
-  await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/guidelines/${encodeURIComponent(name)}`);
-  if (context) forgetConfigChatBinding(context);
-  selectedGuidelineName = undefined;
+    `放弃项目「${currentProject}」对准则「${name}」的覆盖，恢复继承全局准则？（项目覆盖版会移入项目回收站）`,
+    "恢复继承全局",
+  )) return;
+  await api("POST",
+    `/api/projects/${encodeURIComponent(currentProject)}/guidelines/${encodeURIComponent(name)}/reset`);
   guidelineViewer.activate();
   configEditorDirty.guidelines = false;
   await loadOverview();
   renderGuidelinesPage(true);
-  toast("准则文档已移入回收站", "success");
+  toast(`准则「${name}」已恢复继承全局`, "success");
+}
+
+async function deleteGuideline(name) {
+  if (guidelineScope === "global") {
+    if (!await uiConfirm(
+      `删除全局准则「${name}」？所有仍在继承它的项目将不再看到此准则；项目里同名覆盖的副本不受影响（Git 历史仍保留）。`,
+      "删除全局准则",
+    )) return;
+    await api("DELETE", `/api/global/guidelines/${encodeURIComponent(name)}`);
+    selectedGuidelineName = undefined;
+    guidelineViewer.activate();
+    configEditorDirty.guidelines = false;
+    await loadOverview();
+    renderGuidelinesPage(true);
+    toast("全局准则已删除", "success");
+    return;
+  }
+  const guideline = selectedGuideline();
+  const prompt = guideline?.overridden
+    ? `将本项目覆盖的准则「${name}」移入项目回收站？删除后本项目会恢复继承同名全局准则。（关联的页面对话频道也会移入回收站）`
+    : `将准则文档「${name}」移入项目回收站？（关联的页面对话频道也会移入回收站）`;
+  if (!await uiConfirm(prompt)) return;
+  const context = configChatContext();
+  await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/guidelines/${encodeURIComponent(name)}`);
+  if (context) forgetConfigChatBinding(context);
+  selectedGuidelineName = guideline?.overridden ? name : undefined;
+  guidelineViewer.activate();
+  configEditorDirty.guidelines = false;
+  await loadOverview();
+  renderGuidelinesPage(true);
+  toast(guideline?.overridden ? "已移入回收站并恢复继承全局准则" : "准则文档已移入回收站", "success");
 }
 
 /* ---- Skills ---- */
@@ -1104,28 +1267,87 @@ let skillHistoryRows = null;
 let skillCompareRevisions = [];
 let skillCompareResult = null;
 
+function skillApiBase() {
+  return skillScope === "global"
+    ? "/api/global/skills"
+    : `/api/projects/${encodeURIComponent(currentProject)}/skills`;
+}
+
+function currentSkillsList() {
+  return skillScope === "global" ? globalSkills() : effectiveProjSkills();
+}
+
+function currentSkillCacheKey() {
+  return skillScope === "global" ? "__global__" : currentProject;
+}
+
 function skillMetadataSignature(skills) {
   // 总览与 skills/library 都带 instructions_fingerprint,以指纹代替全文比对
   return JSON.stringify((skills || []).map(skill => ({
     id: skill.id, name: skill.name, description: skill.description,
     instructions_fingerprint: skill.instructions_fingerprint, enabled: skill.enabled,
+    inherited: Boolean(skill.inherited), overridden: Boolean(skill.overridden),
   })));
 }
 
 function skillEditorStateSignature(skill, packageInfo) {
   return JSON.stringify([
-    currentProject, selectedSkillId, skill || null,
+    skillScope, currentSkillCacheKey(), selectedSkillId, skill || null,
     packageInfo ? packageInfo.content_version : null, skillViewingRevision,
   ]);
 }
 
+function renderSkillScopeBar() {
+  const bar = document.getElementById("skill-scope-bar");
+  const titleEl = document.getElementById("skill-page-title");
+  const labelEl = document.getElementById("skill-proj-label");
+  if (titleEl) titleEl.textContent = skillScope === "global" ? "全局 Skills" : "项目 Skills";
+  if (labelEl) {
+    labelEl.textContent = skillScope === "global"
+      ? "— 所有项目默认继承"
+      : `— 项目「${currentProject || "无"}」`;
+  }
+  if (!bar) return;
+  if (skillScope !== "global") {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const items = globalSkills();
+  const options = items.map(item =>
+    `<option value="${esc(item.id)}" ${item.id === selectedSkillId ? "selected" : ""}>${
+      esc(item.id)}${item.name && item.name !== item.id ? ` (${esc(item.name)})` : ""}${
+      item.enabled === false ? " [停用]" : ""}</option>`).join("");
+  bar.hidden = false;
+  bar.innerHTML = `
+    <button class="ghost compact" type="button" onclick="switchTab('settings')">← 返回全局设置</button>
+    <strong>全局 Skills</strong>
+    <span class="muted">所有项目默认继承</span>
+    ${items.length ? `<select aria-label="切换全局 Skill" onchange="switchGlobalSkillFromBar(this.value)">
+      ${selectedSkillId === null ? `<option value="" selected>（新建全局 Skill）</option>` : ""}
+      ${options}</select>` : ""}
+    <span class="guideline-toolbar-spacer"></span>
+    <button class="ghost compact" type="button" onclick="openGlobalSkillEditor(null)">＋ 新建全局 Skill</button>`;
+}
+
+function switchGlobalSkillFromBar(id) {
+  if (!id) return;
+  openGlobalSkillEditor(id);
+}
+
+function newSkillInCurrentScope() {
+  if (skillScope === "global") openGlobalSkillEditor(null);
+  else editSkill(null);
+}
+
 function renderSkillsPage(force = false) {
-  projectConfigLabel("skill-proj-label");
-  const skills = projObj()?.skills || [];
+  renderSkillScopeBar();
+  const cacheKey = currentSkillCacheKey();
+  const skills = currentSkillsList();
   if (selectedSkillId === undefined
       || (selectedSkillId !== null && !skills.some(item => item.id === selectedSkillId)))
     selectedSkillId = skills[0]?.id ?? null;
-  if (skillLibraryInfo?.project_id === currentProject
+  if (skillLibraryInfo?.cache_key === cacheKey
       && skillMetadataSignature(skillLibraryInfo.skills) !== skillMetadataSignature(skills))
     skillLibraryInfo = null;
   const skill = skills.find(item => item.id === selectedSkillId);
@@ -1134,39 +1356,42 @@ function renderSkillsPage(force = false) {
   if (force || (!configEditorDirty.skills && signature !== skillEditorSignature))
     renderSkillEditor(skill, packageInfo, signature);
   renderSkillLibraryStatus();
-  if (skillLibraryInfo?.project_id !== currentProject) loadSkillLibraryInfo();
+  if (skillLibraryInfo?.cache_key !== cacheKey) loadSkillLibraryInfo();
   updateConfigChatContext();
 }
 
 function loadSkillLibraryInfo() {
-  const projectId = currentProject;
-  if (!projectId) return Promise.resolve();
-  if (skillLibraryLoad?.projectId === projectId) return skillLibraryLoad.promise;
+  const scope = skillScope;
+  const cacheKey = currentSkillCacheKey();
+  if (scope !== "global" && !currentProject) return Promise.resolve();
+  if (skillLibraryLoad?.cacheKey === cacheKey) return skillLibraryLoad.promise;
   const request = (async () => {
     try {
-      const info = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/skills/library`);
-      if (projectId !== currentProject) return;
-      skillLibraryInfo = { ...info, project_id: projectId };
+      const info = await api("GET", `${skillApiBase()}/library`);
+      if (cacheKey !== currentSkillCacheKey()) return;
+      skillLibraryInfo = { ...info, cache_key: cacheKey };
+      if (scope === "global") globalSkillLibraryInfo = info;
       renderSkillsPage();
     } catch (_) { /* api() 已显示错误 */ }
   })();
   const tracked = request.finally(() => {
     if (skillLibraryLoad?.promise === tracked) skillLibraryLoad = null;
   });
-  skillLibraryLoad = { projectId, promise: tracked };
+  skillLibraryLoad = { cacheKey, promise: tracked };
   return tracked;
 }
 
 function renderSkillLibraryStatus() {
   const box = document.getElementById("skill-library-info");
   if (!box) return;
-  if (!skillLibraryInfo || skillLibraryInfo.project_id !== currentProject) {
-    box.innerHTML = `<span class="muted">正在读取项目 Skill 目录…</span>`;
+  const cacheKey = currentSkillCacheKey();
+  if (!skillLibraryInfo || skillLibraryInfo.cache_key !== cacheKey) {
+    box.innerHTML = `<span class="muted">正在读取${skillScope === "global" ? "全局" : "项目"} Skill 目录…</span>`;
     return;
   }
   const issues = skillLibraryInfo.issues || [];
   box.innerHTML = `
-    <span><strong>直接投放目录</strong> <code>${esc(skillLibraryInfo.path)}</code>
+    <span><strong>${skillScope === "global" ? "全局直接投放目录" : "直接投放目录"}</strong> <code>${esc(skillLibraryInfo.path)}</code>
       <span class="muted">复制含 SKILL.md 的 Skill 目录到此处，平台自动发现。</span></span>
     ${skillFolderImportOpen ? `<div class="skill-folder-import form">
       <label>包含一个或多个 Skill 的本地目录</label>
@@ -1185,7 +1410,7 @@ function renderSkillLibraryStatus() {
 
 function selectedSkillPackage() {
   if (skillViewingRevision) return skillHistoricalPackage;
-  return skillLibraryInfo?.project_id === currentProject
+  return skillLibraryInfo?.cache_key === currentSkillCacheKey()
     ? (skillLibraryInfo.skills || []).find(item => item.id === selectedSkillId) : null;
 }
 
@@ -1198,7 +1423,11 @@ function resetSkillHistoryState() {
   skillCompareResult = null;
 }
 
-function skillHistoryPanelHtml() {
+function skillCanRestore(skill) {
+  return skillScope === "global" || !skill?.inherited;
+}
+
+function skillHistoryPanelHtml(skill = null) {
   if (!skillHistoryOpen) return "";
   if (skillCompareResult) {
     if (skillCompareResult.loading)
@@ -1229,6 +1458,7 @@ function skillHistoryPanelHtml() {
   if (!skillHistoryRows.length)
     return `<section class="doc-history-panel"><div class="empty">暂无版本历史。</div></section>`;
   const full = skillCompareRevisions.length >= 2;
+  const canRestore = skillCanRestore(skill);
   return `<section class="doc-history-panel">
     <div class="doc-history-head"><h3>版本历史</h3>
       <span class="muted">每个版本包含 SKILL.md、scripts、references、assets 等完整目录内容</span>
@@ -1254,8 +1484,8 @@ function skillHistoryPanelHtml() {
           <td>${esc(row.actor)}</td><td>${esc(row.message)}</td><td>
             <button class="ghost compact" type="button" data-rev="${esc(row.revision)}"
               onclick="viewSkillRevision(this.dataset.rev)">查看</button>
-            <button class="ghost compact" type="button" data-rev="${esc(row.revision)}"
-              onclick="restoreSkillRevision(this.dataset.rev)">恢复</button>
+            ${canRestore ? `<button class="ghost compact" type="button" data-rev="${esc(row.revision)}"
+              onclick="restoreSkillRevision(this.dataset.rev)">恢复</button>` : ""}
           </td></tr>`;
       }).join("")}
     </table></div>
@@ -1263,13 +1493,12 @@ function skillHistoryPanelHtml() {
 }
 
 async function loadSkillHistory() {
-  if (!currentProject || !selectedSkillId) return;
-  const projectId = currentProject;
+  if ((skillScope !== "global" && !currentProject) || !selectedSkillId) return;
+  const cacheKey = currentSkillCacheKey();
   const skillId = selectedSkillId;
   try {
-    const rows = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/skills/` +
-      `${encodeURIComponent(skillId)}/history`);
-    if (projectId !== currentProject || skillId !== selectedSkillId) return;
+    const rows = await api("GET", `${skillApiBase()}/${encodeURIComponent(skillId)}/history`);
+    if (cacheKey !== currentSkillCacheKey() || skillId !== selectedSkillId) return;
     skillHistoryRows = rows;
     renderSkillsPage(true);
   } catch (_) { /* api() 已显示错误 */ }
@@ -1290,22 +1519,21 @@ function toggleSkillCompareRevision(revision) {
 }
 
 async function runSkillCompare() {
-  if (skillCompareRevisions.length !== 2 || !currentProject || !selectedSkillId) return;
-  const projectId = currentProject;
+  if (skillCompareRevisions.length !== 2 || (skillScope !== "global" && !currentProject) || !selectedSkillId) return;
+  const cacheKey = currentSkillCacheKey();
   const skillId = selectedSkillId;
   const [fromRevision, toRevision] = skillCompareRevisions;
   skillCompareResult = { loading: true };
   renderSkillsPage(true);
   try {
-    const result = await api("POST", `/api/projects/${encodeURIComponent(projectId)}/skills/` +
-      `${encodeURIComponent(skillId)}/compare`, {
-        from_revision: fromRevision, to_revision: toRevision,
-      });
-    if (projectId !== currentProject || skillId !== selectedSkillId) return;
+    const result = await api("POST", `${skillApiBase()}/${encodeURIComponent(skillId)}/compare`, {
+      from_revision: fromRevision, to_revision: toRevision,
+    });
+    if (cacheKey !== currentSkillCacheKey() || skillId !== selectedSkillId) return;
     skillCompareResult = result;
     renderSkillsPage(true);
   } catch (_) {
-    if (projectId === currentProject && skillId === selectedSkillId) {
+    if (cacheKey === currentSkillCacheKey() && skillId === selectedSkillId) {
       skillCompareResult = null;
       renderSkillsPage(true);
     }
@@ -1318,12 +1546,12 @@ function closeSkillCompare() {
 }
 
 async function viewSkillRevision(revision) {
-  if (!currentProject || !selectedSkillId) return;
-  const projectId = currentProject;
+  if ((skillScope !== "global" && !currentProject) || !selectedSkillId) return;
+  const cacheKey = currentSkillCacheKey();
   const skillId = selectedSkillId;
-  const info = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/skills/` +
-    `${encodeURIComponent(skillId)}/history/${encodeURIComponent(revision)}`);
-  if (projectId !== currentProject || skillId !== selectedSkillId) return;
+  const info = await api("GET",
+    `${skillApiBase()}/${encodeURIComponent(skillId)}/history/${encodeURIComponent(revision)}`);
+  if (cacheKey !== currentSkillCacheKey() || skillId !== selectedSkillId) return;
   skillViewingRevision = info.revision;
   skillHistoricalPackage = info;
   skillOpenFile = null;
@@ -1340,27 +1568,69 @@ function closeSkillRevision() {
 }
 
 async function restoreSkillRevision(revision) {
-  if (!currentProject || !selectedSkillId) return;
+  if ((skillScope !== "global" && !currentProject) || !selectedSkillId) return;
   if (!await uiConfirm(
       `将 Skill「${selectedSkillId}」的完整目录恢复到版本 ${revision.slice(0, 10)}？`)) return;
-  const projectId = currentProject;
+  const cacheKey = currentSkillCacheKey();
   const skillId = selectedSkillId;
-  await api("POST", `/api/projects/${encodeURIComponent(projectId)}/skills/` +
-    `${encodeURIComponent(skillId)}/restore`, { revision });
-  if (projectId !== currentProject || skillId !== selectedSkillId) return;
+  await api("POST", `${skillApiBase()}/${encodeURIComponent(skillId)}/restore`, { revision });
+  if (cacheKey !== currentSkillCacheKey() || skillId !== selectedSkillId) return;
   resetSkillHistoryState();
   skillOpenFile = null;
   configEditorDirty.skills = false;
   await loadOverview();
   skillLibraryInfo = null;
+  if (skillScope === "global") globalSkillLibraryInfo = null;
   await loadSkillLibraryInfo();
   renderSkillsPage(true);
   toast("Skill 完整目录已恢复，并已生成新版本", "success");
 }
 
+function skillInheritBannerHtml(skill) {
+  if (skillScope === "global" || !skill) return "";
+  if (skill.inherited) {
+    const statusHint = skill.global_enabled === false
+      ? "（当前已在全局停用）"
+      : skill.enabled === false ? "（已在本项目停用）" : "";
+    return `<div class="config-inherit-banner">
+      <span>此 Skill 继承自<strong>全局 Skill</strong>${statusHint}，会随全局修改同步更新；在下方修改并保存后将转为本项目覆盖（同时复制附属文件），不再跟随全局更新。</span>
+      <span><button class="ghost compact" type="button" data-id="${esc(skill.id)}"
+        onclick="openGlobalSkillEditor(this.dataset.id)">去全局编辑</button></span></div>`;
+  }
+  if (skill.overridden) {
+    return `<div class="config-inherit-banner overridden">
+      <span>此 Skill 已在本项目覆盖同名全局 Skill，不再随全局更新。</span>
+      <span><button class="ghost compact" type="button" data-id="${esc(skill.id)}"
+        onclick="resetProjectSkillToGlobal(this.dataset.id)">恢复继承全局</button>
+        <button class="ghost compact" type="button" data-id="${esc(skill.id)}"
+        onclick="openGlobalSkillEditor(this.dataset.id)">查看全局版</button></span></div>`;
+  }
+  return "";
+}
+
+function toggleSkillEnabledSwitch(event) {
+  const switchEl = event?.currentTarget;
+  if (!switchEl || switchEl.getAttribute("aria-disabled") === "true") return;
+  const skill = currentSkillsList().find(item => item.id === selectedSkillId);
+  const nextEnabled = !switchEl.classList.contains("on");
+  // 预览态对继承项/全局项直接切启停（不进入脏编辑，也不为继承项创建项目覆盖）
+  if (skill && skillMarkdownMode !== "edit" && !configEditorDirty.skills) {
+    if (skillScope === "global") {
+      void toggleGlobalSkillEnabled(event, skill.id, nextEnabled);
+      return;
+    }
+    if (skill.inherited) {
+      void toggleProjectSkillEnabled(event, skill.id, nextEnabled);
+      return;
+    }
+  }
+  switchEl.classList.toggle("on");
+  markConfigDirty("skills");
+}
+
 function renderSkillEditor(skill = undefined, packageInfo = undefined, signature = undefined) {
   if (skill === undefined)
-    skill = (projObj()?.skills || []).find(item => item.id === selectedSkillId);
+    skill = currentSkillsList().find(item => item.id === selectedSkillId);
   if (packageInfo === undefined) packageInfo = skill ? selectedSkillPackage() : null;
   const historical = Boolean(skillViewingRevision);
   if (!skill) skillMarkdownMode = "edit";
@@ -1369,7 +1639,7 @@ function renderSkillEditor(skill = undefined, packageInfo = undefined, signature
   // 避免用字段重建的草稿覆盖 frontmatter 附加属性。
   const loading = Boolean(skill) && !packageInfo;
   const root = document.getElementById("skill-editor");
-  const itemKey = `${currentProject}:${selectedSkillId ?? "new"}`;
+  const itemKey = `${skillScope}:${currentSkillCacheKey()}:${selectedSkillId ?? "new"}`;
   const scrollState = root.dataset.itemKey === itemKey
     ? captureScrollPositions([
       "#skills-view", "#sf-content", "#skill-markdown-preview",
@@ -1377,18 +1647,29 @@ function renderSkillEditor(skill = undefined, packageInfo = undefined, signature
     ]) : [];
   const viewerScrollState = scrollState.filter(
     position => position.selector === ".skill-file-viewer-body");
+  const isInherited = skillScope === "project" && Boolean(skill?.inherited);
+  const isOverridden = skillScope === "project" && Boolean(skill?.overridden);
+  const globalDisabled = isInherited && skill.global_enabled === false;
+  const canDelete = Boolean(skill) && (skillScope === "global" || !isInherited);
+  const canRestore = skillCanRestore(skill);
+  const scopePill = skillScope === "global"
+    ? `<span class="pill role-inherit-pill">全局 Skill</span>`
+    : isInherited ? `<span class="pill role-inherit-pill">继承全局</span>`
+    : isOverridden ? `<span class="pill role-override-pill">已覆盖全局</span>` : "";
+  const switchDisabled = historical || (globalDisabled && skillMarkdownMode !== "edit");
   root.innerHTML = `
     <div class="guideline-toolbar">
       ${skill
         ? `<div class="guideline-current-name"><span>id</span>
-            <code>${esc(skill.id)}</code></div>`
+            <code>${esc(skill.id)}</code> ${scopePill}</div>`
         : `<label class="guideline-toolbar-field"><span>id（保存后不可修改）</span>
             <input id="sf-id" value="" placeholder="例如 local-ci"
               oninput="markConfigDirty('skills')"></label>`}
-      <label class="guideline-enabled"><span>启用</span>
+      <label class="guideline-enabled" title="${globalDisabled ? "该 Skill 已在全局停用" : isInherited ? "预览态切换只影响本项目且不解除全局继承" : ""}">
+        <span>${isInherited ? "本项目启用" : "启用"}</span>
         <span class="switch ${skill?.enabled === false ? "" : "on"}" id="sf-enabled"
-          role="switch" tabindex="0" ${historical ? "aria-disabled=\"true\"" : ""}
-          ${historical ? "" : `onclick="this.classList.toggle('on');markConfigDirty('skills')"`}></span></label>
+          role="switch" tabindex="0" ${switchDisabled ? "aria-disabled=\"true\"" : ""}
+          ${switchDisabled ? "" : `onclick="toggleSkillEnabledSwitch(event)"`}></span></label>
       ${historical ? `<span class="guideline-history-badge">历史版本
         <code>${esc(skillViewingRevision.slice(0, 10))}</code></span>` : ""}
       <span class="guideline-toolbar-spacer"></span>
@@ -1400,18 +1681,21 @@ function renderSkillEditor(skill = undefined, packageInfo = undefined, signature
         <button class="ghost compact" id="skill-preview-button" type="button"
           onclick="setSkillMarkdownMode('preview')">预览</button>
       </div>`}
-      ${historical ? `<button class="action compact" type="button"
+      ${historical ? `${canRestore ? `<button class="action compact" type="button"
           data-rev="${esc(skillViewingRevision)}"
-          onclick="restoreSkillRevision(this.dataset.rev)">恢复此版本</button>
+          onclick="restoreSkillRevision(this.dataset.rev)">恢复此版本</button>` : ""}
         <button class="ghost compact" type="button" onclick="closeSkillRevision()">返回最新</button>` : `
+      ${isOverridden ? `<button class="ghost compact" type="button" data-id="${esc(skill.id)}"
+        onclick="resetProjectSkillToGlobal(this.dataset.id)">恢复继承全局</button>` : ""}
       <button class="action" type="button" ${loading ? "disabled" : ""}
-        onclick="saveSkill()">保存</button>
-      ${skill ? `<button class="danger" type="button" data-id="${esc(skill.id)}"
+        onclick="saveSkill()">${isInherited ? "保存为项目覆盖" : "保存"}</button>
+      ${canDelete ? `<button class="danger" type="button" data-id="${esc(skill.id)}"
         onclick="deleteSkill(this.dataset.id)">删除</button>` : ""}`}
       ${skill ? `<button class="ghost compact" type="button" onclick="toggleSkillHistory()">
         ${skillHistoryOpen ? "收起历史" : "版本历史"}</button>` : ""}
     </div>
-    ${skillHistoryPanelHtml()}
+    ${skillInheritBannerHtml(skill)}
+    ${skillHistoryPanelHtml(skill)}
     <div class="skill-main">
       ${skill ? `<aside class="skill-file-tree ${skillFileTreeCollapsed ? "collapsed" : ""}"
         id="skill-file-tree" style="width:${skillTreeWidth}px">
@@ -1522,6 +1806,13 @@ function setSkillMarkdownMode(mode) {
   preview.hidden = editing;
   document.getElementById("skill-edit-button")?.classList.toggle("active", editing);
   document.getElementById("skill-preview-button")?.classList.toggle("active", !editing);
+  const sw = document.getElementById("sf-enabled");
+  if (sw && !skillViewingRevision) {
+    const skill = currentSkillsList().find(item => item.id === selectedSkillId);
+    const blocked = !editing && skillScope === "project" && skill?.inherited && skill.global_enabled === false;
+    sw.setAttribute("aria-disabled", String(Boolean(blocked)));
+    sw.onclick = blocked ? null : toggleSkillEnabledSwitch;
+  }
   if (!editing) updateSkillMarkdownPreview();
 }
 
@@ -1534,15 +1825,14 @@ function isSkillMarkdownFile(path) {
 async function openSkillFile(path, restoreState = null) {
   if (!selectedSkillId) return;
   if (path.toLowerCase() === "skill.md") { closeSkillFile(); return; }
-  const projectId = currentProject;
+  const cacheKey = currentSkillCacheKey();
   const skillId = selectedSkillId;
   const revision = skillViewingRevision;
   skillOpenFile = path;
   const revisionQuery = revision ? `&revision=${encodeURIComponent(revision)}` : "";
   const data = await api("GET",
-    `/api/projects/${encodeURIComponent(projectId)}/skills/` +
-    `${encodeURIComponent(skillId)}/file?path=${encodeURIComponent(path)}${revisionQuery}`);
-  if (projectId !== currentProject || skillId !== selectedSkillId
+    `${skillApiBase()}/${encodeURIComponent(skillId)}/file?path=${encodeURIComponent(path)}${revisionQuery}`);
+  if (cacheKey !== currentSkillCacheKey() || skillId !== selectedSkillId
       || revision !== skillViewingRevision || skillOpenFile !== path) return;
   const viewer = document.getElementById("skill-file-viewer");
   if (!viewer) return;
@@ -1579,24 +1869,73 @@ function closeSkillFile() {
 }
 
 function editSkill(id) {
+  if (skillScope !== "project") {
+    skillScope = "project";
+    skillLibraryInfo = null;
+  }
   selectedSkillId = id;
   resetSkillHistoryState();
   skillOpenFile = null;
   skillMarkdownMode = id ? "preview" : "edit";
   configChatSelection = null;
   configEditorDirty.skills = false;
-  if (currentTab !== "skills") switchTab("skills");
-  else { renderSkillsPage(true); syncUrl(); }
+  if (currentTab !== "skills") switchTab("skills", { keepScope: true });
+  else { renderSkillsPage(true); renderSidebar(); syncUrl(); }
+}
+
+function openGlobalSkillEditor(id) {
+  if (skillScope !== "global") {
+    skillScope = "global";
+    skillLibraryInfo = null;
+  }
+  selectedSkillId = id;
+  resetSkillHistoryState();
+  skillOpenFile = null;
+  skillMarkdownMode = id ? "preview" : "edit";
+  configChatSelection = null;
+  configEditorDirty.skills = false;
+  if (currentTab !== "skills") switchTab("skills", { keepScope: true });
+  else { renderSkillsPage(true); renderSidebar(); syncUrl(); }
+}
+
+async function toggleProjectSkillEnabled(event, id, enabled) {
+  event?.stopPropagation?.();
+  await api("POST",
+    `/api/projects/${encodeURIComponent(currentProject)}/skills/${encodeURIComponent(id)}/enabled`,
+    { enabled });
+  await loadOverview();
+  skillLibraryInfo = null;
+  await loadSkillLibraryInfo();
+  renderSkillsPage(true);
+  toast(enabled ? `已在本项目启用 Skill「${id}」` : `已在本项目停用 Skill「${id}」（仍保持全局继承）`, "success");
+}
+
+async function resetProjectSkillToGlobal(id) {
+  if (!await uiConfirm(
+    `放弃项目「${currentProject}」对 Skill「${id}」的覆盖，恢复继承全局 Skill？（项目覆盖目录会移入项目回收站）`,
+    "恢复继承全局",
+  )) return;
+  await api("POST",
+    `/api/projects/${encodeURIComponent(currentProject)}/skills/${encodeURIComponent(id)}/reset`);
+  resetSkillHistoryState();
+  skillOpenFile = null;
+  configEditorDirty.skills = false;
+  await loadOverview();
+  skillLibraryInfo = null;
+  await loadSkillLibraryInfo();
+  renderSkillsPage(true);
+  toast(`Skill「${id}」已恢复继承全局`, "success");
 }
 
 async function saveSkill() {
   if (skillViewingRevision) return;
-  const skill = (projObj()?.skills || []).find(item => item.id === selectedSkillId);
+  const skill = currentSkillsList().find(item => item.id === selectedSkillId);
+  const wasInherited = skillScope === "project" && Boolean(skill?.inherited);
   const id = skill ? skill.id : document.getElementById("sf-id").value.trim();
   if (!id) { uiAlert("请输入 Skill id"); return; }
   const markdown = document.getElementById("sf-content")?.value;
   if (markdown == null) { uiAlert("SKILL.md 尚未加载完成，请稍候"); return; }
-  await api("POST", `/api/projects/${encodeURIComponent(currentProject)}/skills`, {
+  await api("POST", skillApiBase(), {
     id,
     markdown,
     enabled: document.getElementById("sf-enabled").classList.contains("on"),
@@ -1607,18 +1946,42 @@ async function saveSkill() {
   configEditorDirty.skills = false;
   await loadOverview();
   skillLibraryInfo = null;
+  if (skillScope === "global") globalSkillLibraryInfo = null;
   await loadSkillLibraryInfo();
   renderSkillsPage(true);
-  toast("Skill 已保存", "success");
+  toast(skillScope === "global"
+    ? "全局 Skill 已保存（已同步到所有继承项目）"
+    : (wasInherited ? "已保存为本项目覆盖，不再跟随全局 Skill 更新" : "Skill 已保存"), "success");
 }
 
 async function deleteSkill(id) {
-  if (!await uiConfirm(
-      `将 Skill「${id}」移入项目回收站？（关联的页面对话频道也会移入回收站）`)) return;
+  if (skillScope === "global") {
+    if (!await uiConfirm(
+      `删除全局 Skill「${id}」？所有仍在继承它的项目将不再可用；项目里同 id 覆盖的副本不受影响（Git 历史仍保留）。`,
+      "删除全局 Skill",
+    )) return;
+    await api("DELETE", `/api/global/skills/${encodeURIComponent(id)}`);
+    selectedSkillId = undefined;
+    resetSkillHistoryState();
+    skillOpenFile = null;
+    configEditorDirty.skills = false;
+    await loadOverview();
+    skillLibraryInfo = null;
+    globalSkillLibraryInfo = null;
+    await loadSkillLibraryInfo();
+    renderSkillsPage(true);
+    toast("全局 Skill 已删除", "success");
+    return;
+  }
+  const skill = currentSkillsList().find(item => item.id === id);
+  const prompt = skill?.overridden
+    ? `将本项目覆盖的 Skill「${id}」移入项目回收站？删除后本项目会恢复继承同名全局 Skill。（关联的页面对话频道也会移入回收站）`
+    : `将 Skill「${id}」移入项目回收站？（关联的页面对话频道也会移入回收站）`;
+  if (!await uiConfirm(prompt)) return;
   const context = configChatContext();
   await api("DELETE", `/api/projects/${encodeURIComponent(currentProject)}/skills/${encodeURIComponent(id)}`);
   if (context) forgetConfigChatBinding(context);
-  selectedSkillId = undefined;
+  selectedSkillId = skill?.overridden ? id : undefined;
   resetSkillHistoryState();
   skillOpenFile = null;
   configEditorDirty.skills = false;
@@ -1626,7 +1989,7 @@ async function deleteSkill(id) {
   skillLibraryInfo = null;
   await loadSkillLibraryInfo();
   renderSkillsPage(true);
-  toast("Skill 已移入回收站", "success");
+  toast(skill?.overridden ? "已移入回收站并恢复继承全局 Skill" : "Skill 已移入回收站", "success");
 }
 
 async function finishSkillImport(result) {
@@ -1635,19 +1998,21 @@ async function finishSkillImport(result) {
   resetSkillHistoryState();
   configEditorDirty.skills = false;
   skillLibraryInfo = null;
+  if (skillScope === "global") globalSkillLibraryInfo = null;
   await loadOverview();
   await loadSkillLibraryInfo();
   renderSkillsPage(true);
   const issueText = result.issues?.length ? `；${result.issues.length} 个条目未载入` : "";
-  toast(`已导入 ${result.imported?.length || 0} 个 Skill${issueText}`, "success", 5000);
+  toast(`已导入 ${result.imported?.length || 0} 个${skillScope === "global" ? "全局 " : ""}Skill${issueText}`,
+    "success", 5000);
   return true;
 }
 
 async function importSkillZip(input) {
   const file = input.files?.[0];
-  if (!file || !currentProject) return;
+  if (!file || (skillScope !== "global" && !currentProject)) return;
   const run = async overwrite => {
-    const url = `/api/projects/${encodeURIComponent(currentProject)}/skills/import-zip?overwrite=${overwrite}`;
+    const url = `${skillApiBase()}/import-zip?overwrite=${overwrite}`;
     const response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/zip", "X-MissionCrew-Filename": file.name },
@@ -1664,7 +2029,9 @@ async function importSkillZip(input) {
     let result = await run(false);
     if (result?.needs_confirmation) {
       const confirmed = await uiConfirm(
-        `以下 Skill 已存在：${result.conflicts.join("、")}。覆盖时旧目录会移入项目回收站，是否继续？`,
+        skillScope === "global"
+          ? `以下全局 Skill 已存在：${result.conflicts.join("、")}。覆盖会替换原全局目录（旧版本保留在 Git 历史），是否继续？`
+          : `以下 Skill 已存在：${result.conflicts.join("、")}。覆盖时旧目录会移入项目回收站，是否继续？`,
         "覆盖已有 Skill");
       if (confirmed) result = await run(true);
     }
@@ -1690,15 +2057,17 @@ function closeSkillFolderImport() {
 async function importSkillFolder(overwrite) {
   const path = document.getElementById("skill-import-path")?.value.trim();
   if (!path) { uiAlert("请选择本地 Skill 目录"); return; }
-  let result = await api("POST", `/api/projects/${encodeURIComponent(currentProject)}/skills/import-folder`, {
+  let result = await api("POST", `${skillApiBase()}/import-folder`, {
     path, overwrite,
   });
   if (result.needs_confirmation) {
     const confirmed = await uiConfirm(
-      `以下 Skill 已存在：${result.conflicts.join("、")}。覆盖时旧目录会移入项目回收站，是否继续？`,
+      skillScope === "global"
+        ? `以下全局 Skill 已存在：${result.conflicts.join("、")}。覆盖会替换原全局目录（旧版本保留在 Git 历史），是否继续？`
+        : `以下 Skill 已存在：${result.conflicts.join("、")}。覆盖时旧目录会移入项目回收站，是否继续？`,
       "覆盖已有 Skill");
     if (!confirmed) return;
-    result = await api("POST", `/api/projects/${encodeURIComponent(currentProject)}/skills/import-folder`, {
+    result = await api("POST", `${skillApiBase()}/import-folder`, {
       path, overwrite: true,
     });
   }
@@ -1707,10 +2076,11 @@ async function importSkillFolder(overwrite) {
 }
 
 async function rescanSkillLibrary() {
-  const info = await api("POST", `/api/projects/${encodeURIComponent(currentProject)}/skills/rescan`);
+  const info = await api("POST", `${skillApiBase()}/rescan`);
   resetSkillHistoryState();
-  skillLibraryInfo = { ...info, project_id: currentProject };
+  skillLibraryInfo = { ...info, cache_key: currentSkillCacheKey() };
+  if (skillScope === "global") globalSkillLibraryInfo = info;
   await loadOverview();
   renderSkillsPage(true);
-  toast(`已扫描 ${info.skills?.length || 0} 个 Skill`, "success");
+  toast(`已扫描 ${info.skills?.length || 0} 个${skillScope === "global" ? "全局 " : ""}Skill`, "success");
 }

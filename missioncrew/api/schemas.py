@@ -179,6 +179,15 @@ class RoleEnabledInput(BaseModel):
     enabled: bool
 
 
+class RoleResetInput(BaseModel):
+    project_id: str
+
+
+class EnabledInput(BaseModel):
+    enabled: bool
+    actor_role_id: Optional[str] = None
+
+
 class RoleTemplateReorder(BaseModel):
     ids: list[str]                 # 全部全局角色模板 id,按目标显示顺序排列
 

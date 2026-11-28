@@ -390,7 +390,7 @@ def recycle_skill(store: Store, project: Project, skill_id: str, *, actor: str) 
         if restored is not None:
             restored.enabled = skill.enabled
             store.put_project(rollback)
-            write_skill_context(rollback)
+            write_skill_context(rollback, store=store)
         _discard(project.id, manifest["id"])
         raise
     store.audit(actor, "skill_recycled",
@@ -607,7 +607,7 @@ def _restore_skill(store: Store, project: Project, manifest: dict,
         restored = next(item for item in current.skills if item.id == skill_id)
         restored.enabled = bool(manifest["metadata"].get("enabled", True))
         store.put_project(current)
-        write_skill_context(current)
+        write_skill_context(current, store=store)
     except Exception:
         shutil.rmtree(target, ignore_errors=True)
         rollback = store.get_project(project.id) or project
@@ -616,7 +616,7 @@ def _restore_skill(store: Store, project: Project, manifest: dict,
         sync_project_skill_library(
             store, rollback, audit=False, history_actor=actor,
             history_message=f"Rollback restore of Skill {skill_id}")
-        write_skill_context(rollback)
+        write_skill_context(rollback, store=store)
         raise
     return skill_resource_url(project.id, skill_id)
 

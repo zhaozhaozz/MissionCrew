@@ -98,8 +98,8 @@ def has_enabled_runtime(store: Store) -> bool:
     return any(b.enabled for b in store.list_backends())
 
 
-# 内置角色只用于首次初始化全局模板。之后全局模板由用户维护，新项目复制当前
-# 模板快照；模板或项目角色的后续修改互不联动。
+# 内置角色只用于首次初始化全局角色。全局角色采用继承-覆盖模式：所有项目默认继承
+# 全局角色，全局修改会实时反映到继承它的项目；项目单独修改同名角色后转为项目覆盖。
 def _builtin_role_templates() -> list[Role]:
     return [
         Role(id="lead", name="主管", color="#d97706",
@@ -148,20 +148,27 @@ def ensure_role_templates(store: Store) -> int:
     return len(roles)
 
 
-def project_roles_from_templates(store: Store, project_id: str) -> list[Role]:
-    """校验并复制当前全局模板，供新项目在写入前完整准备角色。"""
+def validate_global_roles(store: Store) -> list[Role]:
+    """校验当前全局角色是否可用，供新项目确定默认主控并直接继承。"""
     templates = store.list_role_templates()
     if not templates:
-        raise RuntimeError("全局角色模板为空,请先检测并启用 runtime,再到全局设置中配置角色")
-    roles = []
+        raise RuntimeError("全局角色为空,请先检测并启用 runtime,再到全局设置中配置角色")
     for template in templates:
         backend = store.get_backend(template.runtime_id)
         if backend is None:
             raise RuntimeError(
-                f"全局角色模板 @{template.id} 使用的 runtime 不存在: {template.runtime_id}")
+                f"全局角色 @{template.id} 使用的 runtime 不存在: {template.runtime_id}")
         if not backend.enabled:
             raise RuntimeError(
-                f"全局角色模板 @{template.id} 使用的 runtime 已停用: {template.runtime_id}")
+                f"全局角色 @{template.id} 使用的 runtime 已停用: {template.runtime_id}")
+    return templates
+
+
+def project_roles_from_templates(store: Store, project_id: str) -> list[Role]:
+    """校验全局角色并返回绑定到 project_id 的视图列表。"""
+    templates = validate_global_roles(store)
+    roles = []
+    for template in templates:
         data = template.to_dict()
         data["project_id"] = project_id
         roles.append(Role.from_dict(data))
@@ -169,14 +176,15 @@ def project_roles_from_templates(store: Store, project_id: str) -> list[Role]:
 
 
 def default_roles(store: Store, project_id: str) -> list[Role]:
-    """兼容旧调用名：默认角色现从可配置的全局模板复制。"""
+    """兼容旧调用名：返回按全局角色生成的项目视图。"""
     return project_roles_from_templates(store, project_id)
 
 
 def init_project(store: Store, project_id: str, roles: list[Role] | None = None) -> None:
-    """项目初始化:复制全局角色模板并创建 general 频道(已存在的不覆盖)。"""
-    for role in roles or project_roles_from_templates(store, project_id):
-        if store.get_role(project_id, role.id) is None:
+    """项目初始化:新项目默认直接继承全局角色，仅在显式传入 roles 时写入项目级覆盖，
+    并创建 general 频道(已存在的不覆盖)。"""
+    for role in roles or ():
+        if store.get_project_role(project_id, role.id) is None:
             store.put_role(role)
     if not store.list_channels(project_id):
         store.put_channel(Channel(id=f"{project_id}:general", name="general",
@@ -190,11 +198,9 @@ def seed(store: Store) -> None:
     for b in DEMO_BACKENDS:
         store.put_backend(b)
     ensure_role_templates(store)
-    demo_roles = project_roles_from_templates(store, DEMO_PROJECT.id)
-    DEMO_PROJECT.orchestrator_role_id = demo_roles[0].id
+    global_roles = validate_global_roles(store)
+    DEMO_PROJECT.orchestrator_role_id = global_roles[0].id
     store.put_project(DEMO_PROJECT)
-    for role in demo_roles:
-        store.put_role(role)
     if store.get_channel(DEFAULT_CHANNEL.id) is None:
         store.put_channel(DEFAULT_CHANNEL)
     store.audit("platform", "seeded", detail="演示数据已写入")
@@ -205,23 +211,29 @@ def ensure_default_project(store: Store) -> None:
     if store.list_projects() or not has_enabled_runtime(store):
         return
     ensure_role_templates(store)
-    roles = project_roles_from_templates(store, "default")
+    global_roles = validate_global_roles(store)
     store.put_project(Project(id="default", name="默认项目",
                               description="首次使用自动创建,可在项目页改名或新建其他项目",
-                              orchestrator_role_id=roles[0].id))
-    init_project(store, "default", roles)
+                              orchestrator_role_id=global_roles[0].id))
+    init_project(store, "default")
 
 
 def ensure_role_bindings(store: Store) -> int:
     """把旧版可选 pinned_* / 自动路由角色一次性迁移为固定 runtime/model。"""
     bound = 0
-    for role in store.list_roles():
+    for role in store.list_project_roles():
         if not role.runtime_id or store.get_backend(role.runtime_id) is None:
             if not _bind_role(store, role):
                 continue
             bound += 1
         # 即使已有固定组合也重写一次,清除旧 JSON 字段并落成新模型。
         store.put_role(role)
+    for role in store.list_role_templates():
+        if not role.runtime_id or store.get_backend(role.runtime_id) is None:
+            if not _bind_role(store, role):
+                continue
+            bound += 1
+        store.put_role_template(role)
     return bound
 
 
@@ -234,7 +246,7 @@ def migrate_project_fields(store: Store) -> int:
     migrated = 0
     for role in store.list_role_templates():
         store.put_role_template(role)
-    for role in store.list_roles():
+    for role in store.list_project_roles():
         store.put_role(role)   # 旧 traits 标签经 from_dict 迁移为 preference,重写落库
     for project in store.list_projects():
         changes = []

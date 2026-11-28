@@ -5,8 +5,8 @@ function openNewProject() {
   document.getElementById("np-desc").value = "";
   const templates = globalRoleTemplates();
   document.getElementById("np-role-summary").textContent = templates.length
-    ? `将复制 ${templates.length} 个全局角色模板，默认主控为 @${templates[0].id}；并创建 general 频道。`
-    : "当前没有全局角色模板，请先到全局设置中配置。";
+    ? `将继承 ${templates.length} 个全局角色，默认主控为 @${templates[0].id}；同时继承全局准则和全局 Skill，并创建 general 频道。`
+    : "当前没有全局角色，请先到全局设置中配置。";
   pdlg.showModal();
 }
 

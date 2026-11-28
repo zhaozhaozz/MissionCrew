@@ -11,6 +11,7 @@ import time
 from fastapi import FastAPI, Request
 
 from ..collab import board_sources
+from ..collab.guidelines import sync_global_guideline_library
 from ..collab.skills import sync_all_project_skill_libraries
 from ..collab.resource_urls import (automation_resource_url,
                                     dashboard_resource_url,
@@ -27,7 +28,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
 
     @app.get("/api/overview")
     def overview(request: Request):
-        # 用户可直接向项目 skills/ 投放目录；轮询总览时自动发现并同步。
+        # 用户可直接向全局或项目 skills/ 投放目录；轮询总览时自动发现并同步。
+        sync_global_guideline_library(store)
         sync_all_project_skill_libraries(store)
 
         def project_data(project):
@@ -50,15 +52,30 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             ]
             return data
 
+        global_guidelines = [
+            {"name": item.name, "description": item.description,
+             "enabled": item.enabled,
+             "markdown_fingerprint": text_fingerprint(item.render_markdown())}
+            for item in store.list_global_guidelines()
+        ]
+        global_skills = [
+            {"id": item.id, "name": item.name,
+             "description": item.description, "enabled": item.enabled,
+             "instructions_fingerprint": text_fingerprint(item.instructions)}
+            for item in store.list_global_skills()
+        ]
+
         return etag_json_response(request, {
             "projects": [project_data(p) for p in store.list_projects()],
             "backends": [b.to_dict() for b in store.list_backends()],
             "role_templates": [r.to_dict() for r in store.list_role_templates()],
+            "global_guidelines": global_guidelines,
+            "global_skills": global_skills,
         })
 
     @app.get("/api/projects/{project_id}/overview")
     def project_overview(project_id: str, request: Request):
-        """项目内总览:角色(含限额停用状态)、面板、数据源(状态取值与颜色)、自动化。"""
+        """项目内总览:角色(含继承状态与限额停用)、面板、数据源、自动化、继承项停用清单。"""
         ctx.must_project(project_id)
 
         usage_blocks = {
@@ -66,9 +83,16 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             for item in store.list_role_usage_blocks()
             if item["project_id"] == project_id
         }
+        global_role_ids = {r.id for r in store.list_role_templates()}
+        explicit_role_ids = {r.id for r in store.list_project_roles(project_id)}
 
         def role_data(role):
             data = role.to_dict()
+            has_global = role.id in global_role_ids
+            is_explicit = role.id in explicit_role_ids
+            data["has_global"] = has_global
+            data["inherited"] = has_global and not is_explicit
+            data["overridden"] = has_global and is_explicit
             block = usage_blocks.get(role.id)
             data["usage_auto_disabled"] = block is not None
             data["usage_disabled_until"] = (
@@ -87,6 +111,10 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 {**a.to_dict(),
                  "resource_url": automation_resource_url(project_id, a.id)}
                 for a in store.list_automations(project_id)],
+            "disabled_global_guidelines": store.list_disabled_inherited_ids(
+                project_id, "guideline"),
+            "disabled_global_skills": store.list_disabled_inherited_ids(
+                project_id, "skill"),
         })
 
     @app.get("/api/traits")

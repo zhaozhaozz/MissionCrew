@@ -355,6 +355,11 @@ An orchestrator's turn:
   agent configuration or skills (`AGENTS.md`, `CLAUDE.md`, `.agent/skills`, `.agents/skills`,
   `.claude/skills` and so on are still discovered under their native rules).
 - Delete with `guideline.delete` / `skill.delete` (orchestrator only); they go to the recycle bin.
+- Global guidelines and global skills set by humans in Global Settings are inherited by all
+  projects and appear in the same `guidelines/` and `skills/` views. Saving with the same name/id
+  via `guideline.save` / `skill.save` creates a project-level override without changing the global
+  definition; inherited global entries cannot be deleted from a project (deleting a project
+  override falls back to inheriting the global entry).
 
 ## 11. Automation (automation.*)
 

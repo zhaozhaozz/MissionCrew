@@ -1,9 +1,10 @@
-# 项目 Skill 完整目录
+# 项目与全局 Skill 完整目录
 
-MissionCrew 的项目 Skill 是完整目录，不只是数据库中的一段提示词。每个项目都有独立的投放目录：
+MissionCrew 的 Skill 是完整目录，不只是数据库中的一段提示词，分为**全局 Skill**（所有项目默认继承）与**项目 Skill**（项目独有或覆盖同名全局 Skill）两层，各自拥有独立的投放目录：
 
 ```text
-${MISSIONCREW_HOME}/projects/<project-id>/skills/
+${MISSIONCREW_HOME}/global/skills/               # 全局 Skill（所有项目可用）
+${MISSIONCREW_HOME}/projects/<project-id>/skills/ # 项目 Skill（同 id 覆盖全局）
 ├── code-review/
 │   ├── SKILL.md
 │   ├── scripts/
@@ -13,7 +14,14 @@ ${MISSIONCREW_HOME}/projects/<project-id>/skills/
     └── SKILL.md
 ```
 
-默认 `MISSIONCREW_HOME` 是用户主目录下的 `~/.missioncrew`。Skill 页面会显示当前项目的绝对投放路径。
+默认 `MISSIONCREW_HOME` 是用户主目录下的 `~/.missioncrew`。全局设置与项目 Skill 页面分别显示全局与当前项目的绝对投放路径。
+
+## 全局继承与项目覆盖
+
+- 所有项目默认继承全局 Skill 库中已启用的 Skill；全局新增、修改、导入或启停会实时刷新到所有未覆盖的项目工作区与公共上下文。
+- 项目可以经「本项目启用」开关（`POST /api/projects/<project>/skills/<skill-id>/enabled`）单独停用某条继承的全局 Skill，不破坏全局继承。
+- 在项目内编辑并保存继承的全局 Skill（包括经 Agent Tool `skill.save`），平台会先把全局 Skill 的完整目录（含 `scripts/`、`references/`、`assets/`）复制到项目 Skill 目录下，再写入新的 `SKILL.md`；此后该 Skill 成为项目覆盖，不再跟随全局变化。
+- 项目覆盖的 Skill 可随时调用 `POST /api/projects/<project>/skills/<skill-id>/reset`（界面「恢复继承全局」）：项目覆盖目录移入项目回收站，项目立即恢复继承全局版本。未覆盖的全局 Skill 不能在项目范围直接删除。
 
 ## 有效 Skill
 
@@ -70,9 +78,9 @@ Skill id 默认取目录名，只允许字母、数字、下划线和连字符�
 
 每次执行前，MissionCrew 扫描项目 Skill 库，并执行以下通用适配：
 
-1. 只把已启用 Skill 以目录链接映射到项目级共享视图 `projects/<project-id>/runtime-context/skills/<id>/`；每个 Agent 工作区的 `.missioncrew/skills` 是指向该共享视图的链接，因此 Agent 侧路径仍是 `.missioncrew/skills/<id>/`。
+1. 只把已启用 Skill（合并全局 Skill 与项目覆盖后的生效集合）以目录链接映射到项目级共享视图 `projects/<project-id>/runtime-context/skills/<id>/`；每个 Agent 工作区的 `.missioncrew/skills` 是指向该共享视图的链接，因此 Agent 侧路径仍是 `.missioncrew/skills/<id>/`。
 2. 通过 `MISSIONCREW_SKILLS_DIR` 告知 Runtime 统一入口。
-3. 把真实项目 Skill 根和 Agent harness 根加入 `MISSIONCREW_ALLOWED_DIRS`，支持原生多目录授权的 Runtime 同时获得对应命令行权限。
+3. 把真实项目 Skill 根、全局 Skill 根（`global/skills/`）和 Agent harness 根加入 `MISSIONCREW_ALLOWED_DIRS`，支持原生多目录授权的 Runtime 同时获得对应命令行权限。
 4. 在持久公共上下文中列出每个 Skill 的 id、name、description、完整目录内容版本和 `SKILL.md` 路径，不预加载正文。
 5. Agent 判断 Skill 与任务相关时读取 `SKILL.md`，再以该 Skill 目录为根解析脚本、参考资料和资源文件。
 
@@ -80,12 +88,16 @@ Skill id 默认取目录名，只允许字母、数字、下划线和连字符�
 
 ## API
 
-- `GET /api/projects/<project>/skills/library`：读取投放路径、文件清单与扫描问题。
-- `GET /api/projects/<project>/skills/<skill-id>/history`：列出完整包版本。
-- `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`：读取历史版本的文件树与 `SKILL.md`。
-- `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`：读取当前或历史版本中的文本文件。
-- `POST /api/projects/<project>/skills/<skill-id>/compare`：比较两个完整包版本。
-- `POST /api/projects/<project>/skills/<skill-id>/restore`：把完整目录恢复到指定版本并生成新版本。
-- `POST /api/projects/<project>/skills/import-zip`：请求体为原始 ZIP 字节；`overwrite=true` 表示确认覆盖。
-- `POST /api/projects/<project>/skills/import-folder`：导入服务器本地目录。
-- `POST /api/projects/<project>/skills/rescan`：立即重新扫描直接投放目录。
+- 项目级：
+  - `GET /api/projects/<project>/skills/library`：读取投放路径、生效文件清单（含继承/覆盖标记）与扫描问题。
+  - `POST /api/projects/<project>/skills/<skill-id>/enabled`：切换继承全局 Skill 在本项目的启用状态（不解除继承）。
+  - `POST /api/projects/<project>/skills/<skill-id>/reset`：放弃项目覆盖并恢复继承全局 Skill。
+  - `GET /api/projects/<project>/skills/<skill-id>/history`：列出完整包版本。
+  - `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`：读取历史版本的文件树与 `SKILL.md`。
+  - `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`：读取当前或历史版本中的文本文件。
+  - `POST /api/projects/<project>/skills/<skill-id>/compare`：比较两个完整包版本。
+  - `POST /api/projects/<project>/skills/<skill-id>/restore`：把完整目录恢复到指定版本并生成新版本。
+  - `POST /api/projects/<project>/skills/import-zip`：请求体为原始 ZIP 字节；`overwrite=true` 表示确认覆盖。
+  - `POST /api/projects/<project>/skills/import-folder`：导入服务器本地目录。
+  - `POST /api/projects/<project>/skills/rescan`：立即重新扫描直接投放目录。
+- 全局级（`/api/global/skills/...`）：提供与项目级对等的 `GET /`、`GET /library`、`POST /`、`POST /<id>/enabled`、`GET /<id>/history[/<rev>]`、`GET /<id>/file`、`POST /<id>/compare`、`POST /<id>/restore`、`POST /import-zip`、`POST /import-folder`、`POST /rescan` 与 `DELETE /<id>`。

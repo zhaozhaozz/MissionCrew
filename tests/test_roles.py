@@ -266,12 +266,26 @@ def test_global_role_templates_seed_new_projects_and_first_is_default(client, se
     assert copied.description == "负责新项目调度"
     assert [role.id for role in seeded.list_roles("templated")] == ids
 
-    # 模板是新项目的快照来源，不会反向修改已有项目。
+    # 全局角色采用继承-覆盖模式：全局修改实时反映到所有未覆盖的项目（含已有项目与新项目）。
     coordinator["name"] = "新名称"
     assert client.post("/api/role-templates", json=coordinator).status_code == 200
-    assert seeded.get_role("templated", "coordinator").name == "协调者"
+    assert seeded.get_role("templated", "coordinator").name == "新名称"
     assert seeded.get_project("webshop").orchestrator_role_id == "lead"
-    assert seeded.get_role("webshop", "coordinator") is None
+    assert seeded.get_role("webshop", "coordinator").name == "新名称"
+
+    # 项目单独修改后变为项目覆盖，不再跟随全局变化；点击恢复继承全局后重新随全局联动。
+    project_copy = seeded.get_role("templated", "coordinator").to_dict()
+    project_copy["name"] = "项目专属协调者"
+    assert client.post("/api/roles", json=project_copy).status_code == 200
+    coordinator["name"] = "全局再次改名"
+    assert client.post("/api/role-templates", json=coordinator).status_code == 200
+    assert seeded.get_role("templated", "coordinator").name == "项目专属协调者"
+    assert seeded.get_role("webshop", "coordinator").name == "全局再次改名"
+
+    reset = client.post("/api/roles/coordinator/reset", json={"project_id": "templated"})
+    assert reset.status_code == 200
+    assert reset.json()["inherited"] is True
+    assert seeded.get_role("templated", "coordinator").name == "全局再次改名"
 
 
 def test_global_role_template_validation_and_delete_guard(client, seeded):
@@ -778,9 +792,11 @@ def test_project_role_form_can_import_global_template(client):
     router = client.get("/assets/js/router.js").text
     sidebar = client.get("/assets/js/sidebar.js").text
     ui = client.get("/assets/js/ui.js").text
-    assert "新增角色时可从全局角色模板导入" in html
-    assert "启停开关只控制新任务" in html
-    assert "从全局角色模板导入（可选）" in js
+    assert "新增角色时也可从全局角色预填" in html
+    assert "启停开关只控制本项目的新任务且不解除全局继承" in html
+    assert "从全局角色预填（可选）" in js
+    assert "resetRoleToGlobal" in js
+    assert "恢复继承全局" in js
     assert "importGlobalRoleTemplate" in js
     assert "globalRoleTemplates().find" in js
     assert "项目中已存在角色" in js

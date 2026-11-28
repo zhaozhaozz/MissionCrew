@@ -41,6 +41,8 @@ from .credentials import effective_credentials
 from .github import github_env
 from .documents import (document_resource_url, library_for,
                         normalize_document_resource_urls)
+from .guidelines import effective_guidelines
+from .skills import effective_skills
 from .resource_urls import (channel_resource_url, dashboard_resource_url,
                             guideline_resource_url, missioncrew_project_url,
                             skill_resource_url)
@@ -1820,7 +1822,8 @@ class ChatEngine:
                 project_section = render_project_context(
                     project, library, workspace.root,
                     extra_dirs=[*channel_extra_dirs,
-                                *runtime_manager.private_dirs(backend)])
+                                *runtime_manager.private_dirs(backend)],
+                    store=self.store)
                 env["MISSIONCREW_WORKSPACE"] = str(workspace.root)
                 env["MISSIONCREW_DOCUMENTS_DIR"] = str(workspace.documents)
                 env["MISSIONCREW_DOCUMENTS_URL"] = document_resource_url(project.id)
@@ -1888,7 +1891,8 @@ class ChatEngine:
                        if "callback.create" in allowed_actions else "")
                     + self._credentials_line(project.id)
                 )
-                allowed_dirs = project_allowed_dirs(project, library, workspace.root)
+                allowed_dirs = project_allowed_dirs(
+                    project, library, workspace.root, store=self.store)
                 if (project.controls_platform(role.id)
                         and not self._manual_only_role(project, role)):
                     orchestrator_section = self._orchestrator_section(project)
@@ -2002,7 +2006,7 @@ class ChatEngine:
         # 差异写进本轮输入,公共上下文版本不受影响
         snapshot: dict[str, tuple[str, str]] = {
             key: (version, "") for key, version in
-            (project_resource_versions(project) if project else {}).items()}
+            (project_resource_versions(project, store=self.store) if project else {}).items()}
         snapshot.update(roster_snapshot)
         resource_state = json.dumps(
             {key: version for key, (version, _) in snapshot.items()}, sort_keys=True)
@@ -2410,9 +2414,11 @@ class ChatEngine:
                  + (f"cron `{a.cron}`" if a.cron else "manual trigger only")
                  + (" [disabled]" if not a.enabled else ""))
         _add("disabled", "guidelines", "- Disabled guidelines: "
-             + (", ".join(g.name for g in project.guidelines if not g.enabled) or "none"))
+             + (", ".join(g.name for g, _meta in effective_guidelines(
+                 self.store, project, sync=False) if not g.enabled) or "none"))
         _add("disabled", "skills", "- Disabled skills: "
-             + (", ".join(s.id for s in project.skills if not s.enabled) or "none"))
+             + (", ".join(s.id for s, _path, _meta in effective_skills(
+                 self.store, project, sync=False) if not s.enabled) or "none"))
 
         def _block(kind: str) -> str:
             return "\n".join(line for key, line in entries.items()

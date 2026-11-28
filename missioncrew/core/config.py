@@ -14,6 +14,10 @@ MC_HOME 布局:
   projects/<id>/skill-history.git                完整 Skill 包 Git 版本历史
   projects/<id>/runtime-context/skills/<skill-id> 已启用 Skill 的共享链接视图
   projects/<id>/recycle-bin/<item-id>             项目资源统一回收站
+  global/guidelines                               全局准则 Markdown 普通目录
+  global/guideline-history.git                    全局准则 Git 版本历史
+  global/skills/<skill-id>/SKILL.md               全局完整 Skill 投放目录
+  global/skill-history.git                        全局 Skill 包 Git 版本历史
 """
 from __future__ import annotations
 
@@ -45,6 +49,13 @@ def workspaces_dir() -> Path:
 
 def projects_dir() -> Path:
     d = mc_home() / "projects"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def global_dir() -> Path:
+    """全局共享资源目录(全局准则、全局 Skills 及其 Git 历史)。"""
+    d = mc_home() / "global"
     d.mkdir(parents=True, exist_ok=True)
     return d
 

@@ -110,7 +110,7 @@ Agent harness 同时提供 `.missioncrew/tasks/` Markdown 快照。Agent 使用 
 
 ### 准则
 
-准则与项目文档使用同一套版本文件库：`projects/<project>/guidelines/` 是普通 Markdown 工作树，同级 `guideline-history.git` bare Git 仓库保存完整历史。Markdown 工作树是内容事实源；项目配置中的准则数据是为兼容现有项目模型和快速组装而保留的索引缓存，启动和读取时会从 Markdown 重新解析刷新；启用状态不属于 Markdown 内容版本。文件头只使用与后端一致的 `name` 和 `description`：
+准则分**全局准则**与**项目准则**两层，采用继承-覆盖模式，与项目文档使用同一套版本文件库：全局准则存放在 `global/guidelines/`（历史仓 `global/guideline-history.git`），项目准则存放在 `projects/<project>/guidelines/`（历史仓 `projects/<project>/guideline-history.git`）。Markdown 工作树是内容事实源；数据库与项目配置中的准则数据是为兼容现有模型和快速组装保留的索引缓存，启动和读取时会从 Markdown 重新解析刷新；启用状态不属于 Markdown 内容版本。文件头只使用与后端一致的 `name` 和 `description`：
 
 ```markdown
 ---
@@ -121,33 +121,33 @@ description: 修改业务代码或接口后进行独立审查
 # 代码审查准则
 ```
 
-修改和重命名都会生成 Git 版本；恢复旧版本会再写入一个新版本，不改写旧历史。已启用准则会物化到 Agent harness 的 `.missioncrew/guidelines/<name>.md`。公共上下文只提供 `description`、内容版本、内部按需读取路径和 Web URL；Agent 判断相关时再读取全文。准则 URL 使用 `name`，不使用文件系统绝对路径。
+所有项目默认继承全局准则：在全局编辑、新增或启停准则会实时反映到所有未覆盖的项目。项目可以在不解除继承的前提下单独停用某条全局准则（通过 `/enabled` 端点）；如果项目保存了同名准则，该条即变为项目覆盖并停止跟随全局变化，之后可随时通过 `/reset`（「恢复继承全局」）把项目覆盖版移入项目回收站并恢复跟随全局。全局准则本身不能在项目范围内直接删除。
+
+修改和重命名都会生成 Git 版本；恢复旧版本会再写入一个新版本，不改写旧历史。已启用准则（合并全局与项目覆盖后的生效集合）会物化到 Agent harness 的 `.missioncrew/guidelines/<name>.md`。公共上下文只提供 `description`、内容版本、内部按需读取路径和 Web URL；Agent 判断相关时再读取全文。准则 URL 使用 `name`，不使用文件系统绝对路径。
 
 主要 API：
 
-- `GET /api/projects/<project>/guidelines`
-- `POST /api/projects/<project>/guidelines`
-- `GET /api/projects/<project>/guidelines/<name>/history`
-- `GET /api/projects/<project>/guidelines/<name>/history/<revision>`
-- `POST /api/projects/<project>/guidelines/<name>/restore`
-- `DELETE /api/projects/<project>/guidelines/<name>`
+- 项目级：`GET /api/projects/<project>/guidelines`、`GET /api/projects/<project>/guidelines/<name>`、`POST /api/projects/<project>/guidelines`、`POST /api/projects/<project>/guidelines/<name>/enabled`、`POST /api/projects/<project>/guidelines/<name>/reset`、`GET /api/projects/<project>/guidelines/<name>/history[/<revision>]`、`POST /api/projects/<project>/guidelines/<name>/compare`、`POST /api/projects/<project>/guidelines/<name>/restore`、`DELETE /api/projects/<project>/guidelines/<name>`
+- 全局级：`GET /api/global/guidelines`、`GET /api/global/guidelines/<name>`、`POST /api/global/guidelines`、`POST /api/global/guidelines/<name>/enabled`、`GET /api/global/guidelines/<name>/history[/<revision>]`、`POST /api/global/guidelines/<name>/compare`、`POST /api/global/guidelines/<name>/restore`、`DELETE /api/global/guidelines/<name>`
 
 ### Skill
 
-Skill 的事实源是项目托管 Skill 目录，每个 Skill 至少包含 `SKILL.md`，并可包含 `scripts/`、`references/`、`assets/` 等文件。同级 `skill-history.git` bare Git 仓库保存完整目录历史，包括文件的可执行权限；启用状态不属于内容版本。项目支持 ZIP 上传、本地目录导入以及直接复制到项目 Skill 投放目录；完整格式、历史行为和导入边界见 [项目 Skill 完整目录](skills.md)。
+Skill 同样分**全局 Skill**（`global/skills/` + `global/skill-history.git`）与**项目 Skill**（`projects/<project>/skills/` + `projects/<project>/skill-history.git`）两层，采用继承-覆盖模式。每个 Skill 至少包含 `SKILL.md`，并可包含 `scripts/`、`references/`、`assets/` 等文件；同级 bare Git 仓库保存完整目录历史，包括文件的可执行权限；启用状态不属于内容版本。全局与项目层均支持 ZIP 上传、本地目录导入以及直接复制到投放目录；完整格式、继承覆盖规则、历史行为和导入边界见 [项目与全局 Skill 完整目录](skills.md)。
 
-已启用 Skill 会映射到 Agent harness 的 `.missioncrew/skills/<skill-id>/`。Skill 根 URL 打开 `SKILL.md`，追加相对路径可以直接打开 Skill 内文件。该 URL 仅用于 Web 阅读；Agent 执行脚本或读取引用资料时仍使用 harness 中经过授权的真实目录。
+已启用 Skill（合并全局与项目覆盖后的生效集合）会映射到 Agent harness 的 `.missioncrew/skills/<skill-id>/`。Skill 根 URL 打开 `SKILL.md`，追加相对路径可以直接打开 Skill 内文件。该 URL 仅用于 Web 阅读；Agent 执行脚本或读取引用资料时仍使用 harness 中经过授权的真实目录。
 
 主要 API：
 
-- `GET /api/projects/<project>/skills`
-- `GET /api/projects/<project>/skills/library`
-- `POST /api/projects/<project>/skills`
-- `GET /api/projects/<project>/skills/<skill-id>/history`
-- `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`
-- `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`
-- `POST /api/projects/<project>/skills/<skill-id>/compare`
-- `POST /api/projects/<project>/skills/<skill-id>/restore`
+- 项目级：`GET /api/projects/<project>/skills`、`GET /api/projects/<project>/skills/library`、`POST /api/projects/<project>/skills`、`POST /api/projects/<project>/skills/<skill-id>/enabled`、`POST /api/projects/<project>/skills/<skill-id>/reset`、`GET /api/projects/<project>/skills/<skill-id>/history[/<revision>]`、`GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`、`POST /api/projects/<project>/skills/<skill-id>/compare`、`POST /api/projects/<project>/skills/<skill-id>/restore`
+- 全局级：`GET /api/global/skills`、`GET /api/global/skills/library`、`POST /api/global/skills`、`POST /api/global/skills/<skill-id>/enabled`、`GET /api/global/skills/<skill-id>/history[/<revision>]`、`GET /api/global/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`、`POST /api/global/skills/<skill-id>/compare`、`POST /api/global/skills/<skill-id>/restore`、`POST /api/global/skills/import-zip`、`POST /api/global/skills/import-folder`、`POST /api/global/skills/rescan`、`DELETE /api/global/skills/<skill-id>`
+
+### 全局设置的继承-覆盖模式
+
+全局角色、全局准则、全局 Skill 与全局凭据环境统一采用**继承-覆盖**模式：
+
+- **全局角色**（`/api/role-templates`）：所有项目默认继承全局角色列表，第一项作为新项目的默认主控。在全局编辑、新增或删除角色会实时反映到所有仍在继承它的项目（若某项目把继承的全局角色设为主控，则不允许在全局删除或勾选「仅人工点名」）。项目内调整角色启停或拖动排序只记在本项目继承状态里，不解除配置继承；在项目里编辑并保存该角色后，它成为项目覆盖并停止跟随全局更新，可随时调用 `POST /api/roles/<role-id>/reset`（界面「恢复继承全局」）放弃项目修改、重新随全局变动。
+- **全局准则与全局 Skill**：同上，全局修改实时同步到所有继承项目的工作区与上下文；项目可本地停用而不解除继承，也可按同名/同 id 覆盖后随时恢复继承全局。
+- **全局凭据环境**：项目里建立同名环境时整份覆盖全局环境，删除项目环境即恢复使用全局环境。
 
 ### 项目文档
 
@@ -177,7 +177,7 @@ Web 目录树由文件清单中的相对路径即时构造，不存在独立的�
 
 回收站页面是项目级单页视图，可以按资源类型筛选。每项显示原名称、稳定标识、删除时间、操作者和大小。恢复会重建资源事实源，并同步 Project 索引及准则/Skill 实时视图（频道恢复会同时还原其消息记录、运行记录与专属文件）；只有整条链完成才移除回收项。若原路径或 ID 已被新资源占用，恢复返回 `409`，现有资源和回收项都保持不变。永久删除单项和清空回收站不可撤销，Web 会先要求确认。
 
-回收站中频道的永久删除会彻底移除该频道的消息记录、运行与事件记录、上传附件、页面快照、角色工作区以及平台为该频道创建的独占内置工作目录，并回收 SQLite 空间；频道手动绑定的外部工作目录（如项目代码仓）与项目共享目录不会被删除。文档、准则与 Skill 由独立 bare Git 仓库管理版本历史，永久删除回收项只清理回收站副本，Git 历史仍保留。内置 Task 看板、项目本身、全局 Runtime 和全局角色模板不进入项目回收站。
+回收站中频道的永久删除会彻底移除该频道的消息记录、运行与事件记录、上传附件、页面快照、角色工作区以及平台为该频道创建的独占内置工作目录，并回收 SQLite 空间；频道手动绑定的外部工作目录（如项目代码仓）与项目共享目录不会被删除。文档、准则与 Skill 由独立 bare Git 仓库管理版本历史，永久删除回收项只清理回收站副本，Git 历史仍保留。内置 Task 看板、项目本身、全局 Runtime 以及全局角色、全局准则、全局 Skill 本身不进入项目回收站（项目里对全局准则/Skill 的覆盖版在删除或恢复继承全局时会进入项目回收站）。
 
 主要 API：
 

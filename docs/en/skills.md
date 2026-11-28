@@ -1,9 +1,10 @@
-# Project skills as complete directories
+# Project and global skills as complete directories
 
-A MissionCrew project skill is a complete directory, not just a prompt snippet stored in the database. Each project has its own drop directory:
+A MissionCrew skill is a complete directory, not just a prompt snippet stored in the database. Skills have two layers — **global skills** (inherited by every project by default) and **project skills** (project-only or overriding a global skill with the same id) — each with its own drop directory:
 
 ```text
-${MISSIONCREW_HOME}/projects/<project-id>/skills/
+${MISSIONCREW_HOME}/global/skills/                # Global skills (available in all projects)
+${MISSIONCREW_HOME}/projects/<project-id>/skills/ # Project skills (override global by id)
 ├── code-review/
 │   ├── SKILL.md
 │   ├── scripts/
@@ -13,7 +14,14 @@ ${MISSIONCREW_HOME}/projects/<project-id>/skills/
     └── SKILL.md
 ```
 
-By default `MISSIONCREW_HOME` is `~/.missioncrew` under the user's home directory. The Skills page shows the absolute drop path of the current project.
+By default `MISSIONCREW_HOME` is `~/.missioncrew` under the user's home directory. Global settings and each project's Skills page show the absolute global and project drop paths respectively.
+
+## Global inheritance and project overrides
+
+- Every project inherits enabled skills from the global skill library by default; adding, editing, importing, or toggling a global skill refreshes the workspaces and shared contexts of all non-overriding projects immediately.
+- A project can disable an inherited global skill locally via its enabled switch (`POST /api/projects/<project>/skills/<skill-id>/enabled`) without breaking inheritance.
+- Editing and saving an inherited global skill inside a project (including through Agent Tool `skill.save`) first copies the complete global skill directory (including `scripts/`, `references/`, and `assets/`) into the project's skill directory before writing the updated `SKILL.md`; from then on the skill is a project override and stops following global changes.
+- A project override can be reset at any time via `POST /api/projects/<project>/skills/<skill-id>/reset` ("恢复继承全局" / Reset to inherit global): the project override directory moves into the project recycle bin and the project resumes inheriting the global version. An un-overridden global skill cannot be deleted from project scope.
 
 ## Valid skills
 
@@ -70,9 +78,9 @@ The version repository lives in the platform's project data directory; it is not
 
 Before each run, MissionCrew scans the project skill library and applies the following generic adaptation:
 
-1. Only enabled skills are mapped, as directory links, into the project-level shared view `projects/<project-id>/runtime-context/skills/<id>/`; `.missioncrew/skills` in each agent workspace is a link to this shared view, so the agent-side path is still `.missioncrew/skills/<id>/`.
+1. Only enabled skills (the effective merged set of global skills and project overrides) are mapped, as directory links, into the project-level shared view `projects/<project-id>/runtime-context/skills/<id>/`; `.missioncrew/skills` in each agent workspace is a link to this shared view, so the agent-side path is still `.missioncrew/skills/<id>/`.
 2. The unified entry point is passed to the runtime through `MISSIONCREW_SKILLS_DIR`.
-3. The real project skill root and the agent harness root are added to `MISSIONCREW_ALLOWED_DIRS`, so runtimes that support native multi-directory authorization also get the corresponding command-line permissions.
+3. The real project skill root, the global skill root (`global/skills/`), and the agent harness root are added to `MISSIONCREW_ALLOWED_DIRS`, so runtimes that support native multi-directory authorization also get the corresponding command-line permissions.
 4. The durable shared context lists each skill's id, name, description, complete directory content version and `SKILL.md` path; the body is not preloaded.
 5. When the agent decides that a skill is relevant to the task, it reads `SKILL.md` and then resolves scripts, reference materials and asset files relative to that skill directory.
 
@@ -80,12 +88,16 @@ A change to any file in the directory changes the content version, so a runtime 
 
 ## API
 
-- `GET /api/projects/<project>/skills/library`: read the drop path, the file list and scan issues.
-- `GET /api/projects/<project>/skills/<skill-id>/history`: list complete package versions.
-- `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`: read the file tree and `SKILL.md` of a historical version.
-- `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`: read a text file in the current or a historical version.
-- `POST /api/projects/<project>/skills/<skill-id>/compare`: compare two complete package versions.
-- `POST /api/projects/<project>/skills/<skill-id>/restore`: restore the complete directory to the specified version and create a new version.
-- `POST /api/projects/<project>/skills/import-zip`: the request body is the raw ZIP bytes; `overwrite=true` confirms overwriting.
-- `POST /api/projects/<project>/skills/import-folder`: import a directory on the server's local file system.
-- `POST /api/projects/<project>/skills/rescan`: rescan the drop directory immediately.
+- Project scope:
+  - `GET /api/projects/<project>/skills/library`: read the drop path, the effective file list (with inheritance/override flags) and scan issues.
+  - `POST /api/projects/<project>/skills/<skill-id>/enabled`: toggle local enabled state for an inherited global skill without breaking inheritance.
+  - `POST /api/projects/<project>/skills/<skill-id>/reset`: discard a project override and resume inheriting the global skill.
+  - `GET /api/projects/<project>/skills/<skill-id>/history`: list complete package versions.
+  - `GET /api/projects/<project>/skills/<skill-id>/history/<revision>`: read the file tree and `SKILL.md` of a historical version.
+  - `GET /api/projects/<project>/skills/<skill-id>/file?path=<relative-path>&revision=<revision>`: read a text file in the current or a historical version.
+  - `POST /api/projects/<project>/skills/<skill-id>/compare`: compare two complete package versions.
+  - `POST /api/projects/<project>/skills/<skill-id>/restore`: restore the complete directory to the specified version and create a new version.
+  - `POST /api/projects/<project>/skills/import-zip`: the request body is the raw ZIP bytes; `overwrite=true` confirms overwriting.
+  - `POST /api/projects/<project>/skills/import-folder`: import a directory on the server's local file system.
+  - `POST /api/projects/<project>/skills/rescan`: rescan the drop directory immediately.
+- Global scope (`/api/global/skills/...`): provides matching `GET /`, `GET /library`, `POST /`, `POST /<id>/enabled`, `GET /<id>/history[/<rev>]`, `GET /<id>/file`, `POST /<id>/compare`, `POST /<id>/restore`, `POST /import-zip`, `POST /import-folder`, `POST /rescan`, and `DELETE /<id>` endpoints.

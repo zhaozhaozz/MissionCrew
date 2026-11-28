@@ -8,13 +8,15 @@ import sqlite3
 import threading
 import time
 import weakref
+from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from .models import (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE, LEGACY_GITHUB_TOKEN,
                      LEGACY_VALUE_VARIABLE, Automation, Backend, Board, BoardDataSource,
-                     Channel, Credential, Project, Role, Task, WebhookSource,
-                     credential_id, new_id, normalize_labels, with_status)
+                     Channel, Credential, GuidelineDocument, Project, ProjectSkill, Role,
+                     Task, WebhookSource, credential_id, new_id, normalize_labels,
+                     with_status)
 from .redaction import redact_text, redaction_pairs
 from .run_event_buffer import RunEventBuffer
 
@@ -38,6 +40,17 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS roles    (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS role_templates (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_inheritance_state (
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  enabled INTEGER,
+  sort_order INTEGER,
+  PRIMARY KEY(project_id, kind, item_id)
+);
+CREATE TABLE IF NOT EXISTS global_guidelines (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS global_skills (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS role_usage_blocks (
   project_id TEXT NOT NULL, role_id TEXT NOT NULL, backend_id TEXT NOT NULL,
   window_keys TEXT NOT NULL DEFAULT '[]', disabled_until REAL NOT NULL DEFAULT 0,
@@ -176,6 +189,19 @@ CREATE INDEX IF NOT EXISTS idx_runtime_usage_started
 """
 
 
+_UNSET = object()
+
+
+def _role_config_tuple(role: Role) -> tuple:
+    """角色的配置字段指纹(不含 project_id / enabled / sort_order),供一次性迁移识别未改动副本。"""
+    return (
+        role.name, role.description, role.runtime_id, role.model, role.effort,
+        tuple(role.capabilities), role.preference, role.color,
+        bool(role.usage_linkage_enabled), bool(role.manual_only),
+        int(role.max_concurrency),
+    )
+
+
 def _environment_secrets(raw) -> dict[str, str]:
     """credentials.value 列里环境的保密值:JSON 对象,损坏或为空时当作没有。"""
     try:
@@ -234,6 +260,7 @@ class Store:
         self._migrate_tasks_to_issues()
         self._migrate_board_status_filters()
         self._migrate_credentials_to_environments()
+        self._migrate_roles_to_inheritance()
         self._conn.commit()
 
     def _migrate_chat_runs(self) -> None:
@@ -365,6 +392,55 @@ class Store:
                 (id, json.dumps(meta, ensure_ascii=False),
                  json.dumps(secrets, ensure_ascii=False) if secrets else ""))
         return len(dirty)
+
+    def _migrate_roles_to_inheritance(self) -> int:
+        """一次性迁移:旧版项目创建时把全局角色模板复制进了 roles 表;现在改为继承-覆盖模式。
+
+        对已有库执行一次:凡是与全局同名角色配置字段完全一致的项目角色行,说明此前从未
+        在项目内定制,移除该行改为直接继承全局(仅保留已有的停用状态与自定义排序);配置
+        已与全局不同的行保留为项目覆盖。迁移只跑一次,后续即使用户手动改成与全局相同也
+        不会自动抹掉覆盖记录。
+        """
+        done = self._conn.execute(
+            "SELECT 1 FROM schema_meta WHERE key='roles_inheritance_migrated'"
+        ).fetchone()
+        if done is not None:
+            return 0
+        templates: dict[str, Role] = {}
+        for row in self._conn.execute("SELECT data FROM role_templates").fetchall():
+            try:
+                tpl = Role.from_dict(json.loads(row["data"]))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            templates[tpl.id] = tpl
+        changed = 0
+        if templates:
+            for row in self._conn.execute("SELECT id, data FROM roles").fetchall():
+                try:
+                    role = Role.from_dict(json.loads(row["data"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                tpl = templates.get(role.id)
+                if tpl is None or _role_config_tuple(role) != _role_config_tuple(tpl):
+                    continue
+                self._conn.execute("DELETE FROM roles WHERE id=?", (row["id"],))
+                enabled_val = 0 if not role.enabled else None
+                order_val = role.sort_order if role.sort_order != tpl.sort_order else None
+                if enabled_val is not None or order_val is not None:
+                    self._conn.execute(
+                        "INSERT INTO project_inheritance_state"
+                        "(project_id, kind, item_id, enabled, sort_order) "
+                        "VALUES(?, 'role', ?, ?, ?) "
+                        "ON CONFLICT(project_id, kind, item_id) DO UPDATE SET "
+                        "enabled=excluded.enabled, sort_order=excluded.sort_order",
+                        (role.project_id, role.id, enabled_val, order_val),
+                    )
+                changed += 1
+        self._conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES('roles_inheritance_migrated', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value='1'"
+        )
+        return changed
 
     def _migrate_backend_commands(self) -> int:
         """删除旧 Backend 记录中的命令覆盖，统一回到内置 Runtime 启动方式。"""
@@ -711,6 +787,7 @@ class Store:
         self.revoke_agent_tokens(project_id=project_id, role_id=id)
         self.cancel_chat_callbacks("角色已删除", project_id=project_id, role_id=id)
         self.delete_role_usage_block(project_id, id)
+        self.clear_inheritance_state(project_id=project_id, kind="role", item_id=id)
         self._delete("roles", f"{project_id}:{id}")
     def delete_backend(self, id: str) -> None:
         self._execute("DELETE FROM chat_sessions WHERE backend_id=?", (id,))
@@ -911,6 +988,7 @@ class Store:
             self.delete_credential(credential.id)
         self.revoke_agent_tokens(project_id=id)
         self.cancel_chat_callbacks("项目已删除", project_id=id)
+        self.clear_inheritance_state(project_id=id)
         self._delete("projects", id)
 
     # ---- Projects / Backends / Resources / Tasks ----
@@ -1215,17 +1293,216 @@ class Store:
             channel.id,
         ))
 
+    # ---- 项目级继承状态(角色启停/排序,以及继承的全局准则/Skill 在本项目的启停) ----
+    def get_inheritance_state(
+            self, project_id: str, kind: str, item_id: str
+    ) -> tuple[Optional[bool], Optional[int]]:
+        rows = self._query(
+            "SELECT enabled, sort_order FROM project_inheritance_state "
+            "WHERE project_id=? AND kind=? AND item_id=?",
+            (project_id, kind, item_id),
+        )
+        if not rows:
+            return None, None
+        row = rows[0]
+        enabled = None if row["enabled"] is None else bool(row["enabled"])
+        sort_order = None if row["sort_order"] is None else int(row["sort_order"])
+        return enabled, sort_order
+
+    def list_inheritance_states(
+            self, project_id: Optional[str] = None, kind: Optional[str] = None
+    ) -> dict[tuple[str, str, str], tuple[Optional[bool], Optional[int]]]:
+        clauses, params = [], []
+        if project_id is not None:
+            clauses.append("project_id=?")
+            params.append(project_id)
+        if kind is not None:
+            clauses.append("kind=?")
+            params.append(kind)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._query(
+            f"SELECT project_id, kind, item_id, enabled, sort_order "
+            f"FROM project_inheritance_state{where}", tuple(params))
+        return {
+            (str(r["project_id"]), str(r["kind"]), str(r["item_id"])): (
+                None if r["enabled"] is None else bool(r["enabled"]),
+                None if r["sort_order"] is None else int(r["sort_order"]),
+            )
+            for r in rows
+        }
+
+    def set_inheritance_state(
+            self, project_id: str, kind: str, item_id: str, *,
+            enabled: object = _UNSET, sort_order: object = _UNSET) -> None:
+        with self._lock, self._conn:
+            cur_enabled, cur_order = self.get_inheritance_state(
+                project_id, kind, item_id)
+            next_enabled = cur_enabled if enabled is _UNSET else (
+                None if enabled is None else bool(enabled))
+            next_order = cur_order if sort_order is _UNSET else (
+                None if sort_order is None else int(sort_order))
+            if next_enabled is None and next_order is None:
+                self._conn.execute(
+                    "DELETE FROM project_inheritance_state "
+                    "WHERE project_id=? AND kind=? AND item_id=?",
+                    (project_id, kind, item_id))
+            else:
+                self._conn.execute(
+                    "INSERT INTO project_inheritance_state"
+                    "(project_id, kind, item_id, enabled, sort_order) "
+                    "VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(project_id, kind, item_id) DO UPDATE SET "
+                    "enabled=excluded.enabled, sort_order=excluded.sort_order",
+                    (project_id, kind, item_id,
+                     None if next_enabled is None else int(next_enabled),
+                     next_order))
+
+    def clear_inheritance_state(
+            self, *, project_id: Optional[str] = None, kind: Optional[str] = None,
+            item_id: Optional[str] = None) -> None:
+        clauses, params = [], []
+        if project_id is not None:
+            clauses.append("project_id=?")
+            params.append(project_id)
+        if kind is not None:
+            clauses.append("kind=?")
+            params.append(kind)
+        if item_id is not None:
+            clauses.append("item_id=?")
+            params.append(item_id)
+        if not clauses:
+            return
+        self._execute(
+            f"DELETE FROM project_inheritance_state WHERE {' AND '.join(clauses)}",
+            tuple(params))
+
+    def list_disabled_inherited_ids(self, project_id: str, kind: str) -> list[str]:
+        rows = self._query(
+            "SELECT item_id FROM project_inheritance_state "
+            "WHERE project_id=? AND kind=? AND enabled=0 ORDER BY item_id",
+            (project_id, kind))
+        return [str(row["item_id"]) for row in rows]
+
+    # ---- 角色:全局角色 + 项目覆盖/项目独有(继承-覆盖模式) ----
+    @staticmethod
+    def _resolve_inherited_role(
+            project_id: str, template: Role,
+            state: Optional[tuple[Optional[bool], Optional[int]]] = None) -> Role:
+        data = template.to_dict()
+        data["project_id"] = project_id
+        if state is not None:
+            state_enabled, state_order = state
+            if state_enabled is not None:
+                data["enabled"] = state_enabled
+            if state_order is not None:
+                data["sort_order"] = state_order
+        return Role.from_dict(data)
+
     def put_role(self, r: Role) -> None:
-        self._put("roles", f"{r.project_id}:{r.id}", r.to_dict())
-    def get_role(self, project_id: str, id: str) -> Optional[Role]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO roles(id, data) VALUES(?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                (f"{r.project_id}:{r.id}", json.dumps(r.to_dict(), ensure_ascii=False)),
+            )
+            # 项目覆盖行已自带 enabled / sort_order,清掉残留的继承态记录
+            self._conn.execute(
+                "DELETE FROM project_inheritance_state "
+                "WHERE project_id=? AND kind='role' AND item_id=?",
+                (r.project_id, r.id),
+            )
+
+    def get_project_role(self, project_id: str, id: str) -> Optional[Role]:
+        """仅读取项目显式保存的角色(项目独有或对全局的覆盖),不含继承的全局角色。"""
         d = self._get("roles", f"{project_id}:{id}")
         return Role.from_dict(d) if d else None
-    def list_roles(self, project_id: Optional[str] = None) -> list[Role]:
+
+    def list_project_roles(self, project_id: Optional[str] = None) -> list[Role]:
+        """仅列出 roles 表中的显式项目角色(项目独有或覆盖),不含未覆盖的继承角色。"""
         rs = [Role.from_dict(d) for d in self._list("roles")]
         if project_id is not None:
             rs = [r for r in rs if r.project_id == project_id]
-        # 手工排序优先,同序号(含旧数据的默认 0)按 id 字母序稳定兜底
         return sorted(rs, key=lambda r: (r.project_id, r.sort_order, r.id))
+
+    def get_role(self, project_id: str, id: str) -> Optional[Role]:
+        explicit = self.get_project_role(project_id, id)
+        if explicit is not None:
+            return explicit
+        if not project_id or self._get("projects", project_id) is None:
+            return None
+        template = self.get_role_template(id)
+        if template is None:
+            return None
+        return self._resolve_inherited_role(
+            project_id, template, self.get_inheritance_state(project_id, "role", id))
+
+    def list_roles(self, project_id: Optional[str] = None) -> list[Role]:
+        explicit = [Role.from_dict(d) for d in self._list("roles")]
+        templates = self.list_role_templates()
+        if project_id is not None:
+            by_id = {r.id: r for r in explicit if r.project_id == project_id}
+            if project_id and self._get("projects", project_id) is not None:
+                states = self.list_inheritance_states(project_id=project_id, kind="role")
+                for tpl in templates:
+                    if tpl.id not in by_id:
+                        by_id[tpl.id] = self._resolve_inherited_role(
+                            project_id, tpl, states.get((project_id, "role", tpl.id)))
+            return sorted(by_id.values(), key=lambda r: (r.project_id, r.sort_order, r.id))
+
+        project_ids = {str(p["id"]) for p in self._list("projects")}
+        explicit_by_pid: dict[str, dict[str, Role]] = {}
+        for role in explicit:
+            explicit_by_pid.setdefault(role.project_id, {})[role.id] = role
+        states = self.list_inheritance_states(kind="role")
+        result: list[Role] = []
+        for pid in sorted(project_ids | set(explicit_by_pid)):
+            by_id = dict(explicit_by_pid.get(pid, {}))
+            if pid in project_ids:
+                for tpl in templates:
+                    if tpl.id not in by_id:
+                        by_id[tpl.id] = self._resolve_inherited_role(
+                            pid, tpl, states.get((pid, "role", tpl.id)))
+            result.extend(by_id.values())
+        return sorted(result, key=lambda r: (r.project_id, r.sort_order, r.id))
+
+    def reset_role_override(self, project_id: str, role_id: str) -> Optional[Role]:
+        """放弃项目对同名全局角色的覆盖,恢复跟随全局角色;保留实时停用状态。"""
+        with self._lock, self._conn:
+            tpl_row = self._conn.execute(
+                "SELECT data FROM role_templates WHERE id=?", (role_id,)).fetchone()
+            if tpl_row is None:
+                return None
+            storage_id = f"{project_id}:{role_id}"
+            row = self._conn.execute(
+                "SELECT data FROM roles WHERE id=?", (storage_id,)).fetchone()
+            if row is not None:
+                was_enabled = Role.from_dict(json.loads(row["data"])).enabled
+                self._conn.execute("DELETE FROM roles WHERE id=?", (storage_id,))
+                if not was_enabled:
+                    self._conn.execute(
+                        "INSERT INTO project_inheritance_state"
+                        "(project_id, kind, item_id, enabled, sort_order) "
+                        "VALUES(?, 'role', ?, 0, NULL) "
+                        "ON CONFLICT(project_id, kind, item_id) DO UPDATE SET "
+                        "enabled=0, sort_order=NULL",
+                        (project_id, role_id))
+                else:
+                    self._conn.execute(
+                        "DELETE FROM project_inheritance_state "
+                        "WHERE project_id=? AND kind='role' AND item_id=?",
+                        (project_id, role_id))
+            return self.get_role(project_id, role_id)
+
+    def set_role_sort_order(self, project_id: str, role_id: str, sort_order: int) -> None:
+        """更新角色在项目内的显示顺序;对继承角色仅写排序覆盖,不打断配置继承。"""
+        explicit = self.get_project_role(project_id, role_id)
+        if explicit is not None:
+            explicit.sort_order = sort_order
+            self.put_role(explicit)
+        else:
+            tpl = self.get_role_template(role_id)
+            next_order = None if (tpl is not None and tpl.sort_order == sort_order) else sort_order
+            self.set_inheritance_state(project_id, "role", role_id, sort_order=next_order)
 
     # ---- 账户用量与角色启停联动 ----
     def list_role_usage_blocks(self) -> list[dict]:
@@ -1252,27 +1529,46 @@ class Store:
     def auto_disable_role_for_usage(
             self, project_id: str, role_id: str, backend_id: str,
             window_keys: list[str], disabled_until: float) -> bool:
-        """原子停用角色并记录归因；人工已停用的角色不会被自动接管。"""
+        """原子停用角色并记录归因；人工已停用的角色不会被自动接管。支持项目角色与继承角色。"""
         storage_id = f"{project_id}:{role_id}"
         timestamp = time.time()
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT data FROM roles WHERE id=?", (storage_id,)).fetchone()
-            if row is None:
-                return False
-            role = Role.from_dict(json.loads(row["data"]))
             existing = self._conn.execute(
                 "SELECT 1 FROM role_usage_blocks WHERE project_id=? AND role_id=?",
                 (project_id, role_id),
             ).fetchone()
-            if not role.enabled and existing is None:
-                return False
-            changed = role.enabled
-            role.enabled = False
-            self._conn.execute(
-                "UPDATE roles SET data=? WHERE id=?",
-                (json.dumps(role.to_dict(), ensure_ascii=False), storage_id),
-            )
+            if row is not None:
+                role = Role.from_dict(json.loads(row["data"]))
+                if not role.enabled and existing is None:
+                    return False
+                changed = role.enabled
+                role.enabled = False
+                self._conn.execute(
+                    "UPDATE roles SET data=? WHERE id=?",
+                    (json.dumps(role.to_dict(), ensure_ascii=False), storage_id),
+                )
+            else:
+                has_proj = self._conn.execute(
+                    "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+                has_tpl = self._conn.execute(
+                    "SELECT 1 FROM role_templates WHERE id=?", (role_id,)).fetchone()
+                if has_proj is None or has_tpl is None:
+                    return False
+                cur_enabled, cur_order = self.get_inheritance_state(
+                    project_id, "role", role_id)
+                currently_enabled = True if cur_enabled is None else cur_enabled
+                if not currently_enabled and existing is None:
+                    return False
+                changed = currently_enabled
+                self._conn.execute(
+                    "INSERT INTO project_inheritance_state"
+                    "(project_id, kind, item_id, enabled, sort_order) "
+                    "VALUES(?, 'role', ?, 0, ?) "
+                    "ON CONFLICT(project_id, kind, item_id) DO UPDATE SET enabled=0",
+                    (project_id, role_id, cur_order),
+                )
             self._conn.execute(
                 "INSERT INTO role_usage_blocks(project_id,role_id,backend_id,"
                 "window_keys,disabled_until,created_at,updated_at) "
@@ -1286,7 +1582,7 @@ class Store:
             return changed
 
     def auto_enable_role_after_usage(self, project_id: str, role_id: str) -> bool:
-        """只恢复仍带自动停用记录的角色，并原子清除该记录。"""
+        """只恢复仍带自动停用记录的角色，并原子清除该记录。支持项目角色与继承角色。"""
         storage_id = f"{project_id}:{role_id}"
         with self._lock, self._conn:
             block = self._conn.execute(
@@ -1306,6 +1602,21 @@ class Store:
                     "UPDATE roles SET data=? WHERE id=?",
                     (json.dumps(role.to_dict(), ensure_ascii=False), storage_id),
                 )
+            else:
+                cur_enabled, cur_order = self.get_inheritance_state(
+                    project_id, "role", role_id)
+                if cur_enabled is False:
+                    changed = True
+                    if cur_order is None:
+                        self._conn.execute(
+                            "DELETE FROM project_inheritance_state "
+                            "WHERE project_id=? AND kind='role' AND item_id=?",
+                            (project_id, role_id))
+                    else:
+                        self._conn.execute(
+                            "UPDATE project_inheritance_state SET enabled=NULL "
+                            "WHERE project_id=? AND kind='role' AND item_id=?",
+                            (project_id, role_id))
             self._conn.execute(
                 "DELETE FROM role_usage_blocks WHERE project_id=? AND role_id=?",
                 (project_id, role_id),
@@ -1314,26 +1625,38 @@ class Store:
 
     def set_role_enabled_manually(
             self, project_id: str, role_id: str, enabled: bool) -> Optional[Role]:
-        """人工切换优先于旧的自动归因，防止计时器随后误恢复人工停用。"""
+        """人工切换优先于旧的自动归因，防止计时器随后误恢复人工停用。不打断继承关系。"""
         storage_id = f"{project_id}:{role_id}"
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT data FROM roles WHERE id=?", (storage_id,)).fetchone()
-            if row is None:
+            if row is not None:
+                role = Role.from_dict(json.loads(row["data"]))
+                role.enabled = enabled
+                self._conn.execute(
+                    "UPDATE roles SET data=? WHERE id=?",
+                    (json.dumps(role.to_dict(), ensure_ascii=False), storage_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM role_usage_blocks WHERE project_id=? AND role_id=?",
+                    (project_id, role_id),
+                )
+                return role
+            has_proj = self._conn.execute(
+                "SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+            has_tpl = self._conn.execute(
+                "SELECT 1 FROM role_templates WHERE id=?", (role_id,)).fetchone()
+            if has_proj is None or has_tpl is None:
                 return None
-            role = Role.from_dict(json.loads(row["data"]))
-            role.enabled = enabled
-            self._conn.execute(
-                "UPDATE roles SET data=? WHERE id=?",
-                (json.dumps(role.to_dict(), ensure_ascii=False), storage_id),
-            )
+            self.set_inheritance_state(
+                project_id, "role", role_id, enabled=None if enabled else False)
             self._conn.execute(
                 "DELETE FROM role_usage_blocks WHERE project_id=? AND role_id=?",
                 (project_id, role_id),
             )
-            return role
+            return self.get_role(project_id, role_id)
 
-    # ---- 全局角色模板:仅供新项目复制,不与已有项目角色联动 ----
+    # ---- 全局角色(继承-覆盖模式:所有项目默认继承,同名项目覆盖后独立) ----
     def put_role_template(self, role: Role) -> None:
         data = role.to_dict()
         data["project_id"] = ""
@@ -1348,7 +1671,90 @@ class Store:
         return sorted(roles, key=lambda role: (role.sort_order, role.id))
 
     def delete_role_template(self, id: str) -> None:
+        """删除全局角色;清理仅继承该角色的项目的会话/令牌/回调/限额记录,保留已覆盖项目的副本。"""
+        overridden_projects = {
+            r.project_id for r in self.list_project_roles() if r.id == id}
+        for project in self.list_projects():
+            if project.id in overridden_projects:
+                continue
+            self._execute(
+                "DELETE FROM chat_sessions WHERE role_id=? AND channel IN ("
+                "SELECT id FROM channels WHERE json_extract(data, '$.project_id')=?"
+                ")", (id, project.id))
+            self.revoke_agent_tokens(project_id=project.id, role_id=id)
+            self.cancel_chat_callbacks("全局角色已删除", project_id=project.id, role_id=id)
+            self.delete_role_usage_block(project.id, id)
+        self.clear_inheritance_state(kind="role", item_id=id)
         self._delete("role_templates", id)
+
+    # ---- 全局准则与全局 Skill(所有项目继承,同名项目覆盖后独立) ----
+    def put_global_guideline(self, doc: GuidelineDocument) -> None:
+        self._put("global_guidelines", doc.name, doc.to_dict())
+
+    def get_global_guideline(self, name: str) -> Optional[GuidelineDocument]:
+        d = self._get("global_guidelines", name)
+        return GuidelineDocument.from_dict(d) if d else None
+
+    def list_global_guidelines(self) -> list[GuidelineDocument]:
+        items = [GuidelineDocument.from_dict(d) for d in self._list("global_guidelines")]
+        return sorted(items, key=lambda item: item.name)
+
+    def replace_global_guidelines(self, docs: Sequence[GuidelineDocument]) -> None:
+        with self._lock, self._conn:
+            keep = {doc.name for doc in docs}
+            existing = {
+                str(row["id"]) for row in
+                self._conn.execute("SELECT id FROM global_guidelines").fetchall()
+            }
+            for removed in existing - keep:
+                self._conn.execute("DELETE FROM global_guidelines WHERE id=?", (removed,))
+                self._conn.execute(
+                    "DELETE FROM project_inheritance_state "
+                    "WHERE kind='guideline' AND item_id=?", (removed,))
+            for doc in docs:
+                self._conn.execute(
+                    "INSERT INTO global_guidelines(id, data) VALUES(?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                    (doc.name, json.dumps(doc.to_dict(), ensure_ascii=False)),
+                )
+
+    def delete_global_guideline(self, name: str) -> None:
+        self.clear_inheritance_state(kind="guideline", item_id=name)
+        self._delete("global_guidelines", name)
+
+    def put_global_skill(self, skill: ProjectSkill) -> None:
+        self._put("global_skills", skill.id, asdict(skill))
+
+    def get_global_skill(self, id: str) -> Optional[ProjectSkill]:
+        d = self._get("global_skills", id)
+        return ProjectSkill.from_dict(d) if d else None
+
+    def list_global_skills(self) -> list[ProjectSkill]:
+        items = [ProjectSkill.from_dict(d) for d in self._list("global_skills")]
+        return sorted(items, key=lambda item: item.id.lower())
+
+    def replace_global_skills(self, skills: Sequence[ProjectSkill]) -> None:
+        with self._lock, self._conn:
+            keep = {skill.id for skill in skills}
+            existing = {
+                str(row["id"]) for row in
+                self._conn.execute("SELECT id FROM global_skills").fetchall()
+            }
+            for removed in existing - keep:
+                self._conn.execute("DELETE FROM global_skills WHERE id=?", (removed,))
+                self._conn.execute(
+                    "DELETE FROM project_inheritance_state "
+                    "WHERE kind='skill' AND item_id=?", (removed,))
+            for skill in skills:
+                self._conn.execute(
+                    "INSERT INTO global_skills(id, data) VALUES(?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                    (skill.id, json.dumps(asdict(skill), ensure_ascii=False)),
+                )
+
+    def delete_global_skill(self, id: str) -> None:
+        self.clear_inheritance_state(kind="skill", item_id=id)
+        self._delete("global_skills", id)
 
     # ---- 自定义面板 ----
     def put_board(self, board: Board) -> None:

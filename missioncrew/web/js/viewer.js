@@ -204,6 +204,7 @@ function createTextViewer(config) {
     const meta = config.metaLine();
     const editable = kind === "markdown" || kind === "text" || kind === "html";
     const previewable = kind === "markdown" || kind === "html";
+    const canRestore = config.canRestore?.() ?? true;
     return `<div class="viewer-head" data-identity="${esc(config.identity())}">
       <b>${esc(config.title())}</b>
       ${meta ? `<span class="muted">${esc(meta)}</span>` : ""}
@@ -212,8 +213,8 @@ function createTextViewer(config) {
       <span class="guideline-toolbar-spacer"></span>
       ${config.extrasHtml("view", kind)}
       ${historical ? `
-        <button class="action compact" type="button" data-vact="restore-rev"
-          data-rev="${esc(historical)}">恢复此版本</button>
+        ${canRestore ? `<button class="action compact" type="button" data-vact="restore-rev"
+          data-rev="${esc(historical)}">恢复此版本</button>` : ""}
         <button class="ghost compact" type="button" data-vact="close-rev">返回最新</button>` : `
         ${editable
           ? `<button class="action compact" type="button" data-vact="enter-edit">编辑</button>` : ""}`}
@@ -306,6 +307,7 @@ function createTextViewer(config) {
       return `<section class="doc-history-panel"><div class="empty">正在读取版本历史…</div></section>`;
     if (!V.historyRows.length)
       return `<section class="doc-history-panel"><div class="empty">暂无版本历史。</div></section>`;
+    const canRestore = config.canRestore?.() ?? true;
     const full = V.compareRevisions.length >= 2;
     const hint = V.canCompare
       ? "选择两个纯文本版本（按 A → B 比较）"
@@ -333,8 +335,8 @@ function createTextViewer(config) {
           <td>${esc(row.actor)}</td><td>${esc(row.message)}</td><td>
             <button class="ghost compact" type="button" data-vact="view-rev"
               data-rev="${esc(row.revision)}">查看</button>
-            <button class="ghost compact" type="button" data-vact="restore-rev"
-              data-rev="${esc(row.revision)}">恢复</button></td></tr>`;
+            ${canRestore ? `<button class="ghost compact" type="button" data-vact="restore-rev"
+              data-rev="${esc(row.revision)}">恢复</button>` : ""}</td></tr>`;
       }).join("") + `</table></div></section>`;
   }
 
@@ -377,7 +379,8 @@ function createTextViewer(config) {
       const content = await config.loadEdit();
       if (!stillCurrent()) return;
       V.editIdentity = identity;
-      container.innerHTML = editHeadHtml() + editBodyHtml(content);
+      const banner = config.bannerHtml ? config.bannerHtml("edit") : "";
+      container.innerHTML = editHeadHtml() + banner + editBodyHtml(content);
       if (V.editPreview) updateEditPreview();
       restoreScrollPositions(scrollState);
       config.onChange?.();
@@ -405,7 +408,8 @@ function createTextViewer(config) {
     }
     V.canCompare = data.kind === "markdown" || data.kind === "text" || data.kind === "html";
     if (!V.canCompare) { V.compareRevisions = []; V.compareResult = null; }
-    container.innerHTML = viewHeadHtml(data.kind) + historyPanelHtml() + viewBodyHtml(data);
+    const banner = config.bannerHtml ? config.bannerHtml("view") : "";
+    container.innerHTML = viewHeadHtml(data.kind) + banner + historyPanelHtml() + viewBodyHtml(data);
     restoreScrollPositions(scrollState);
     config.onChange?.();
     if (V.historyOpen && V.historyRows === null) void loadHistory();
@@ -494,7 +498,7 @@ function createTextViewer(config) {
   V.closeRevision = closeRevision;
 
   async function restoreRevision(revision) {
-    if (!revision) return;
+    if (!revision || !(config.canRestore?.() ?? true)) return;
     try {
       await config.restore(revision);
     } catch (_) {   // 宿主已提示；保持现状

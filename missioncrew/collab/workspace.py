@@ -22,12 +22,13 @@ from ..core.config import mc_home, workspaces_dir
 from ..core.models import BUILTIN_SOURCE_ID, Project, Task
 from .credentials import credential_context_dir, write_credential_context
 from .documents import document_resource_url
+from .guidelines import sync_global_guideline_library, sync_guideline_library
 from .manual import render_manual
 from .platform_docs import INDEX_NAME, sync_platform_docs
 from .project_context import guideline_context_dir, write_guideline_context
 from .resource_urls import missioncrew_project_url
 from .skills import (link_points_to, relative_link_target, skill_context_dir,
-                     sync_project_skill_library,
+                     sync_global_skill_library, sync_project_skill_library,
                      write_skill_context)
 
 if TYPE_CHECKING:
@@ -372,8 +373,8 @@ def migrate_resource_workspace_links(store: Store) -> int:
     """把历史准则与 Skill 目录替换为项目级实时视图。"""
     changed = 0
     for project in store.list_projects():
-        write_guideline_context(project)
-        write_skill_context(project)
+        write_guideline_context(project, store=store)
+        write_skill_context(project, store=store)
         for root in _project_workspace_roots(store, project.id):
             targets = {
                 "guidelines": guideline_context_dir(project),
@@ -558,6 +559,8 @@ def prepare_agent_workspace(store: Store, project: Project,
     )
     with _workspace_lock(root):
         root.mkdir(parents=True, exist_ok=True)
+        sync_global_guideline_library(store)
+        sync_global_skill_library(store)
         project, _ = sync_project_skill_library(store, project)
         temporary_docs = root / "docs"
         if temporary_docs.is_symlink():
@@ -566,12 +569,12 @@ def prepare_agent_workspace(store: Store, project: Project,
             else:
                 temporary_docs.rename(workspace.documents)
         _link_directory(workspace.documents, library.root)
-        write_guideline_context(project)
+        write_guideline_context(project, store=store)
         _link_managed_directory(
             workspace.guidelines, guideline_context_dir(project))
         (root / "guidelines.json").unlink(missing_ok=True)
 
-        write_skill_context(project)
+        write_skill_context(project, store=store)
         _link_managed_directory(workspace.skills, skill_context_dir(project))
         _link_managed_directory(workspace.platform_docs, sync_platform_docs())
         # 凭据与准则同为项目级共享视图:人改了凭据,所有工作区下一条命令就读到新值
