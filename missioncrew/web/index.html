@@ -367,14 +367,30 @@
 
     <div id="settings-view" class="page">
       <div class="subnav">
+        <a onclick="scrollToSec('sec-global-runtimes')">运行时</a>
+        <a onclick="scrollToSec('sec-global-models')">自定义模型</a>
         <a onclick="scrollToSec('sec-global-roles')">全局角色</a>
         <a onclick="scrollToSec('sec-global-guidelines')">全局准则</a>
         <a onclick="scrollToSec('sec-global-skills')">全局 Skills</a>
-        <a onclick="scrollToSec('sec-global-runtimes')">运行时</a>
-        <a onclick="scrollToSec('sec-global-models')">自定义模型</a>
+        <a onclick="scrollToSec('global-credential-section')">凭据</a>
         <a onclick="scrollToSec('webhook-source-section')">Webhook 来源</a>
         <a onclick="scrollToSec('notify-settings-section')">浏览器通知</a>
-        <a onclick="scrollToSec('global-credential-section')">凭据</a>
+      </div>
+      <div class="section" id="sec-global-runtimes">
+        <h2>运行时(本机 Agent CLI 工具,全局共享)
+          <button class="ghost" style="margin-left:8px" onclick="detectBackends()">重新检测</button>
+          <button class="ghost" id="btn-check-updates" onclick="checkUpdates()">检查更新</button></h2>
+        <p class="muted">这里只做工具的检测、启停与更新；固定执行组合、角色定位与偏好在下方的全局角色或各项目角色配置中定义。</p>
+        <table class="mgr" id="backend-table"></table>
+      </div>
+      <div class="section" id="sec-global-models">
+        <h2>自定义模型接入(OpenAI / Anthropic 兼容 API)
+          <button class="ghost" style="margin-left:8px" onclick="editModelProvider(null)">＋ 接入 API</button></h2>
+        <p class="muted">接入任意 OpenAI / Anthropic 兼容的 API 端点：自建推理服务、网关代理、第三方托管都可以。
+          保存后这里声明的模型会以 <code>接入名/模型 id</code> 的形式出现在角色配置的模型清单中。
+          API Key 只保存在本机平台数据目录，可以填字面量，也可以填 <code>$环境变量名</code> 只保存引用。</p>
+        <p class="muted" id="model-provider-hint" hidden></p>
+        <div class="runtime-table-wrap"><table class="mgr" id="model-provider-table"></table></div>
       </div>
       <div class="section" id="sec-global-roles">
         <h2>全局角色（所有项目默认继承）
@@ -402,21 +418,12 @@
         <div class="skill-library-box" id="global-skill-library-info"></div>
         <div class="runtime-table-wrap" style="margin-top:8px"><table class="mgr" id="global-skill-table"></table></div>
       </div>
-      <div class="section" id="sec-global-runtimes">
-        <h2>运行时(本机 Agent CLI 工具,全局共享)
-          <button class="ghost" style="margin-left:8px" onclick="detectBackends()">重新检测</button>
-          <button class="ghost" id="btn-check-updates" onclick="checkUpdates()">检查更新</button></h2>
-        <p class="muted">这里只做工具的检测、启停与更新；固定执行组合、角色定位与偏好在上方的全局角色或各项目角色配置中定义。</p>
-        <table class="mgr" id="backend-table"></table>
-      </div>
-      <div class="section" id="sec-global-models">
-        <h2>自定义模型接入(OpenAI / Anthropic 兼容 API)
-          <button class="ghost" style="margin-left:8px" onclick="editModelProvider(null)">＋ 接入 API</button></h2>
-        <p class="muted">接入任意 OpenAI / Anthropic 兼容的 API 端点：自建推理服务、网关代理、第三方托管都可以。
-          保存后这里声明的模型会以 <code>接入名/模型 id</code> 的形式出现在角色配置的模型清单中。
-          API Key 只保存在本机平台数据目录，可以填字面量，也可以填 <code>$环境变量名</code> 只保存引用。</p>
-        <p class="muted" id="model-provider-hint" hidden></p>
-        <div class="runtime-table-wrap"><table class="mgr" id="model-provider-table"></table></div>
+      <div class="section" id="global-credential-section">
+        <h2>凭据(全局共享)
+          <button class="ghost" style="margin-left:8px" onclick="editEnvironment('global', null)">＋ 新建环境</button></h2>
+        <p class="muted">保存给 Agent 用的 token、密码、密钥和相关配置，所有项目都能使用。凭据按环境保存：一个环境是一组配套使用的变量，每个变量单独选择是否 secret；项目里有同名环境时该项目整份使用自己的。Agent 从工作区 <code>credentials/&lt;环境&gt;/&lt;变量&gt;</code> 文件读取；secret 的值不进入提示词，保存后页面也不再显示。</p>
+        <div class="github-identity" id="global-github-identity"></div>
+        <div class="runtime-table-wrap"><table class="mgr" id="global-credential-table"></table></div>
       </div>
       <div class="section" id="webhook-source-section">
         <h2>Webhook 来源(全局共享)
@@ -430,13 +437,6 @@
         <h2>浏览器通知(仅本浏览器)</h2>
         <p class="muted">一条消息引发的 Agent 协作全部结束（含执行失败，不含手动停止）时提醒你：页面在前台时页内提示，切到其他标签页或窗口时弹系统通知，点击直达对应频道。设置保存在本浏览器；单个项目也可在项目设置或侧栏项目名后的铃铛开关。</p>
         <div class="notify-setting" id="notify-settings"></div>
-      </div>
-      <div class="section" id="global-credential-section">
-        <h2>凭据(全局共享)
-          <button class="ghost" style="margin-left:8px" onclick="editEnvironment('global', null)">＋ 新建环境</button></h2>
-        <p class="muted">保存给 Agent 用的 token、密码、密钥和相关配置，所有项目都能使用。凭据按环境保存：一个环境是一组配套使用的变量，每个变量单独选择是否 secret；项目里有同名环境时该项目整份使用自己的。Agent 从工作区 <code>credentials/&lt;环境&gt;/&lt;变量&gt;</code> 文件读取；secret 的值不进入提示词，保存后页面也不再显示。</p>
-        <div class="github-identity" id="global-github-identity"></div>
-        <div class="runtime-table-wrap"><table class="mgr" id="global-credential-table"></table></div>
       </div>
     </div>
 

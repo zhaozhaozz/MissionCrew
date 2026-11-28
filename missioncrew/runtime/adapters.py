@@ -397,6 +397,101 @@ def update_plan(backend: Backend):
     return None
 
 
+def update_info(adapter: str, binary_path: str = "", *,
+                backend: Backend | None = None) -> dict:
+    """返回工具的更新能力说明:是否支持、更新渠道、实际命令列表与文字说明。
+
+    已安装/注册的工具按实际安装路径判定当前能否自动更新(与 update_plan 一致);
+    未安装的工具按工具声明预览安装后是否支持及对应更新命令。
+    """
+    import shlex
+    cli_spec = _clis.BY_ADAPTER.get(adapter)
+    spec = UPDATE_SPECS.get(adapter) or {}
+    installed = bool(backend and backend.binary_path) or bool(binary_path)
+    if installed:
+        target = backend or Backend(
+            id=adapter, name=adapter, adapter=adapter, binary_path=binary_path)
+        plan = update_plan(target)
+        if plan is not None:
+            channel, cmd = plan
+            cmd_text = shlex.join(cmd)
+            if cli_spec and cli_spec.update_plan:
+                note = "平台托管目录 npm 更新"
+            elif channel == "npm":
+                note = "npm 全局包更新"
+            else:
+                note = "工具自带更新命令"
+            return {
+                "supported": True,
+                "channel": channel,
+                "command": cmd_text,
+                "commands": [cmd_text],
+                "note": note,
+            }
+        if spec.get("npm"):
+            npm_cmd = shlex.join(["npm", "install", "-g", f"{spec['npm']}@latest"])
+            return {
+                "supported": False,
+                "channel": "",
+                "command": "",
+                "commands": [],
+                "note": (f"仅支持通过 npm 全局安装时自动更新（{npm_cmd}）；"
+                         "当前二进制不在 node_modules 下，可能由独立安装包或宿主程序托管"),
+            }
+        return {
+            "supported": False,
+            "channel": "",
+            "command": "",
+            "commands": [],
+            "note": "该工具暂未提供受支持的自动更新方式",
+        }
+    if cli_spec and cli_spec.update_plan:
+        channel, cmd = cli_spec.update_plan()
+        cmd_text = shlex.join(cmd)
+        return {
+            "supported": True,
+            "channel": channel,
+            "command": cmd_text,
+            "commands": [cmd_text],
+            "note": "平台托管目录 npm 更新",
+        }
+    if spec.get("self_update") and spec.get("npm"):
+        self_cmd = shlex.join(spec["self_update"])
+        npm_cmd = shlex.join(["npm", "install", "-g", f"{spec['npm']}@latest"])
+        return {
+            "supported": True,
+            "channel": "self",
+            "command": self_cmd,
+            "commands": [self_cmd, npm_cmd],
+            "note": "支持自更新（通过 npm 全局安装时改用 npm 更新）",
+        }
+    if spec.get("self_update"):
+        self_cmd = shlex.join(spec["self_update"])
+        return {
+            "supported": True,
+            "channel": "self",
+            "command": self_cmd,
+            "commands": [self_cmd],
+            "note": "工具自带更新命令",
+        }
+    if spec.get("npm"):
+        npm_cmd = shlex.join(["npm", "install", "-g", f"{spec['npm']}@latest"])
+        return {
+            "supported": True,
+            "channel": "npm",
+            "command": npm_cmd,
+            "commands": [npm_cmd],
+            "note": "仅限通过 npm 全局安装时支持",
+        }
+    return {
+        "supported": False,
+        "channel": "",
+        "command": "",
+        "commands": [],
+        "note": "该工具暂未提供受支持的自动更新方式",
+    }
+
+
 def run_update(backend: Backend, timeout: int = 600) -> tuple[bool, str]:
     """执行更新,返回 (成功, 输出尾部)。更新命令是固定白名单,不含用户输入。"""
     plan = update_plan(backend)

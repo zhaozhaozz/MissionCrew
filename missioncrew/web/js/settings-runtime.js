@@ -430,6 +430,40 @@ document.addEventListener("keydown", event => {
   if (event.key === "Escape") closeRuntimeRolePopovers();
 });
 
+const UPDATE_CMD_ICON_SVG =
+  `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" ` +
+  `stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">` +
+  `<polyline points="3.5 4.5 7 8 3.5 11.5"/><line x1="8.5" y1="11.5" x2="12.5" y2="11.5"/></svg>`;
+
+function updateSupportCell(t) {
+  const info = t.update_info || {
+    supported: Boolean(t.updatable),
+    channel: "",
+    command: "",
+    commands: [],
+    note: t.updatable ? "支持自动更新" : "安装方式未知或由宿主程序托管",
+  };
+  const supported = Boolean(info.supported);
+  const commands = Array.isArray(info.commands) && info.commands.length
+    ? info.commands
+    : (info.command ? [info.command] : []);
+  const tipBody = [
+    `<span class="runtime-update-tip-note">${esc(
+      info.note || (supported ? "支持自动更新" : "不支持自动更新"))}</span>`,
+    ...commands.map(cmd => `<code class="runtime-update-cmd">${esc(cmd)}</code>`),
+  ].join("");
+  const icon = supported ? UPDATE_CMD_ICON_SVG : "i";
+  const label = supported ? "查看更新执行命令" : "查看不支持自动更新的原因";
+  return `<span class="runtime-update-support">
+    <span class="pill ${supported ? "runtime-update-supported" : "runtime-update-unsupported"}">${
+      supported ? "支持" : "不支持"}</span>
+    <span class="runtime-update-help${supported ? " is-cmd" : ""}" tabindex="0"
+      aria-label="${label}">${icon}
+      <span class="runtime-update-tip" role="tooltip">${tipBody}</span>
+    </span>
+  </span>`;
+}
+
 function updateCell(t) {
   if (!t.registered || !t.installed) return `<span class="muted">—</span>`;
   const hint = updateHints[t.id];
@@ -445,7 +479,7 @@ function updateCell(t) {
       : `<span class="muted" title="已装版本未知,无法比对">最新版 ${esc(hint.latest)}</span>`;
   if (t.updatable)   // 没有可靠的最新版来源(如 trae),仍提供手动更新
     return btn("更新");
-  return `<span class="muted" title="安装方式未知或由宿主程序托管">不支持自动更新</span>`;
+  return `<span class="muted" title="安装方式未知或由宿主程序托管">—</span>`;
 }
 
 async function renderBackendTable() {
@@ -468,12 +502,13 @@ async function renderBackendTable() {
       <td>${status}</td>
       <td class="muted">${esc(t.path || "—")}</td>
       <td>${roleUsageCell(t, rowIndex)}</td>
+      <td>${updateSupportCell(t)}</td>
       <td>${updateCell(t)}</td>
       <td>${toggle}</td></tr>`;
   }).join("");
   document.getElementById("backend-table").innerHTML =
     `<tr><th>工具</th><th>状态</th><th>路径</th>` +
-    `<th title="仅统计固定到此运行时的角色">使用角色</th><th>更新</th><th></th></tr>` + rows;
+    `<th title="仅统计固定到此运行时的角色">使用角色</th><th>更新能力</th><th>更新</th><th></th></tr>` + rows;
 }
 
 async function checkUpdates(silent = false) {

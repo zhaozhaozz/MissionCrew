@@ -383,12 +383,28 @@ def test_global_settings_ui_exposes_inheritance_and_global_resources(seeded):
     configs_js = client.get("/assets/js/project-configs.js").text
     router_js = client.get("/assets/js/router.js").text
     ui_js = client.get("/assets/js/ui.js").text
-    for marker in ("sec-global-roles", "sec-global-guidelines", "sec-global-skills",
-                   "global-guideline-table", "global-skill-table",
+    ordered_sections = [
+        "sec-global-runtimes",
+        "sec-global-models",
+        "sec-global-roles",
+        "sec-global-guidelines",
+        "sec-global-skills",
+        "global-credential-section",
+        "webhook-source-section",
+        "notify-settings-section",
+    ]
+    section_positions = [html.index(f'id="{sec}"') for sec in ordered_sections]
+    assert section_positions == sorted(section_positions)
+    subnav_positions = [html.index(f"scrollToSec('{sec}')") for sec in ordered_sections]
+    assert subnav_positions == sorted(subnav_positions)
+    for marker in ("global-guideline-table", "global-skill-table",
                    "guideline-scope-bar", "skill-scope-bar"):
         assert marker in html
     assert "renderGlobalGuidelinesTable" in settings_js
     assert "renderGlobalSkillsTable" in settings_js
+    assert "updateSupportCell" in settings_js
+    assert "更新能力" in settings_js
+    assert "runtime-update-cmd" in settings_js
     assert "openGlobalGuidelineEditor" in configs_js
     assert "openGlobalSkillEditor" in configs_js
     assert "resetProjectGuidelineToGlobal" in configs_js

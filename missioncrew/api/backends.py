@@ -81,14 +81,17 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         rows = []
         for item in report:
             b = registered.pop(item["id"], None)
+            path = (b.binary_path if b and b.binary_path else item["path"])
             rows.append({
                 **item,
                 "registered": b is not None,
                 "enabled": b.enabled if b else False,
                 "version": (b.version if b else "") or "",
-                "path": (b.binary_path if b and b.binary_path else item["path"]),
+                "path": path,
                 "models": [m or "(默认)" for m in (b.models if b else [])],
                 "updatable": bool(b and runtime_manager.update_plan(b)),
+                "update_info": runtime_manager.update_info(
+                    item["adapter"], path, backend=b),
                 "operations": (runtime_manager.capabilities(b).to_dict() if b else {}),
                 **usage(item["id"]),
             })
@@ -100,6 +103,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 "registered": True, "enabled": b.enabled,
                 "models": [m or "(默认)" for m in b.models],
                 "updatable": bool(runtime_manager.update_plan(b)),
+                "update_info": runtime_manager.update_info(
+                    b.adapter, b.binary_path, backend=b),
                 "operations": runtime_manager.capabilities(b).to_dict(),
                 **usage(b.id),
             })

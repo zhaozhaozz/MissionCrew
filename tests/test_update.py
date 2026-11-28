@@ -221,13 +221,30 @@ def test_stop_api_uses_runtime_lifecycle_interface(client, seeded, monkeypatch):
     assert called == [("std-1", "general::dev")]
 
 
-def test_tools_endpoint_exposes_updatable(client, seeded):
+def test_tools_endpoint_exposes_updatable(client, seeded, tmp_path):
+    npm_codex = tmp_path / "lib" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    npm_codex.parent.mkdir(parents=True)
+    npm_codex.write_text("")
     seeded.put_backend(Backend(id="kimi", name="kimi", adapter="kimi",
                                binary_path="/home/u/.kimi-code/bin/kimi"))
+    seeded.put_backend(Backend(id="codex", name="codex", adapter="codex",
+                               binary_path=str(npm_codex)))
     rows = client.get("/api/backends/tools").json()
     by_id = {r["id"]: r for r in rows}
     assert by_id["kimi"]["updatable"] is True      # 自更新命令
+    assert by_id["kimi"]["update_info"]["supported"] is True
+    assert by_id["kimi"]["update_info"]["command"] == "kimi upgrade --yes"
+    assert by_id["codex"]["updatable"] is True     # npm 全局更新
+    assert by_id["codex"]["update_info"]["supported"] is True
+    assert by_id["codex"]["update_info"]["command"] == "npm install -g @openai/codex@latest"
     assert by_id["eco-1"]["updatable"] is False    # mock 无更新规格
+    assert by_id["eco-1"]["update_info"]["supported"] is False
+    # 未安装工具也返回支持矩阵的更新能力说明
+    assert by_id["kiro"]["update_info"]["supported"] is False
+    assert by_id["qoder"]["update_info"]["supported"] is False
+    # 非 npm 路径的 codex 标为不支持并给出原因
+    non_npm = adapters.update_info("codex", "/usr/local/bin/codex")
+    assert non_npm["supported"] is False and "npm install -g @openai/codex@latest" in non_npm["note"]
 
 
 def test_tools_endpoint_exposes_pinned_role_usage(client, seeded):

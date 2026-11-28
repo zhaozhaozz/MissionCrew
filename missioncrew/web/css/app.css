@@ -2126,3 +2126,30 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 .config-inherit-banner.overridden { border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
   background: var(--warn-soft, color-mix(in srgb, var(--warn) 10%, var(--card))); }
 .config-inherit-banner > span:last-child { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+
+/* ---- 运行时表格：更新能力支持标识与悬浮更新命令提示 ---- */
+.runtime-update-support { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.runtime-update-supported { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: var(--ok-soft, color-mix(in srgb, var(--ok) 12%, transparent)); }
+.runtime-update-unsupported { color: var(--muted); border-color: var(--line); }
+.runtime-update-help { position: relative; flex: none; display: inline-grid; place-items: center;
+  width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 50%;
+  color: var(--muted); font: 600 11.5px/1 serif; cursor: help; }
+.runtime-update-help.is-cmd { border-radius: 6px; }
+.runtime-update-help:hover, .runtime-update-help:focus-visible {
+  border-color: var(--accent); color: var(--accent); outline: none; }
+.runtime-update-tip { position: absolute; z-index: 40; right: 0; bottom: calc(100% + 8px);
+  display: flex; flex-direction: column; gap: 5px; width: max-content; max-width: min(440px, 78vw);
+  padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--text); color: var(--card); box-shadow: var(--shadow-md);
+  font: 12px/1.5 sans-serif; white-space: normal; text-align: left;
+  opacity: 0; visibility: hidden; transform: translateY(3px);
+  transition: opacity .15s, transform .15s, visibility .15s; pointer-events: none; }
+.runtime-update-help:hover .runtime-update-tip,
+.runtime-update-help:focus-visible .runtime-update-tip {
+  opacity: 1; visibility: visible; transform: none; }
+.runtime-update-tip-note { font-weight: 500; }
+.runtime-update-cmd { display: block; padding: 4px 7px; border-radius: 5px;
+  background: color-mix(in srgb, var(--card) 14%, transparent); color: inherit;
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -505,6 +505,10 @@ class RuntimeManager:
     def update_plan(self, backend: Backend):
         return _executors.update_plan(backend)
 
+    def update_info(self, adapter: str, binary_path: str = "", *,
+                    backend: Optional[Backend] = None) -> dict:
+        return _executors.update_info(adapter, binary_path, backend=backend)
+
     def fetch_latest_version(self, backend: Backend, timeout: int = 8) -> str:
         return _executors.fetch_latest_version(backend.adapter, timeout=timeout)
 
