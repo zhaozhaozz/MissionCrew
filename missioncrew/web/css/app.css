@@ -2199,10 +2199,12 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 
 #repo-view { flex: 1; display: none; flex-direction: column; min-height: 0; overflow: hidden;
   background: var(--bg); }
-.repo-topbar { flex: none; background: var(--card); border-bottom: 1px solid var(--line); }
+.repo-topbar { flex: none; display: flex; flex-direction: column; align-items: stretch;
+  background: var(--card); border-bottom: 1px solid var(--line); }
 .repo-topbar-main { display: flex; align-items: center; justify-content: space-between;
-  flex-wrap: wrap; gap: 8px 12px; padding: 9px 16px; }
-.repo-title-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  flex-wrap: wrap; gap: 8px 12px; padding: 9px 16px; min-height: 46px; }
+.repo-title-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  flex: 1 1 auto; min-width: 0; }
 .repo-title-icon { flex: none; display: inline-flex; align-items: center; font-size: 16px; }
 .repo-title-name { font-size: 14.5px; white-space: nowrap; }
 .repo-path-chip { max-width: 340px; padding: 2px 8px; border: 1px solid var(--line);
@@ -2216,7 +2218,7 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 .repo-branch-pill .repo-ab { color: var(--accent); font-weight: 600; font-size: 11px; }
 .repo-subrepo-sel { max-width: 260px; padding: 4px 8px; border: 1px solid var(--line);
   border-radius: 7px; background: var(--card-2); color: var(--text); font-size: 12px; }
-.repo-topbar-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.repo-topbar-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none; }
 .repo-mode-tabs { display: inline-flex; padding: 2px; border: 1px solid var(--line);
   border-radius: 8px; background: var(--bg-soft); gap: 2px; }
 .repo-mode-tabs button { display: inline-flex; align-items: center; gap: 5px;
@@ -2229,11 +2231,16 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 .repo-tab-badge { display: inline-flex; align-items: center; justify-content: center;
   min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;
   background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 700; }
-.repo-wt-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 6px 16px; border-top: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
-  background: var(--warn-soft); color: var(--text); font-size: 12px; }
-.repo-wt-banner code { margin-left: 6px; padding: 1px 6px; border-radius: 5px;
+.repo-wt-banner { flex: none; display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 6px 16px; border-top: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: var(--warn-soft); color: var(--text); font-size: 12px; line-height: 1.45; }
+.repo-wt-info { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; flex: 1; }
+.repo-wt-banner code { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border-radius: 5px;
   background: color-mix(in srgb, var(--card) 75%, transparent); font-size: 11.5px; }
+.repo-wt-banner button { flex: none; white-space: nowrap; }
+.repo-drawer .repo-wt-banner { border-top: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); padding: 6px 12px; }
 
 .repo-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .repo-empty-page { flex: 1; display: flex; flex-direction: column; align-items: center;
@@ -2360,6 +2367,8 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 .repo-rev-banner, .repo-trunc-banner { flex: none; display: flex; align-items: center;
   justify-content: space-between; gap: 8px; padding: 6px 14px; font-size: 12px;
   border-bottom: 1px solid var(--line); background: var(--accent-soft); color: var(--text); }
+.repo-rev-banner > span, .repo-trunc-banner > span { min-width: 0; overflow-wrap: anywhere; }
+.repo-rev-banner button, .repo-trunc-banner button { flex: none; white-space: nowrap; }
 .repo-trunc-banner { background: var(--warn-soft); }
 
 .repo-file-surface { flex: 1; min-height: 0; overflow: auto; }

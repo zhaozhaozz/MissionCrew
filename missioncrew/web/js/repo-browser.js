@@ -1188,8 +1188,10 @@ function repoTopbarHtml(resource, ov) {
 
   const wtBanner = ov?.is_worktree_view
     ? `<div class="repo-wt-banner">
-        <span>正在浏览 Worktree：<b>${esc(ov.active_worktree?.branch || ov.active_worktree?.name || "")}</b>
-          <code>${esc(ov.browse_root)}</code></span>
+        <span class="repo-wt-info">
+          <span>正在浏览 Worktree：<b>${esc(ov.active_worktree?.branch || ov.active_worktree?.name || "")}</b></span>
+          <code title="${esc(ov.browse_root)}">${esc(ov.browse_root)}</code>
+        </span>
         <button class="ghost compact" type="button" data-path="${esc(ov.main_root || "")}"
           onclick="switchRepoWorktree(this.dataset.path)">返回主路径</button>
       </div>` : "";
@@ -1203,7 +1205,7 @@ function repoTopbarHtml(resource, ov) {
   const modeDisabled = !ov?.path_exists || ov?.remote_only;
   const noGit = !gitRepos.length;
 
-  return `<header class="repo-topbar">
+  return `<div class="repo-topbar">
     <div class="repo-topbar-main">
       <div class="repo-title-group">
         <span class="repo-title-icon">${gitRepos.length ? GIT_ICON_SVG : repoIcon(resource)}</span>
@@ -1235,7 +1237,7 @@ function repoTopbarHtml(resource, ov) {
       </div>
     </div>
     ${wtBanner}
-  </header>`;
+  </div>`;
 }
 
 /* ---- 子目录 Git 仓库识别条 ---- */
