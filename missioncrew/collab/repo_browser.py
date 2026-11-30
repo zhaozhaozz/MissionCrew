@@ -1152,7 +1152,7 @@ def _read_git_blob(repo: DiscoveredGitRepo, revision: str, repo_rel_path: str) -
     rel = _normalize_rel_path(repo_rel_path, allow_empty=False)
     proc = _run_git(repo.toplevel, ["show", f"{rev}:{rel}"], text=False)
     if proc.returncode != 0:
-        raise RepoBrowserError(f"在版本 {rev[:10]} 中找不到文件: {rel}", 404)
+        raise RepoBrowserError(f"在版本 {rev} 中找不到文件: {rel}", 404)
     return proc.stdout
 
 
@@ -1167,8 +1167,13 @@ def read_repo_file(resource_path: str, rel_path: str, *,
     cap = MAX_FULL_PREVIEW_BYTES if full else MAX_PREVIEW_BYTES
 
     if revision:
-        repo = _select_git_repo(browse_root, git_repo)
-        raw_all = _read_git_blob(repo, revision, norm_path)
+        if git_repo:
+            repo = _select_git_repo(browse_root, git_repo)
+        else:
+            repos = discover_git_repos(browse_root)
+            repo = _find_owning_git_repo(norm_path, repos) or _select_git_repo(browse_root, "")
+        repo_rel = _repo_rel_from_display(repo, norm_path) if (repo.rel_path or repo.enclosing) else norm_path
+        raw_all = _read_git_blob(repo, revision, repo_rel)
         total_size = len(raw_all)
         truncated = total_size > cap
         raw = raw_all[:cap]
@@ -1194,7 +1199,18 @@ def read_repo_file(resource_path: str, rel_path: str, *,
             "git_status": None,
         }
 
-    target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
+    try:
+        target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
+    except RepoBrowserError as exc:
+        if exc.status_code == 404:
+            branch = _current_branch_hint(browse_root, norm_path)
+            if branch:
+                raise RepoBrowserError(
+                    f"当前工作区（分支 {branch}）中找不到路径: {norm_path}；"
+                    "若该文件位于其他分支或提交，可指定 ?rev=<分支或提交> 预览",
+                    404,
+                ) from exc
+        raise
     if not target.is_file():
         raise RepoBrowserError(f"不是文件: {norm_path}", 400)
     st_stat = target.stat()
@@ -1262,8 +1278,13 @@ def read_repo_raw_bytes(resource_path: str, rel_path: str, *,
     browse_root, _ = resolve_browse_root(resource_path, worktree)
     norm_path = _normalize_rel_path(rel_path, allow_empty=False)
     if revision:
-        repo = _select_git_repo(browse_root, git_repo)
-        data = _read_git_blob(repo, revision, norm_path)
+        if git_repo:
+            repo = _select_git_repo(browse_root, git_repo)
+        else:
+            repos = discover_git_repos(browse_root)
+            repo = _find_owning_git_repo(norm_path, repos) or _select_git_repo(browse_root, "")
+        repo_rel = _repo_rel_from_display(repo, norm_path) if (repo.rel_path or repo.enclosing) else norm_path
+        data = _read_git_blob(repo, revision, repo_rel)
         filename = PurePosixPath(norm_path).name
     else:
         target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
@@ -1856,14 +1877,134 @@ def get_git_commit_detail(resource_path: str, sha: str, *,
     }
 
 
+def _list_git_tree_at_revision(repo: DiscoveredGitRepo, revision: str,
+                               repo_rel: str, *, display_dir: str = "",
+                               show_hidden: bool = True) -> dict[str, Any]:
+    """按指定 Git 分支/标签/提交列出目录内容(不依赖当前工作区检出)。"""
+    rev = _validate_ref_arg(revision, "分支/提交")
+    tree_spec = f"{rev}:{repo_rel}" if repo_rel else f"{rev}^{{tree}}"
+    proc = _run_git(repo.toplevel, ["ls-tree", "-l", "-z", tree_spec])
+    if proc.returncode != 0:
+        raise RepoBrowserError(f"在版本 {rev} 中找不到目录: {display_dir or repo_rel or '.'}", 404)
+
+    entries: list[dict[str, Any]] = []
+    for raw_entry in proc.stdout.split("\x00"):
+        if not raw_entry or "\t" not in raw_entry:
+            continue
+        meta, name = raw_entry.split("\t", 1)
+        if not name or name == ".git":
+            continue
+        if not show_hidden and name.startswith("."):
+            continue
+        parts = meta.split()
+        obj_type = parts[1] if len(parts) > 1 else "blob"
+        size_str = parts[3] if len(parts) > 3 else "-"
+        is_dir = obj_type in ("tree", "commit")
+        child_rel = f"{display_dir}/{name}" if display_dir else name
+        entries.append({
+            "name": name,
+            "path": child_rel,
+            "kind": "dir" if is_dir else "file",
+            "is_symlink": False,
+            "symlink_target": "",
+            "size": 0 if is_dir or not size_str.isdigit() else int(size_str),
+            "mtime": 0.0,
+            "ignored": False,
+            "git_status": "",
+            "staged_status": "",
+            "unstaged_status": "",
+            "dir_status": "",
+            "git_repo": obj_type == "commit",
+            "git_repo_info": None,
+        })
+    entries.sort(key=lambda e: (e["kind"] != "dir", e["name"].lower(), e["name"]))
+    parent = str(PurePosixPath(display_dir).parent) if display_dir else None
+    if parent == ".":
+        parent = ""
+    return {
+        "path": display_dir,
+        "parent": parent,
+        "owning_git_repo": repo.rel_path,
+        "entries": entries,
+    }
+
+
+def _current_branch_hint(browse_root: Path, norm_path: str) -> str:
+    repos = discover_git_repos(browse_root)
+    owning = _find_owning_git_repo(norm_path, repos)
+    if owning is None:
+        return ""
+    proc = _run_git(owning.toplevel, ["branch", "--show-current"])
+    branch = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not branch:
+        head_proc = _run_git(owning.toplevel, ["rev-parse", "--short", "HEAD"])
+        branch = f"HEAD@{head_proc.stdout.strip()}" if head_proc.returncode == 0 and head_proc.stdout.strip() else ""
+    return branch
+
+
 def inspect_repo_path(resource_path: str, rel_path: str = "", *,
                       show_hidden: bool = True,
                       worktree: str = "",
+                      revision: str = "",
+                      git_repo: str = "",
                       full: bool = False) -> dict[str, Any]:
-    """探测代码仓内路径是目录还是文件并一次返回对应的预览载荷(供消息侧栏预览)。"""
+    """探测代码仓内路径是目录还是文件并一次返回对应的预览载荷(支持工作区或指定 Git 版本)。"""
     browse_root, active_wt = resolve_browse_root(resource_path, worktree)
     norm_path = _normalize_rel_path(rel_path, allow_empty=True)
-    target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
+
+    if revision and revision.strip():
+        rev = _validate_ref_arg(revision, "分支/提交")
+        if git_repo:
+            repo = _select_git_repo(browse_root, git_repo)
+        else:
+            repos = discover_git_repos(browse_root)
+            repo = _find_owning_git_repo(norm_path, repos) or _select_git_repo(browse_root, "")
+        if not norm_path or (repo.rel_path and norm_path == repo.rel_path):
+            repo_rel = repo.enclosing_prefix if repo.enclosing else ""
+            obj_type = "tree"
+        else:
+            repo_rel = _repo_rel_from_display(repo, norm_path) if (repo.rel_path or repo.enclosing) else norm_path
+            cat = _run_git(repo.toplevel, ["cat-file", "-t", f"{rev}:{repo_rel}"])
+            if cat.returncode != 0:
+                raise RepoBrowserError(f"在分支/提交 {rev} 中找不到路径: {norm_path}", 404)
+            obj_type = cat.stdout.strip()
+        if obj_type == "tree":
+            tree = _list_git_tree_at_revision(
+                repo, rev, repo_rel, display_dir=norm_path, show_hidden=show_hidden)
+            return {
+                "kind": "dir",
+                "browse_root": str(browse_root),
+                "active_worktree": active_wt,
+                "revision": rev,
+                "git_repo": repo.rel_path,
+                "tree": tree,
+            }
+        if obj_type == "blob":
+            file_info = read_repo_file(
+                resource_path, norm_path, worktree=worktree,
+                revision=rev, git_repo=repo.rel_path, full=full)
+            return {
+                "kind": "file",
+                "browse_root": str(browse_root),
+                "active_worktree": active_wt,
+                "revision": rev,
+                "git_repo": repo.rel_path,
+                "file": file_info,
+            }
+        raise RepoBrowserError(f"不支持预览该 Git 对象类型 ({obj_type}): {norm_path}", 400)
+
+    try:
+        target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
+    except RepoBrowserError as exc:
+        if exc.status_code == 404 and norm_path:
+            branch = _current_branch_hint(browse_root, norm_path)
+            if branch:
+                raise RepoBrowserError(
+                    f"当前工作区（分支 {branch}）中找不到路径: {norm_path}；"
+                    "若该文件位于其他分支或提交，可指定 ?rev=<分支或提交> 预览",
+                    404,
+                ) from exc
+        raise
     if target.is_dir():
         tree = list_directory_tree(
             resource_path, norm_path, show_hidden=show_hidden, worktree=worktree)
@@ -1871,6 +2012,7 @@ def inspect_repo_path(resource_path: str, rel_path: str = "", *,
             "kind": "dir",
             "browse_root": str(browse_root),
             "active_worktree": active_wt,
+            "revision": "",
             "tree": tree,
         }
     if target.is_file():
@@ -1880,6 +2022,7 @@ def inspect_repo_path(resource_path: str, rel_path: str = "", *,
             "kind": "file",
             "browse_root": str(browse_root),
             "active_worktree": active_wt,
+            "revision": "",
             "file": file_info,
         }
     raise RepoBrowserError(f"不支持预览该路径类型: {norm_path or '.'}", 400)

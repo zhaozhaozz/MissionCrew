@@ -61,16 +61,17 @@ An orchestrator's turn:
 - Project resource prefix `__PROJECT_URL__`: channel `/channels/<channel id>`, task `/tasks/<task id>`,
   dashboard `/dashboards/<dashboard id>` (the built-in task board id is `tasks`), guideline
   `/guidelines/<name>`, skill `/skills/<id>`, document `/documents/<path in the document library>`,
-  local repository file or directory `/repos/<repo id>[/<relative path>][?wt=<worktree path>][#L<start>[-L<end>]]`,
+  local repository file or directory `/repos/<repo id>[/<relative path>][?wt=<worktree path>][&rev=<branch or commit>][#L<start>[-L<end>]]`,
   recycle bin `/recycle-bin`, project settings `/settings` (its credentials form
   `/settings/credentials`).
 - These URLs are web identifiers, not file paths. Replies must reference platform resources with
   these links and documents as `[title](__DOCUMENTS_URL__/path)`; when referring to files or
   directories inside a bound local repository (check `project.md` or the prompt for each repo's id),
-  use `[label](__PROJECT_URL__/repos/<repo id>/<relative path>)` (with optional `#L<start>[-L<end>]`
-  and `?wt=<worktree path>` for worktrees outside the repo root) so clicking opens a side preview
-  directly in chat and can jump to the full repository viewer. Never output absolute `.missioncrew`
-  workspace paths or `file://` links.
+  use `[label](__PROJECT_URL__/repos/<repo id>/<relative path>)` (with optional `#L<start>[-L<end>]`,
+  `?wt=<worktree path>` for worktrees outside the repo root, and `?rev=<branch or commit>` when the
+  referenced path is on another git branch, tag or commit not checked out in the working tree) so
+  clicking opens a side preview directly in chat and can jump to the full repository viewer. Never
+  output absolute `.missioncrew` workspace paths or `file://` links.
 - The document resource URL `__DOCUMENTS_URL__/<relative path>` maps directly to
   `$MISSIONCREW_DOCUMENTS_DIR/<relative path>`; do not guess or search for the physical location
   of `.missioncrew`.

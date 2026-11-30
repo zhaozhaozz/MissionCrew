@@ -29,6 +29,7 @@ const repoState = {
   searchLoading: false,
   selectedFile: null,
   pendingInspectPath: "",   // 路由直达 /resources/.../repos/<id>/<path> 待识别是文件还是目录
+  pendingInspectRev: "",    // 路由直达 ?rev=<分支或提交> 预览非当前检出版本
   highlightLines: null,     // { start, end } 行高亮区间
   selectedFileRev: "",      // 非空时预览指定提交版本的历史文件
   selectedFileRevRepo: "",
@@ -91,6 +92,7 @@ function resetRepoBrowserState() {
   repoState.searchResults = null;
   repoState.selectedFile = null;
   repoState.pendingInspectPath = "";
+  repoState.pendingInspectRev = "";
   repoState.highlightLines = null;
   repoState.selectedFileRev = "";
   repoState.selectedFileRevRepo = "";
@@ -110,10 +112,13 @@ function resetRepoBrowserState() {
   repoState.commitFileDiff = null;
 }
 
-function buildRepoResourceUrl(projectId, repoId, relPath = "", { worktree = "", lines = null } = {}) {
+function buildRepoResourceUrl(projectId, repoId, relPath = "", { worktree = "", rev = "", lines = null } = {}) {
   const segments = [repoId, ...String(relPath || "").split("/").filter(Boolean)];
   let url = missionCrewResourceUrl(projectId, "repos", ...segments);
-  if (worktree) url += `?wt=${encodeURIComponent(worktree)}`;
+  const qsParts = [];
+  if (worktree) qsParts.push(`wt=${encodeURIComponent(worktree)}`);
+  if (rev) qsParts.push(`rev=${encodeURIComponent(rev)}`);
+  if (qsParts.length) url += `?${qsParts.join("&")}`;
   if (lines?.start) {
     url += lines.end > lines.start ? `#L${lines.start}-L${lines.end}` : `#L${lines.start}`;
   }
@@ -353,26 +358,35 @@ async function loadRepoBrowserData(keepExpanded = false) {
       }
       if (repoState.pendingInspectPath) {
         const inspectTarget = repoState.pendingInspectPath;
+        const inspectRev = repoState.pendingInspectRev || "";
         repoState.pendingInspectPath = "";
+        repoState.pendingInspectRev = "";
         try {
           const qsInspect = new URLSearchParams({ path: inspectTarget });
           if (repoState.worktree) qsInspect.set("worktree", repoState.worktree);
+          if (inspectRev) qsInspect.set("revision", inspectRev);
+          if (repoState.selectedGitRepo) qsInspect.set("git_repo", repoState.selectedGitRepo);
           const info = await api("GET", `${repoBaseApiUrl()}/inspect?${qsInspect.toString()}`);
           if (token !== repoState._loadToken) return;
           if (info.kind === "dir") {
             repoState.selectedFile = null;
             repoState.fileData = null;
-            await revealRepoFolderInTree(info.tree?.path || inspectTarget);
+            if (!inspectRev) await revealRepoFolderInTree(info.tree?.path || inspectTarget);
             renderRepoPreviewOnly();
           } else if (info.kind === "file") {
             await openRepoFile(info.file.path, {
-              revealInTree: true,
+              revealInTree: !inspectRev,
+              revision: inspectRev,
+              gitRepo: info.git_repo || repoState.selectedGitRepo,
               skipUrlSync: true,
               highlightLines: repoState.highlightLines,
             });
           }
-        } catch (_) {
-          /* 路径不存在等错误由 api() 提示 */
+        } catch (err) {
+          repoState.selectedFile = inspectTarget;
+          repoState.selectedFileRev = inspectRev;
+          repoState.fileError = err?.detail || `找不到路径: ${inspectTarget}`;
+          renderRepoPreviewOnly();
         }
       } else if (repoState.selectedFile) {
         await openRepoFile(repoState.selectedFile, {
@@ -658,12 +672,23 @@ async function openRepoFile(filePath, options = {}) {
       repoState.fileViewMode = (data.kind === "markdown" || data.kind === "svg") ? "preview" : "raw";
     }
     renderRepoPreviewOnly();
-  } catch (_) {
+  } catch (err) {
     if (token !== repoState._fileToken) return;
     repoState.fileLoading = false;
-    repoState.fileError = "读取文件失败";
+    repoState.fileError = err?.detail || "读取文件失败";
     renderRepoPreviewOnly();
   }
+}
+
+function openRepoFileAtRevision(rev) {
+  if (!repoState.selectedFile) return;
+  const cleaned = String(rev || "").trim();
+  void openRepoFile(repoState.selectedFile, {
+    revision: cleaned,
+    gitRepo: repoState.selectedGitRepo,
+    revealInTree: !cleaned,
+    highlightLines: repoState.highlightLines,
+  });
 }
 
 async function setRepoFileViewMode(mode, staged = null) {
@@ -1434,8 +1459,26 @@ function repoPreviewContentHtml() {
       <div class="viewer-loading" role="status" aria-label="正在读取文件"><i></i></div>`;
   }
   if (repoState.fileError || !repoState.fileData) {
+    const errText = repoState.fileError || "无法预览该文件";
+    const hasGit = Boolean(repoState.overview?.git_repos?.length);
     return `<div class="repo-file-head"><strong>${esc(repoState.selectedFile)}</strong></div>
-      <div class="empty">${esc(repoState.fileError || "无法预览该文件")}</div>`;
+      <div class="repo-empty-page">
+        <div class="repo-drawer-error-box">
+          <div class="repo-drawer-error-text">${esc(errText)}</div>
+          <button type="button" class="ghost compact" data-copy="${esc(errText)}"
+            onclick="copyRepoText(this.dataset.copy, '错误信息')">复制错误</button>
+        </div>
+        ${hasGit ? `<div class="repo-drawer-rev-try">
+          <label class="muted" for="repo-file-rev-input">按其他分支 / 标签 / 提交预览该路径：</label>
+          <div class="repo-drawer-rev-row">
+            <input type="text" id="repo-file-rev-input" value="${esc(repoState.selectedFileRev || "")}"
+              placeholder="例如 origin/release_v0.1.14 或 commit SHA"
+              onkeydown="if(event.key==='Enter'&&!imeComposing(event))openRepoFileAtRevision(this.value)">
+            <button type="button" class="action compact"
+              onclick="openRepoFileAtRevision(document.getElementById('repo-file-rev-input').value)">查看</button>
+          </div>
+        </div>` : ""}
+      </div>`;
   }
 
   const f = repoState.fileData;
@@ -1456,9 +1499,10 @@ function repoPreviewContentHtml() {
   const canHistory = f.git_repo !== null && f.git_repo !== undefined && !f.revision;
 
   const worktreeFilePath = f.revision && f.git_repo ? `${f.git_repo}/${f.path}` : f.path;
+  const revLabel = f.revision && /^[0-9a-f]{40}$/i.test(f.revision) ? f.revision.slice(0, 10) : f.revision;
   const revBanner = f.revision
     ? `<div class="repo-rev-banner">
-        <span>正在预览历史提交 <code>${esc(f.revision.slice(0, 10))}</code> 中的文件快照</span>
+        <span>正在预览 Git 版本 <code>${esc(revLabel)}</code> 中的文件快照</span>
         <button type="button" class="ghost compact" data-path="${esc(worktreeFilePath)}"
           onclick="openRepoFile(this.dataset.path, { revealInTree: true })">返回当前工作区文件</button>
       </div>` : "";
@@ -1474,15 +1518,15 @@ function repoPreviewContentHtml() {
   const rawUrl = repoRawFileUrl(f.path, { inline: false, revision: f.revision, gitRepo: f.git_repo || "" });
   const inlineUrl = repoRawFileUrl(f.path, { inline: true, revision: f.revision, gitRepo: f.git_repo || "" });
   const shareUrl = buildRepoResourceUrl(currentProject, repoState.repoId, f.path, {
-    worktree: repoState.worktree, lines: repoState.highlightLines,
+    worktree: repoState.worktree, rev: f.revision || "", lines: repoState.highlightLines,
   });
 
   const headHtml = `<div class="repo-file-head">
     <div class="repo-file-crumbs">${crumbs}</div>
     <button type="button" class="ghost compact" title="复制相对路径"
       data-copy="${esc(f.path)}" onclick="copyRepoText(this.dataset.copy, '文件路径')">复制路径</button>
-    ${!f.revision ? `<button type="button" class="ghost compact" title="复制站内可点击预览链接"
-      data-copy="${esc(shareUrl)}" onclick="copyRepoText(this.dataset.copy, '预览链接')">复制链接</button>` : ""}
+    <button type="button" class="ghost compact" title="复制站内可点击预览链接"
+      data-copy="${esc(shareUrl)}" onclick="copyRepoText(this.dataset.copy, '预览链接')">复制链接</button>
     ${stMeta ? `<span class="repo-st-pill ${stMeta.cls}" title="${esc(stMeta.title)}">${esc(stMeta.title)} (${esc(stMeta.label)})</span>` : ""}
     <span class="muted repo-file-meta">${esc(formatBytes(f.size))}${f.lines ? ` · ${f.lines} 行` : ""}${f.language ? ` · ${esc(f.language)}` : ""}</span>
     <span class="guideline-toolbar-spacer"></span>
@@ -2021,6 +2065,7 @@ function openRepoMarkdownLink(event, target) {
       repoId: repoDrawer.repoId,
       path: resolved,
       worktree: repoDrawer.worktree,
+      revision: repoDrawer.revision,
       lines: null,
     });
     return false;
@@ -2039,6 +2084,7 @@ const repoDrawer = {
   repoId: null,
   path: "",
   worktree: "",
+  revision: "",
   lines: null,
   showHidden: localStorage.getItem(REPO_SHOW_HIDDEN_KEY) !== "0",
   viewMode: "preview",      // preview | raw | diff
@@ -2072,18 +2118,20 @@ function closeRepoPreviewDrawer() {
 }
 
 async function openRepoPreviewDrawer(source, options = {}) {
-  let projectId, repoId, path, worktree, lines;
+  let projectId, repoId, path, worktree, revision, lines;
   if (source?.segments) {
     projectId = source.projectId;
     repoId = source.segments[0] || "";
     path = source.segments.slice(1).join("/");
     worktree = source.query?.wt || "";
+    revision = source.query?.rev || "";
     lines = source.lines || null;
   } else {
     projectId = source?.projectId || currentProject;
     repoId = source?.repoId || "";
     path = source?.path || "";
     worktree = source?.worktree || "";
+    revision = source?.revision || "";
     lines = source?.lines || null;
   }
   if (!projectId || !repoId) {
@@ -2100,6 +2148,7 @@ async function openRepoPreviewDrawer(source, options = {}) {
   repoDrawer.repoId = repoId;
   repoDrawer.path = path;
   repoDrawer.worktree = worktree;
+  repoDrawer.revision = revision;
   repoDrawer.lines = lines;
   repoDrawer.loading = true;
   repoDrawer.error = "";
@@ -2116,6 +2165,7 @@ async function openRepoPreviewDrawer(source, options = {}) {
       show_hidden: repoDrawer.showHidden ? "1" : "0",
     });
     if (worktree) params.set("worktree", worktree);
+    if (revision) params.set("revision", revision);
     if (options.full) params.set("full", "1");
     const data = await api("GET", `${repoBaseApiUrl(projectId, repoId)}/inspect?${params.toString()}`);
     if (token !== repoDrawer._token || !repoDrawer.open) return;
@@ -2126,10 +2176,10 @@ async function openRepoPreviewDrawer(source, options = {}) {
       repoDrawer.viewMode = (k === "markdown" || k === "svg") && !lines ? "preview" : "raw";
     }
     renderRepoDrawer();
-  } catch (_) {
+  } catch (err) {
     if (token !== repoDrawer._token || !repoDrawer.open) return;
     repoDrawer.loading = false;
-    repoDrawer.error = "无法读取该本地文件或目录（可能已移动、删除或不属于当前项目代码仓）";
+    repoDrawer.error = err?.detail || "无法读取该本地文件或目录（可能已移动、删除或不属于当前项目代码仓）";
     renderRepoDrawer();
   }
 }
@@ -2140,12 +2190,24 @@ function openRepoDrawerInFullPage() {
     repoDrawer.projectId,
     repoDrawer.repoId,
     repoDrawer.path,
-    { worktree: repoDrawer.worktree, lines: repoDrawer.lines },
+    { worktree: repoDrawer.worktree, rev: repoDrawer.revision, lines: repoDrawer.lines },
   );
   closeRepoPreviewDrawer();
   if (!targetUrl) return;
   history.pushState(null, "", targetUrl);
   void applyRoute();
+}
+
+function openRepoDrawerAtRevision(revInput) {
+  const rev = String(revInput || "").trim();
+  void openRepoPreviewDrawer({
+    projectId: repoDrawer.projectId,
+    repoId: repoDrawer.repoId,
+    path: repoDrawer.path,
+    worktree: repoDrawer.worktree,
+    revision: rev,
+    lines: repoDrawer.lines,
+  });
 }
 
 async function setRepoDrawerViewMode(mode, staged = null) {
@@ -2199,6 +2261,7 @@ function toggleRepoDrawerHidden() {
     repoId: repoDrawer.repoId,
     path: repoDrawer.path,
     worktree: repoDrawer.worktree,
+    revision: repoDrawer.revision,
     lines: repoDrawer.lines,
   });
 }
@@ -2243,6 +2306,7 @@ function _drawerNavigate(nextPath) {
     repoId: repoDrawer.repoId,
     path: nextPath,
     worktree: repoDrawer.worktree,
+    revision: repoDrawer.revision,
     lines: null,
   });
 }
@@ -2255,7 +2319,7 @@ function renderRepoDrawer() {
   const repoLabel = res?.name || repoDrawer.repoId || "代码仓";
   const shareUrl = buildRepoResourceUrl(
     repoDrawer.projectId, repoDrawer.repoId, repoDrawer.path,
-    { worktree: repoDrawer.worktree, lines: repoDrawer.lines },
+    { worktree: repoDrawer.worktree, rev: repoDrawer.revision, lines: repoDrawer.lines },
   );
 
   // 可点击面包屑:仓根 / 目录 / 文件
@@ -2296,15 +2360,36 @@ function renderRepoDrawer() {
     ? `<div class="repo-wt-banner">
         <span>Worktree: <code>${esc(repoDrawer.data?.active_worktree?.branch || repoDrawer.worktree)}</code></span>
       </div>` : "";
+  const revBanner = repoDrawer.revision
+    ? `<div class="repo-rev-banner">
+        <span>Git 分支/提交快照：<code>${esc(repoDrawer.revision)}</code></span>
+        <button type="button" class="ghost compact"
+          onclick="openRepoDrawerAtRevision('')">查看当前工作区</button>
+      </div>` : "";
 
   if (repoDrawer.loading) {
-    root.innerHTML = `${headHtml}${wtBanner}<div class="viewer-loading" role="status" aria-label="正在加载预览"><i></i></div>`;
+    root.innerHTML = `${headHtml}${wtBanner}${revBanner}<div class="viewer-loading" role="status" aria-label="正在加载预览"><i></i></div>`;
     return;
   }
   if (repoDrawer.error || !repoDrawer.data) {
-    root.innerHTML = `${headHtml}${wtBanner}
+    const errText = repoDrawer.error || "无法预览该路径";
+    root.innerHTML = `${headHtml}${wtBanner}${revBanner}
       <div class="repo-empty-page">
-        <div class="empty">${esc(repoDrawer.error || "无法预览该路径")}</div>
+        <div class="repo-drawer-error-box">
+          <div class="repo-drawer-error-text">${esc(errText)}</div>
+          <button type="button" class="ghost compact" data-copy="${esc(errText)}"
+            onclick="copyRepoText(this.dataset.copy, '错误信息')">复制错误</button>
+        </div>
+        <div class="repo-drawer-rev-try">
+          <label class="muted" for="repo-drawer-rev-input">按其他分支 / 标签 / 提交预览该路径：</label>
+          <div class="repo-drawer-rev-row">
+            <input type="text" id="repo-drawer-rev-input" value="${esc(repoDrawer.revision || "")}"
+              placeholder="例如 origin/release_v0.1.14 或 commit SHA"
+              onkeydown="if(event.key==='Enter'&&!imeComposing(event))openRepoDrawerAtRevision(this.value)">
+            <button type="button" class="action compact"
+              onclick="openRepoDrawerAtRevision(document.getElementById('repo-drawer-rev-input').value)">查看</button>
+          </div>
+        </div>
         <button type="button" class="ghost compact" onclick="openRepoDrawerInFullPage()">前往代码仓页查看</button>
       </div>`;
     return;
@@ -2355,10 +2440,12 @@ function renderRepoDrawer() {
     const canPreview = f.kind === "markdown" || f.kind === "html" || f.kind === "svg";
     const hasDiff = Boolean(st && st.has_diff);
     const rawUrl = repoRawFileUrl(f.path, {
-      inline: false, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+      inline: false, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId,
+      worktree: repoDrawer.worktree, revision: repoDrawer.revision, gitRepo: f.git_repo || "",
     });
     const inlineUrl = repoRawFileUrl(f.path, {
-      inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+      inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId,
+      worktree: repoDrawer.worktree, revision: repoDrawer.revision, gitRepo: f.git_repo || "",
     });
     const lineTag = repoDrawer.lines?.start
       ? `<span class="pill">L${repoDrawer.lines.start}${repoDrawer.lines.end > repoDrawer.lines.start ? `-${repoDrawer.lines.end}` : ""}</span>` : "";
@@ -2387,7 +2474,7 @@ function renderRepoDrawer() {
       ? `<div class="repo-trunc-banner">
           <span>大文件仅展示前部（共 ${esc(formatBytes(f.size))}）</span>
           <button type="button" class="ghost compact"
-            onclick="openRepoPreviewDrawer({ projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, path: repoDrawer.path, worktree: repoDrawer.worktree, lines: repoDrawer.lines }, { full: true })">加载更多</button>
+            onclick="openRepoPreviewDrawer({ projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, path: repoDrawer.path, worktree: repoDrawer.worktree, revision: repoDrawer.revision, lines: repoDrawer.lines }, { full: true })">加载更多</button>
         </div>` : "";
 
     let surface = "";
@@ -2424,7 +2511,8 @@ function renderRepoDrawer() {
         imageResolver: src => {
           const resolved = resolveRepoRelativePath(f.path, src);
           return resolved ? repoRawFileUrl(resolved, {
-            inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+            inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId,
+            worktree: repoDrawer.worktree, revision: repoDrawer.revision, gitRepo: f.git_repo || "",
           }) : null;
         },
       });
@@ -2445,7 +2533,7 @@ function renderRepoDrawer() {
     bodyHtml = `${subBar}${truncBanner}${surface}`;
   }
 
-  root.innerHTML = `${headHtml}${wtBanner}${bodyHtml}`;
+  root.innerHTML = `${headHtml}${wtBanner}${revBanner}${bodyHtml}`;
   postProcessRepoPreview(root);
 }
 

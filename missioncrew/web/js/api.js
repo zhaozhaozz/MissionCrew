@@ -6,8 +6,12 @@ async function api(method, url, body) {
   });
   if (!r.ok) {
     const err = await r.json().catch(() => ({}));
-    toast(err.detail || `请求失败 (${r.status})`, "error", 5000);   // 非阻塞报错,不打断当前页面
-    throw new Error("api");
+    const detail = err.detail || `请求失败 (${r.status})`;
+    toast(detail, "error", 8000);   // 非阻塞报错,不打断当前页面
+    const error = new Error(detail);
+    error.status = r.status;
+    error.detail = detail;
+    throw error;
   }
   return r.json();
 }

@@ -114,6 +114,7 @@ function missionCrewResourceReference(target) {
         if (trailingSlash && segments.length > 1) url += "/";
         const qsParts = [];
         if (query.wt) qsParts.push(`wt=${encodeURIComponent(query.wt)}`);
+        if (query.rev) qsParts.push(`rev=${encodeURIComponent(query.rev)}`);
         if (query.mode) qsParts.push(`mode=${encodeURIComponent(query.mode)}`);
         if (query.git) qsParts.push(`git=${encodeURIComponent(query.git)}`);
         if (qsParts.length) url += `?${qsParts.join("&")}`;

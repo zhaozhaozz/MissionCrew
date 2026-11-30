@@ -1767,18 +1767,28 @@
               background: transparent; overflow: visible; }
     #toasts:not(:popover-open) { display: none; }
   }
-  .toast { pointer-events: auto; min-width: 230px; max-width: 380px; cursor: pointer;
+  .toast { pointer-events: auto; min-width: 230px; max-width: 440px; cursor: pointer;
            background: var(--card); border: 1px solid var(--line);
            border-left: 3px solid var(--accent); border-radius: 10px;
            box-shadow: var(--shadow-md); padding: 10px 14px; font-size: 13px;
-           line-height: 1.5; white-space: pre-wrap; animation: toastIn .22s ease; }
+           line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+           animation: toastIn .22s ease; }
+  .toast-head { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+  .toast-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .toast-btn { padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px;
+               background: var(--bg-soft); color: var(--text-2); font-size: 11px;
+               line-height: 1.5; cursor: pointer; transition: all .15s; }
+  .toast-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .toast-close { padding: 1px 5px; color: var(--muted); }
+  .toast-body { user-select: text; }
   /* 提示所属项目:实底标签独占一行,多个项目的通知叠在一起时先看到它 */
-  .toast-label { display: block; width: fit-content; max-width: 100%; margin-bottom: 5px;
+  .toast-label { display: block; width: fit-content; max-width: 100%; margin: 0;
                  padding: 1px 9px; border-radius: 999px; background: var(--accent); color: #fff;
                  font-size: 12.5px; font-weight: 700; letter-spacing: .02em;
                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .toast.success { border-left-color: var(--ok); }
-  .toast.error { border-left-color: var(--bad); }
+  .toast.error { border-left-color: var(--bad); cursor: text; }
+  .toast.error.clickable { cursor: pointer; }
   .toast.shown { animation: none; }   /* 入场结束后固定,容器重新 show 时不再重播入场动画 */
   .toast.out { animation: toastOut .18s ease forwards; }
 
@@ -2613,6 +2623,17 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
 .repo-drawer-dirlist { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px 16px; }
 .repo-drawer-dirlist .rt-row { padding-left: 8px; height: 29px; }
 .repo-drawer-size { flex: none; font-size: 11px; margin-left: 6px; }
+.repo-drawer-error-box { max-width: 440px; width: 100%; display: flex; flex-direction: column;
+  align-items: center; gap: 8px; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--bad) 36%, var(--line));
+  background: color-mix(in srgb, var(--bad) 6%, var(--card)); }
+.repo-drawer-error-text { width: 100%; color: var(--bad); font-size: 12.5px; line-height: 1.55;
+  text-align: left; user-select: text; -webkit-user-select: text;
+  overflow-wrap: anywhere; word-break: break-word; }
+.repo-drawer-rev-try { max-width: 440px; width: 100%; display: flex; flex-direction: column;
+  gap: 6px; text-align: left; font-size: 12px; }
+.repo-drawer-rev-row { display: flex; align-items: center; gap: 6px; }
+.repo-drawer-rev-row input { flex: 1; min-width: 0; font-size: 12.5px; padding: 6px 9px; }
 @media (max-width: 960px) {
   #repo-drawer-backdrop { display: block; position: fixed; inset: 0; z-index: 44;
     background: rgba(15, 18, 24, .42); backdrop-filter: blur(2px); }

@@ -24,7 +24,7 @@ function emptyRoute(project = null, tab = "chat") {
            guideline: undefined, skill: undefined, skillFile: null,
            automation: undefined, section: null,
            repo: null, repoMode: null, repoFile: null, repoPath: "",
-           repoGit: "", repoWorktree: "", repoLines: null };
+           repoGit: "", repoWorktree: "", repoRev: "", repoLines: null };
 }
 
 function parsePath() {
@@ -59,6 +59,7 @@ function parsePath() {
       route.repoMode = resource.query?.mode || "files";
       route.repoGit = resource.query?.git || "";
       route.repoWorktree = resource.query?.wt || "";
+      route.repoRev = resource.query?.rev || "";
       route.repoLines = resource.lines || null;
     } else if (resource.type === "automations") {
       route.tab = "automations"; route.automation = id || null;
@@ -192,7 +193,7 @@ function syncUrl(push = true) {
     const segments = [];
     if (rs?.repoId) {
       segments.push(rs.repoId);
-      if (rs.mode === "files" && rs.selectedFile && !rs.selectedFileRev) {
+      if (rs.mode === "files" && rs.selectedFile) {
         segments.push(...String(rs.selectedFile).split("/").filter(Boolean));
       }
     }
@@ -201,8 +202,9 @@ function syncUrl(push = true) {
     if (rs?.mode && rs.mode !== "files") qsParts.push(`mode=${encodeURIComponent(rs.mode)}`);
     if (rs?.selectedGitRepo) qsParts.push(`git=${encodeURIComponent(rs.selectedGitRepo)}`);
     if (rs?.worktree) qsParts.push(`wt=${encodeURIComponent(rs.worktree)}`);
+    if (rs?.mode === "files" && rs?.selectedFileRev) qsParts.push(`rev=${encodeURIComponent(rs.selectedFileRev)}`);
     if (qsParts.length) path += `?${qsParts.join("&")}`;
-    if (rs?.mode === "files" && rs?.selectedFile && !rs?.selectedFileRev && rs?.highlightLines?.start) {
+    if (rs?.mode === "files" && rs?.selectedFile && rs?.highlightLines?.start) {
       const hl = rs.highlightLines;
       path += hl.end > hl.start ? `#L${hl.start}-L${hl.end}` : `#L${hl.start}`;
     }
@@ -310,8 +312,9 @@ async function applyRoute() {
       repoState.selectedGitRepo = r.repoGit || "";
       repoState.selectedFile = r.repoFile || null;
       repoState.pendingInspectPath = r.repoPath || "";
+      repoState.pendingInspectRev = r.repoRev || "";
       repoState.highlightLines = r.repoLines || null;
-      repoState.selectedFileRev = "";
+      repoState.selectedFileRev = r.repoRev || "";
     }
     if (r.tab === "custom") {
       const board = projBoards().find(item =>

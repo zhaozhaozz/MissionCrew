@@ -93,6 +93,7 @@ def skill_resource_url(project_id: str, skill_id: str,
 def repo_resource_url(project_id: str, repo_id: str,
                       relative: str | None = None, *,
                       worktree: str | None = None,
+                      rev: str | None = None,
                       line: int | None = None,
                       end_line: int | None = None) -> str:
     """构造本地代码仓及其文件/目录的公开 Web URL。"""
@@ -105,8 +106,13 @@ def repo_resource_url(project_id: str, repo_id: str,
                 raise ValueError("代码仓路径必须是仓库内的相对路径")
             segments.extend(parts)
     url = missioncrew_resource_url(project_id, "repos", *segments)
+    qs_parts = []
     if worktree:
-        url += f"?wt={quote(str(worktree).strip(), safe='')}"
+        qs_parts.append(f"wt={quote(str(worktree).strip(), safe='')}")
+    if rev:
+        qs_parts.append(f"rev={quote(str(rev).strip(), safe='')}")
+    if qs_parts:
+        url += "?" + "&".join(qs_parts)
     if line is not None and line > 0:
         url += f"#L{int(line)}"
         if end_line is not None and end_line > line:

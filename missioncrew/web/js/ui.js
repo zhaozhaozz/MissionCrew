@@ -162,28 +162,85 @@ function toggleTheme() {
 })();
 
 /* ---- Toast 通知:操作结果的轻量反馈(错误仍由 api() 统一上报) ---- */
-// onClick:点击提示时先执行(如跳到对应频道)再关闭;不传则点击只关闭
+// onClick:点击提示时先执行(如跳到对应频道)再关闭;不传则非错误提示点击即关闭。
+// 错误提示文本可直接框选,并提供「复制」与关闭按钮,悬停时暂停自动消失。
 // label:可选的醒目标签(如通知所属项目名),独占提示的第一行
 function toast(msg, type = "info", ms = 3200, onClick = null, label = "") {
   const box = document.getElementById("toasts");
+  const text = String(msg ?? "");
+  const isError = type === "error";
+  const duration = isError ? Math.max(ms, 8000) : ms;
   const el = document.createElement("div");
-  el.className = `toast ${type}`;
-  el.textContent = msg;
-  if (label) {
-    const tag = document.createElement("span");
-    tag.className = "toast-label";
-    tag.textContent = label;
-    el.prepend(tag);
-  }
-  el.addEventListener("animationend", () => el.classList.add("shown"), { once: true });
+  el.className = `toast ${type}${onClick ? " clickable" : ""}`;
+
+  let dismissed = false;
+  let timer = null;
   const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
     el.classList.add("out");
     setTimeout(() => { el.remove(); if (!box.children.length) lowerToasts(box); }, 190);
   };
-  el.onclick = () => { if (onClick) onClick(); dismiss(); };
+  const scheduleDismiss = delay => {
+    clearTimeout(timer);
+    if (!dismissed) timer = setTimeout(dismiss, delay);
+  };
+
+  if (label || isError) {
+    const head = document.createElement("div");
+    head.className = "toast-head";
+    if (label) {
+      const tag = document.createElement("span");
+      tag.className = "toast-label";
+      tag.textContent = label;
+      head.appendChild(tag);
+    }
+    if (isError) {
+      const actions = document.createElement("span");
+      actions.className = "toast-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "toast-btn";
+      copyBtn.textContent = "复制";
+      copyBtn.title = "复制报错内容";
+      copyBtn.onclick = async event => {
+        event.stopPropagation();
+        const copied = await copyTextToClipboard(text);
+        copyBtn.textContent = copied ? "已复制" : "复制失败";
+        scheduleDismiss(3000);
+        setTimeout(() => { if (!dismissed) copyBtn.textContent = "复制"; }, 1500);
+      };
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "toast-btn toast-close";
+      closeBtn.textContent = "✕";
+      closeBtn.title = "关闭";
+      closeBtn.setAttribute("aria-label", "关闭提示");
+      closeBtn.onclick = event => { event.stopPropagation(); dismiss(); };
+      actions.append(copyBtn, closeBtn);
+      head.appendChild(actions);
+    }
+    el.appendChild(head);
+  }
+
+  const body = document.createElement("div");
+  body.className = "toast-body";
+  body.textContent = text;
+  el.appendChild(body);
+
+  el.addEventListener("animationend", () => el.classList.add("shown"), { once: true });
+  el.addEventListener("mouseenter", () => clearTimeout(timer));
+  el.addEventListener("mouseleave", () => scheduleDismiss(isError ? 3500 : 1800));
+  el.onclick = () => {
+    // 正在框选错误文本时不误关提示
+    if (window.getSelection?.().toString()) return;
+    if (onClick) { onClick(); dismiss(); return; }
+    if (!isError) dismiss();
+  };
   box.appendChild(el);
   raiseToasts(box);
-  setTimeout(dismiss, ms);
+  scheduleDismiss(duration);
 }
 // 提示容器是 manual popover。showModal() 的弹窗在顶层(top layer),普通 z-index 压不过它,
 // 同层内后 show 的在上面:每次新增提示都重新 show 一次,保证盖过此刻已打开的弹窗及其模糊

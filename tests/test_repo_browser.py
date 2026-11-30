@@ -709,3 +709,279 @@ console.log("DRAWER_AND_ICONS_OK");
     assert "DRAWER_AND_ICONS_OK" in proc.stdout
 
 
+def test_repo_inspect_non_checked_out_branch_and_helpful_404(seeded, tmp_path):
+    """未检出分支上的文件/目录支持 ?rev=<分支/提交> 只读预览，工作区缺失时给出当前分支提示。"""
+    from missioncrew.collab.documents import library_for
+    from missioncrew.collab.manual import render_manual
+    from missioncrew.collab.project_context import render_project_context
+    from missioncrew.collab.resource_urls import repo_resource_url
+
+    assert repo_resource_url(
+        "DigitalMate", "DigitalMate", "digitalmate/entry/TestCloudInspection.ets",
+        rev="origin/release_v0.1.14", line=5, end_line=12,
+    ) == (
+        "/resources/DigitalMate/repos/DigitalMate/digitalmate/entry/TestCloudInspection.ets"
+        "?rev=origin%2Frelease_v0.1.14#L5-L12"
+    )
+
+    client = _client(seeded)
+    repo = _init_git_repo(tmp_path / "dm-repo", branch="main")
+    _commit_file(repo, "client/harmonyos/Index.ets", "export const v = 2;\n", "main layout")
+
+    # 另一分支保留旧目录结构 digitalmate/...
+    _git(repo, "checkout", "-q", "-b", "release_v0.1.14")
+    _commit_file(
+        repo,
+        "digitalmate/entry/src/main/ets/testability/TestCloudInspection.ets",
+        "export function runInspection() { return true; }\n",
+        "legacy branch file",
+    )
+    _git(repo, "checkout", "-q", "main")
+    assert not (repo / "digitalmate").exists()
+
+    added = client.post("/api/projects/webshop/resources", json={"target": str(repo)}).json()
+    rid = added["id"]
+    rel = "digitalmate/entry/src/main/ets/testability/TestCloudInspection.ets"
+
+    # 不带 revision 访问当前 main 分支 -> 404 并明确提示当前分支与 ?rev=
+    miss_inspect = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect", params={"path": rel})
+    assert miss_inspect.status_code == 404
+    assert "main" in miss_inspect.json()["detail"]
+    assert "?rev=" in miss_inspect.json()["detail"]
+
+    miss_file = client.get(
+        f"/api/projects/webshop/resources/{rid}/file", params={"path": rel})
+    assert miss_file.status_code == 404
+    assert "main" in miss_file.json()["detail"]
+    assert "?rev=" in miss_file.json()["detail"]
+
+    # 带 revision 预览未检出分支上的文件与目录
+    ins_file = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": rel, "revision": "release_v0.1.14"},
+    )
+    assert ins_file.status_code == 200
+    payload = ins_file.json()
+    assert payload["kind"] == "file"
+    assert payload["revision"] == "release_v0.1.14"
+    assert "runInspection" in payload["file"]["content"]
+
+    ins_dir = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": "digitalmate/entry/src/main/ets/testability", "revision": "release_v0.1.14"},
+    )
+    assert ins_dir.status_code == 200
+    dir_payload = ins_dir.json()
+    assert dir_payload["kind"] == "dir"
+    assert dir_payload["revision"] == "release_v0.1.14"
+    assert any(
+        e["name"] == "TestCloudInspection.ets" and e["path"] == rel
+        for e in dir_payload["tree"]["entries"]
+    )
+
+    raw_resp = client.get(
+        f"/api/projects/webshop/resources/{rid}/raw/{rel}",
+        params={"revision": "release_v0.1.14"},
+    )
+    assert raw_resp.status_code == 200
+    assert b"runInspection" in raw_resp.content
+
+    # 无效 revision 报 404 且完整保留分支名，不截断
+    bad_rev = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": rel, "revision": "origin/nonexistent_branch_v9"},
+    )
+    assert bad_rev.status_code == 404
+    assert "origin/nonexistent_branch_v9" in bad_rev.json()["detail"]
+
+    # Agent 提示词与手册均引导在引用其他分支文件时附加 ?rev=
+    project = seeded.get_project("webshop")
+    ctx_text = render_project_context(project, library_for("webshop"), store=seeded)
+    assert "?rev=<branch-or-commit>" in ctx_text
+    manual_text = render_manual(project)
+    assert "rev=<branch or commit>" in manual_text
+
+
+def test_repo_rev_query_and_copyable_error_toast_js():
+    """验证前端 ?rev= 参数解析/透传，以及报错 toast 的直接复制、悬停暂停与选中不误关交互。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    web_js = repo_root / "missioncrew" / "web" / "js"
+    css = (repo_root / "missioncrew" / "web" / "css" / "app.css").read_text(encoding="utf-8")
+
+    for needle in (
+        ".toast.error",
+        ".toast-head",
+        ".toast-btn",
+        ".toast-body",
+        ".repo-drawer-error-box",
+        ".repo-drawer-error-text",
+        ".repo-drawer-rev-try",
+    ):
+        assert needle in css, f"missing CSS rule: {needle}"
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.type = "";
+    this.title = "";
+    this.textContent = "";
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = {};
+    this.attrs = {};
+    this.onclick = null;
+    this.classList = {
+      add: (...names) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const n of names) set.add(n);
+        this.className = [...set].join(" ");
+      },
+      contains: name => this.className.split(/\s+/).includes(name),
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+  append(...items) { for (const item of items) this.appendChild(item); }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+    this.parentNode = null;
+  }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  dispatch(type, ev = {}) {
+    ev.stopPropagation ||= () => { ev._stopped = true; };
+    if (type === "click" && typeof this.onclick === "function") this.onclick(ev);
+    for (const fn of (this.listeners[type] || [])) fn(ev);
+  }
+  findByClass(cls) {
+    if (this.className.split(/\s+/).includes(cls)) return this;
+    for (const c of this.children) {
+      const hit = c.findByClass(cls);
+      if (hit) return hit;
+    }
+    return null;
+  }
+}
+
+const toastsRoot = new FakeEl("div");
+const copied = [];
+const drawerCalls = [];
+let selectedText = "";
+const timers = new Map();
+let nextTimerId = 1;
+
+const context = {
+  location: { origin: "http://localhost", pathname: "/resources/DigitalMate/channels/general", search: "", hash: "" },
+  window: {
+    addEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getSelection: () => ({ toString: () => selectedText }),
+  },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  document: {
+    documentElement: { dataset: {} },
+    addEventListener() {},
+    createElement: tag => new FakeEl(tag),
+    getElementById: id => (id === "toasts" ? toastsRoot : new FakeEl("div")),
+  },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+  clearTimeout: id => { timers.delete(id); },
+  localStorage: { getItem: () => null },
+  history: { pushState() {}, replaceState() {} },
+  navigator: { clipboard: { writeText: async text => { copied.push(text); } } },
+};
+vm.createContext(context);
+for (const name of ["ui.js", "markdown.js", "router.js"])
+  vm.runInContext(fs.readFileSync(process.argv[1] + "/" + name, "utf8"), context);
+vm.runInContext('overview.projects = [{ id: "DigitalMate" }]; currentProject = "DigitalMate"; currentTab = "chat";', context);
+context.openRepoPreviewDrawer = res => drawerCalls.push([res.projectId, res.segments, res.query?.rev || "", res.lines]);
+
+// 1. ?rev=... 经 markdown.js 解析并透传到抽屉与 parsePath
+const url = "/resources/DigitalMate/repos/DigitalMate/digitalmate/entry/TestCloudInspection.ets?rev=origin%2Frelease_v0.1.14#L8-L15";
+const ref = context.missionCrewResourceReference(url);
+assert.strictEqual(ref.query.rev, "origin/release_v0.1.14");
+assert.strictEqual(ref.url, url);
+context.openMissionCrewResourceLink(
+  { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault() {} },
+  url
+);
+assert.deepStrictEqual(
+  JSON.parse(JSON.stringify(drawerCalls)),
+  [["DigitalMate", ["DigitalMate", "digitalmate", "entry", "TestCloudInspection.ets"], "origin/release_v0.1.14", { start: 8, end: 15 }]]
+);
+
+context.location.pathname = "/resources/DigitalMate/repos/DigitalMate/digitalmate/entry/TestCloudInspection.ets";
+context.location.search = "?rev=origin%2Frelease_v0.1.14";
+context.location.hash = "#L8-L15";
+const parsed = context.parsePath();
+assert.strictEqual(parsed.tab, "repos");
+assert.strictEqual(parsed.repoRev, "origin/release_v0.1.14");
+assert.strictEqual(parsed.repoPath, "digitalmate/entry/TestCloudInspection.ets");
+
+// 2. 报错 toast 支持直接复制、选中文本不误关、悬停暂停、点击关闭按钮关闭
+(async () => {
+  const errMsg = "当前工作区（分支 main）中找不到路径: digitalmate/TestCloudInspection.ets";
+  context.toast(errMsg, "error");
+  assert.strictEqual(toastsRoot.children.length, 1);
+  const el = toastsRoot.children[0];
+  assert.ok(el.className.includes("error"));
+  assert.strictEqual(el.findByClass("toast-body").textContent, errMsg);
+
+  // 鼠标悬停暂停自动消失计时器
+  assert.ok(timers.size >= 1);
+  el.dispatch("mouseenter");
+  assert.strictEqual(timers.size, 0);
+  el.dispatch("mouseleave");
+  assert.ok(timers.size >= 1);
+
+  // 点击复制按钮 -> 写入剪贴板、按钮反馈“已复制”、不关闭 toast
+  const copyBtn = el.findByClass("toast-btn");
+  assert.ok(copyBtn);
+  copyBtn.dispatch("click");
+  await new Promise(r => setImmediate(r));
+  assert.deepStrictEqual(copied, [errMsg]);
+  assert.strictEqual(copyBtn.textContent, "已复制");
+  assert.strictEqual(el.classList.contains("out"), false);
+
+  // 普通点击报错文本不误关(方便拖拽选中)
+  el.dispatch("click");
+  assert.strictEqual(el.classList.contains("out"), false);
+
+  // 点击 ✕ 按钮触发关闭动画并在 190ms 后移除
+  const closeBtn = el.findByClass("toast-close");
+  closeBtn.dispatch("click");
+  assert.strictEqual(el.classList.contains("out"), true);
+  for (const [id, t] of [...timers.entries()]) {
+    if (t.ms === 190) { timers.delete(id); t.fn(); }
+  }
+  assert.strictEqual(toastsRoot.children.length, 0);
+
+  // 带 onClick 的错误通知: 选中文字时不触发跳转, 正常点击触发跳转
+  let jumped = 0;
+  context.toast("任务失败详情", "error", 8000, () => { jumped++; });
+  const el2 = toastsRoot.children[0];
+  selectedText = "任务失败";
+  el2.dispatch("click");
+  assert.strictEqual(jumped, 0);
+  assert.strictEqual(el2.classList.contains("out"), false);
+  selectedText = "";
+  el2.dispatch("click");
+  assert.strictEqual(jumped, 1);
+  assert.strictEqual(el2.classList.contains("out"), true);
+
+  console.log("REV_AND_TOAST_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(["node", "-e", script, str(web_js)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "REV_AND_TOAST_OK" in proc.stdout
+
+
+

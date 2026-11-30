@@ -163,12 +163,13 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     @app.get("/api/projects/{project_id}/resources/{resource_id}/inspect")
     def resource_inspect(project_id: str, resource_id: str, path: str = "",
                          show_hidden: bool = True, worktree: str = "",
+                         revision: str = "", git_repo: str = "",
                          full: bool = False):
         res = _must_resource(project_id, resource_id)
         try:
             payload = inspect_repo_path(
                 res.path, path, show_hidden=show_hidden,
-                worktree=worktree, full=full)
+                worktree=worktree, revision=revision, git_repo=git_repo, full=full)
             return {
                 "resource": {**res.__dict__,
                              "resource_url": repo_resource_url(project_id, res.id)},
