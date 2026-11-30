@@ -91,6 +91,9 @@ function resolveDocRelativePath(src) {
 }
 
 function openMarkdownDocumentLink(event, path) {
+  if (currentTab === "repos" && typeof openRepoMarkdownLink === "function") {
+    return openRepoMarkdownLink(event, path);
+  }
   event.preventDefault();
   void revealMissionCrewDocument(path);
   return false;

@@ -1,13 +1,29 @@
 /* ---- URL 路由:/<项目>/<视图>[/<频道>](History API,干净 URL),
    刷新与前进后退都能还原;服务端对非 API 路径统一返回本页面 ---- */
-const TABS = ["chat", "board", "custom", "task-rules", "docs", "guidelines", "skills",
+const TABS = ["chat", "board", "custom", "task-rules", "docs", "repos", "guidelines", "skills",
               "automations", "recycle-bin", "proj", "runtime-status", "settings"];
 let routeApplying = false;
+
+function parseRouteQuery(search) {
+  const out = {};
+  const raw = String(search || "").replace(/^\?/, "");
+  if (!raw) return out;
+  for (const part of raw.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const k = eq >= 0 ? part.slice(0, eq) : part;
+    const v = eq >= 0 ? part.slice(eq + 1) : "";
+    try { out[decodeURIComponent(k.replace(/\+/g, " "))] = decodeURIComponent(v.replace(/\+/g, " ")); }
+    catch (_) { out[k] = v; }
+  }
+  return out;
+}
 
 function emptyRoute(project = null, tab = "chat") {
   return { project, tab, globalScope: false, chan: null, doc: null, task: null, dashboard: null,
            guideline: undefined, skill: undefined, skillFile: null,
-           automation: undefined, section: null };
+           automation: undefined, section: null,
+           repo: null, repoMode: null, repoFile: null, repoGit: "", repoWorktree: "" };
 }
 
 function parsePath() {
@@ -54,9 +70,16 @@ function parsePath() {
     return { ...emptyRoute(null, "skills"), globalScope: true,
              skill: parts[2] || null, skillFile: parts.slice(3).filter(Boolean).join("/") || null };
   }
+  const isRepos = parts[1] === "repos";
+  const query = isRepos ? parseRouteQuery(location.search) : {};
   return { ...emptyRoute(parts[0] || null,
              TABS.includes(parts[1]) ? parts[1] : "chat"),
-           chan: parts.slice(2).join("/") || null };
+           chan: parts.slice(2).join("/") || null,
+           repo: isRepos ? (parts[2] || null) : null,
+           repoMode: isRepos ? (query.mode || null) : null,
+           repoFile: isRepos ? (query.file || null) : null,
+           repoGit: isRepos ? (query.git || "") : "",
+           repoWorktree: isRepos ? (query.wt || "") : "" };
 }
 
 /* ---- 浏览器标签标题:<当前条目>-<项目>-MissionCrew,过长的部分截断成「...」。
@@ -87,6 +110,13 @@ function currentTitleItem() {
     case "task-rules": return "自动处理规则";
     case "docs":
       return docSelected ? docSelected.split("/").pop() : "文档";
+    case "repos": {
+      const rs = typeof repoState !== "undefined" ? repoState : null;
+      const repo = (projObj()?.repos || []).find(item => item.id === rs?.repoId);
+      if (rs?.mode === "files" && rs?.selectedFile)
+        return rs.selectedFile.split("/").pop();
+      return repo ? (repo.name || repo.id) : "本地代码仓";
+    }
     case "guidelines":
       if (typeof guidelineScope !== "undefined" && guidelineScope === "global")
         return selectedGuidelineName ? `${selectedGuidelineName} (全局准则)` : "全局准则";
@@ -147,6 +177,18 @@ function syncUrl(push = true) {
       ...(currentCustomBoard ? [currentCustomBoard.replace(`${currentProject}:`, "")] : []));
   if (currentTab === "docs" && docMode !== "new" && !docViewer.viewingRevision)
     path = missionCrewDocumentUrl(currentProject, docSelected || "");
+  if (currentTab === "repos") {
+    const rs = typeof repoState !== "undefined" ? repoState : null;
+    path = `/${encodeURIComponent(currentProject)}/repos`
+      + (rs?.repoId ? `/${encodeURIComponent(rs.repoId)}` : "");
+    const qsParts = [];
+    if (rs?.mode && rs.mode !== "files") qsParts.push(`mode=${encodeURIComponent(rs.mode)}`);
+    if (rs?.mode === "files" && rs?.selectedFile && !rs?.selectedFileRev)
+      qsParts.push(`file=${encodeURIComponent(rs.selectedFile)}`);
+    if (rs?.selectedGitRepo) qsParts.push(`git=${encodeURIComponent(rs.selectedGitRepo)}`);
+    if (rs?.worktree) qsParts.push(`wt=${encodeURIComponent(rs.worktree)}`);
+    if (qsParts.length) path += `?${qsParts.join("&")}`;
+  }
   if (currentTab === "guidelines") {
     path = typeof guidelineScope !== "undefined" && guidelineScope === "global"
       ? "/global-settings/guidelines" + (selectedGuidelineName ? `/${encodeURIComponent(selectedGuidelineName)}` : "")
@@ -170,7 +212,7 @@ function syncUrl(push = true) {
     path = missionCrewResourceUrl(currentProject, "recycle-bin");
   if (currentTab === "proj")
     path = missionCrewResourceUrl(currentProject, "settings");
-  if (location.pathname === path && !location.hash) return;
+  if ((location.pathname + (location.search || "")) === path && !location.hash) return;
   if (push) history.pushState(null, "", path);      // 用户操作:产生历史记录
   else history.replaceState(null, "", path);        // 规范化:不产生历史记录
 }
@@ -231,6 +273,25 @@ async function applyRoute() {
       docMode = "view";
       docViewer.activate();
     }
+    if (r.tab === "repos" && typeof repoState !== "undefined") {
+      const repos = projObj()?.repos || [];
+      const targetRepoId = repos.some(item => item.id === r.repo)
+        ? r.repo : (repos[0]?.id || null);
+      const repoChanged = repoState.repoId !== targetRepoId
+        || repoState.worktree !== (r.repoWorktree || "")
+        || repoState.projectId !== currentProject;
+      if (repoChanged) {
+        resetRepoBrowserState();
+        repoState.projectId = currentProject;
+        repoState.repoId = targetRepoId;
+        repoState.worktree = r.repoWorktree || "";
+      }
+      repoState.mode = ["files", "changes", "graph", "worktrees"].includes(r.repoMode)
+        ? r.repoMode : "files";
+      repoState.selectedGitRepo = r.repoGit || "";
+      repoState.selectedFile = r.repoFile || null;
+      repoState.selectedFileRev = "";
+    }
     if (r.tab === "custom") {
       const board = projBoards().find(item =>
         item.id === r.dashboard || item.id === `${r.project}:${r.dashboard}`);
@@ -266,6 +327,7 @@ async function applyRoute() {
     if (r.tab !== "board" || !r.task) closeTaskDialog(false);
     if (r.tab !== currentTab) switchTab(r.tab, { keepScope: true });
     else if (documentChanged) await renderDocuments();
+    else if (r.tab === "repos") await renderRepoBrowser(true);
     else if (r.tab === "custom") renderCustomBoards(true);
     else if (r.tab === "guidelines") renderGuidelinesPage(true);
     else if (r.tab === "skills") renderSkillsPage(true);
@@ -375,10 +437,12 @@ async function setProject(id, updateRoute = true) {
   docMode = "view";
   docViewer.reset();
   docExpanded.clear();
+  if (typeof resetRepoBrowserState === "function") resetRepoBrowserState();
   closeTaskDialog(false);
   renderSidebar(); renderBoard(); renderCustomBoards(); renderTaskRulesPage();
   if (currentTab === "proj") renderProjSettings();
   if (currentTab === "docs") renderDocuments();
+  else if (currentTab === "repos" && typeof renderRepoBrowser === "function") renderRepoBrowser(true);
   else if (currentTab === "automations") renderAutomationPage(true);
   else if (currentTab === "recycle-bin") renderRecycleBin(true);
   else loadDocFiles().then(changed => { if (changed) renderSidebar(); });
@@ -418,6 +482,8 @@ function switchTab(tab, options = {}) {
   document.getElementById("task-rules-view").style.display =
     tab === "task-rules" ? "block" : "none";
   document.getElementById("docs-view").style.display = tab === "docs" ? "block" : "none";
+  const repoViewEl = document.getElementById("repo-view");
+  if (repoViewEl) repoViewEl.style.display = tab === "repos" ? "flex" : "none";
   document.getElementById("guidelines-view").style.display = tab === "guidelines" ? "block" : "none";
   document.getElementById("skills-view").style.display = tab === "skills" ? "block" : "none";
   document.getElementById("automations-view").style.display =
@@ -441,6 +507,7 @@ function switchTab(tab, options = {}) {
   document.getElementById("sec-boards").classList.toggle(
     "active", tab === "board" || tab === "custom" || tab === "task-rules");
   document.getElementById("sec-docs").classList.toggle("active", tab === "docs");
+  document.getElementById("sec-resources")?.classList.toggle("active", tab === "repos");
   document.getElementById("sec-guides").classList.toggle("active", tab === "guidelines" && !isGlobalSub);
   document.getElementById("sec-skills").classList.toggle("active", tab === "skills" && !isGlobalSub);
   document.getElementById("sec-automations").classList.toggle("active", tab === "automations");
@@ -449,6 +516,7 @@ function switchTab(tab, options = {}) {
   if (tab === "custom") renderCustomBoards(true);
   if (tab === "task-rules") renderTaskRulesPage(true);
   if (tab === "docs") renderDocuments();
+  if (tab === "repos" && typeof renderRepoBrowser === "function") renderRepoBrowser();
   if (tab === "automations") renderAutomationPage(true);
   if (tab === "recycle-bin") renderRecycleBin();
   renderProjectConfigPage(tab);
@@ -640,13 +708,16 @@ function renderSidebar() {
   // 文档 -> 文档库视图
   if (!_secState("docs", "doc-list", "cnt-docs", docFiles.length))
     document.getElementById("doc-list").innerHTML = documentSidebarHtml();
-  // 本地代码仓 -> 项目设置的代码仓管理;git 管理的仓库带 git 图标与远程地址提示
+  // 本地代码仓 -> 本地代码仓文件/Git 阅览视图;git 管理的仓库带 git 图标与远程地址提示
   const res = projObj()?.repos || [];
   if (!_secState("resources", "resource-list", "cnt-resources", res.length))
-    document.getElementById("resource-list").innerHTML = res.map(r =>
-      `<div class="side-item" onclick="gotoProjSection('res-table')"
+    document.getElementById("resource-list").innerHTML = res.map(r => {
+      const selected = currentTab === "repos" && typeof repoState !== "undefined" && repoState.repoId === r.id;
+      return `<div class="side-item ${selected ? "selected" : ""}" data-id="${esc(r.id)}"
+            onclick="openRepoBrowser(this.dataset.id)"
             title="${esc(repoKindLabel(r))}\n${esc(r.path || "")}${r.remote ? "\n远程: " + esc(r.remote) : ""}">
-         ${repoIcon(r)} ${esc(r.name || r.id)}</div>`).join("")
+         ${repoIcon(r)} ${esc(r.name || r.id)}</div>`;
+    }).join("")
       || `<div class="side-item" onclick="quickAddResource()">＋ 添加本地路径或 git 仓…</div>`;
   // 准则 -> 全页逐篇编辑（包含继承的全局准则与项目准则）
   const guides = effectiveProjGuidelines();

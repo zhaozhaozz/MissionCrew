@@ -71,7 +71,9 @@ function renderResourceTable() {
     <td><b>${esc(resource.name || resource.id)}</b></td>
     <td class="muted">${esc(resource.path || "—")}</td>
     <td class="muted">${esc(resource.remote || "—")}</td>
-    <td>${resource.path ? `<button class="ghost" data-id="${esc(resource.id)}" title="重新探测 git 绑定与远程"
+    <td>${resource.path ? `<button class="ghost" data-id="${esc(resource.id)}" title="阅览本地文件与 Git 状态/记录"
+        onclick="openRepoBrowser(this.dataset.id)">阅览</button>
+      <button class="ghost" data-id="${esc(resource.id)}" title="重新探测 git 绑定与远程"
         onclick="refreshResource(this.dataset.id)">刷新</button>` : ""}
       <button class="danger" data-id="${esc(resource.id)}"
       onclick="deleteResource(this.dataset.id)">移除</button></td></tr>`).join("");

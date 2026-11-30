@@ -1,15 +1,31 @@
-"""本地代码仓端点:本地路径/git 仓的绑定、刷新与目录浏览。"""
+"""本地代码仓端点:本地路径/git 仓的绑定、刷新、目录浏览与文件/Git 阅览。"""
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 
 from ..collab.recycle_bin import recycle_project_resource
+from ..collab.repo_browser import (
+    RepoBrowserError,
+    build_repo_overview,
+    get_git_commit_detail,
+    get_git_diff,
+    get_git_log,
+    get_repo_git_status,
+    get_repo_worktrees,
+    list_directory_tree,
+    read_repo_file,
+    read_repo_raw_bytes,
+    search_repo_files,
+)
 from ..core.models import ProjectResource
 from .context import ApiContext
 from .schemas import ResourceAdd
+
+_SANDBOXED_INLINE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
 
 
 def _git_remotes(path: Path) -> list[dict]:
@@ -124,3 +140,128 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
         return {"ok": True, "recycle_item": item}
+
+    def _must_resource(project_id: str, resource_id: str) -> ProjectResource:
+        project = ctx.must_project(project_id)
+        res = next((r for r in project.repos if r.id == resource_id), None)
+        if res is None:
+            raise HTTPException(404, "代码仓不存在")
+        return res
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/overview")
+    def resource_overview(project_id: str, resource_id: str, worktree: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return build_repo_overview(res.__dict__, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/tree")
+    def resource_tree(project_id: str, resource_id: str, path: str = "",
+                      show_hidden: bool = True, worktree: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return list_directory_tree(
+                res.path, path, show_hidden=show_hidden, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/search")
+    def resource_search(project_id: str, resource_id: str, q: str = "",
+                        show_hidden: bool = True, worktree: str = "",
+                        limit: int = 80):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return search_repo_files(
+                res.path, q, show_hidden=show_hidden, worktree=worktree, limit=limit)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/file")
+    def resource_file(project_id: str, resource_id: str, path: str,
+                      worktree: str = "", revision: str = "",
+                      git_repo: str = "", full: bool = False):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return read_repo_file(
+                res.path, path, worktree=worktree, revision=revision,
+                git_repo=git_repo, full=full)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/raw/{file_path:path}")
+    def resource_raw(project_id: str, resource_id: str, file_path: str,
+                     worktree: str = "", revision: str = "",
+                     git_repo: str = "", inline: bool = False):
+        res = _must_resource(project_id, resource_id)
+        try:
+            content, filename, media_type = read_repo_raw_bytes(
+                res.path, file_path, worktree=worktree,
+                revision=revision, git_repo=git_repo)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+        disposition = "inline" if inline else "attachment"
+        headers = {
+            "Content-Disposition": (
+                f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}"),
+            "X-Content-Type-Options": "nosniff",
+        }
+        if inline and media_type in _SANDBOXED_INLINE_TYPES:
+            headers["Content-Security-Policy"] = (
+                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox")
+        return Response(content=content, media_type=media_type, headers=headers)
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/status")
+    def resource_git_status(project_id: str, resource_id: str,
+                            git_repo: str = "", worktree: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_repo_git_status(res.path, git_repo=git_repo, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/diff")
+    def resource_git_diff(project_id: str, resource_id: str, path: str,
+                          git_repo: str = "", worktree: str = "",
+                          staged: bool = False, untracked: bool = False,
+                          commit: str = "", orig_path: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_git_diff(
+                res.path, path, git_repo=git_repo, worktree=worktree,
+                staged=staged, untracked=untracked, commit=commit,
+                orig_path=orig_path)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/log")
+    def resource_git_log(project_id: str, resource_id: str,
+                         git_repo: str = "", worktree: str = "",
+                         branch: str = "", search: str = "",
+                         path: str = "", limit: int = 100, skip: int = 0):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_git_log(
+                res.path, git_repo=git_repo, worktree=worktree,
+                branch=branch, search=search, file_path=path,
+                limit=limit, skip=skip)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/commit")
+    def resource_git_commit(project_id: str, resource_id: str, sha: str,
+                            git_repo: str = "", worktree: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_git_commit_detail(
+                res.path, sha, git_repo=git_repo, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/worktrees")
+    def resource_git_worktrees(project_id: str, resource_id: str, worktree: str = ""):
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_repo_worktrees(res.path, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
