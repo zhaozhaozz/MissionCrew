@@ -2583,3 +2583,209 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
   .gg-detail-files { width: 100%; max-height: 120px; border-right: 0;
     border-bottom: 1px solid var(--line); }
 }
+
+/* ---- 代码行高亮(#L起行-L止行) ---- */
+.repo-code-lines .text-line.line-hl {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.repo-code-lines .text-line.line-hl .line-no {
+  color: var(--warn); font-weight: 700;
+}
+
+/* ---- 右侧代码仓文件/目录预览侧栏 ---- */
+#repo-drawer-backdrop { display: none; }
+.repo-drawer { position: relative; flex: none; width: 520px; min-width: 320px; max-width: 78vw;
+  height: 100%; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  background: var(--card); border-left: 1px solid var(--line-strong);
+  box-shadow: -6px 0 24px rgba(15, 23, 42, .08); z-index: 30; }
+.repo-drawer[hidden] { display: none; }
+.repo-drawer-resizer { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px;
+  cursor: col-resize; z-index: 5; background: transparent; transition: background .15s; }
+.repo-drawer-resizer:hover { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.repo-drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--line); background: var(--card-2); }
+.repo-drawer-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.repo-drawer-icon { flex: none; display: inline-flex; align-items: center; font-size: 14px; }
+.repo-drawer-actions { flex: none; display: flex; align-items: center; gap: 5px; }
+.repo-drawer-subbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg-soft); font-size: 12px; }
+.repo-drawer-dirlist { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px 16px; }
+.repo-drawer-dirlist .rt-row { padding-left: 8px; height: 29px; }
+.repo-drawer-size { flex: none; font-size: 11px; margin-left: 6px; }
+@media (max-width: 960px) {
+  #repo-drawer-backdrop { display: block; position: fixed; inset: 0; z-index: 44;
+    background: rgba(15, 18, 24, .42); backdrop-filter: blur(2px); }
+  #repo-drawer-backdrop[hidden] { display: none; }
+  .repo-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 45;
+    width: min(92vw, 560px) !important; max-width: 92vw; min-width: 0;
+    box-shadow: var(--shadow-lg); }
+  .repo-drawer-resizer { display: none; }
+}
+
+/* ---- 消息与 Markdown 链接前置类型图标(Task / Channel / 文档 / 本地文件 / GitHub / 外部网页等) ----
+   沿用 .channel-icon / .markdown-copy 的 CSS mask 方案:不增加 DOM 节点,复制正文不混入图标字符,
+   自动跟随明暗主题与文本基线。 */
+.markdown-body a[data-resource-link]::before,
+.markdown-body a[data-page-link]::before,
+.markdown-body a[data-doc-link]::before,
+.markdown-body a[href^="http://" i]::before,
+.markdown-body a[href^="https://" i]::before,
+.markdown-body a[href^="mailto:" i]::before,
+.msg .body a[data-resource-link]::before,
+.msg .body a[data-page-link]::before,
+.msg .body a[data-doc-link]::before,
+.msg .body a[href^="http://" i]::before,
+.msg .body a[href^="https://" i]::before,
+.msg .body a[href^="mailto:" i]::before {
+  content: "";
+  display: inline-block;
+  width: 1.02em;
+  height: 1.02em;
+  margin-right: 3px;
+  vertical-align: -0.16em;
+  flex: none;
+  background: var(--link-icon-color, currentColor);
+  -webkit-mask: var(--link-icon) center / contain no-repeat;
+  mask: var(--link-icon) center / contain no-repeat;
+  opacity: .92;
+}
+.markdown-body a:has(> img)::before,
+.msg .body a:has(> img)::before { display: none; }
+
+/* 1. 外部互联网链接(默认地球图标) */
+.markdown-body a[href^="http://" i]::before,
+.markdown-body a[href^="https://" i]::before,
+.msg .body a[href^="http://" i]::before,
+.msg .body a[href^="https://" i]::before {
+  --link-icon-color: var(--accent);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.2'/%3E%3Cpath d='M1.9 8h12.2M8 1.8c1.9 1.7 2.8 3.9 2.8 6.2S9.9 12.5 8 14.2C6.1 12.5 5.2 10.3 5.2 8S6.1 3.5 8 1.8Z'/%3E%3C/svg%3E");
+}
+
+/* 2. GitHub 链接(Octocat 图标,覆盖通用外链) */
+.markdown-body a[href^="https://github.com" i]::before,
+.markdown-body a[href^="http://github.com" i]::before,
+.markdown-body a[href^="https://gist.github.com" i]::before,
+.markdown-body a[href*="githubusercontent.com" i]::before,
+.msg .body a[href^="https://github.com" i]::before,
+.msg .body a[href^="http://github.com" i]::before,
+.msg .body a[href^="https://gist.github.com" i]::before,
+.msg .body a[href*="githubusercontent.com" i]::before {
+  --link-icon-color: var(--text);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23000'%3E%3Cpath d='M8 1.2a6.8 6.8 0 0 0-2.15 13.25c.34.06.46-.15.46-.33v-1.26c-1.88.41-2.28-.8-2.28-.8-.3-.78-.75-.99-.75-.99-.62-.42.05-.41.05-.41.68.05 1.04.7 1.04.7.6 1.04 1.59.74 1.98.57.06-.44.24-.74.43-.91-1.5-.17-3.08-.75-3.08-3.35 0-.74.26-1.35.7-1.82-.07-.17-.3-.87.07-1.8 0 0 .57-.18 1.87.7a6.5 6.5 0 0 1 3.4 0c1.3-.88 1.87-.7 1.87-.7.37.93.14 1.63.07 1.8.44.47.7 1.08.7 1.82 0 2.61-1.58 3.18-3.09 3.35.25.21.46.63.46 1.27v1.88c0 .18.12.4.47.33A6.8 6.8 0 0 0 8 1.2Z'/%3E%3C/svg%3E");
+}
+
+/* 3. 其他代码托管平台(GitLab / GitCode / Gitee / Bitbucket) */
+.markdown-body a[href*="gitlab." i]::before,
+.markdown-body a[href*="gitcode." i]::before,
+.markdown-body a[href*="gitee.com" i]::before,
+.markdown-body a[href*="bitbucket.org" i]::before,
+.msg .body a[href*="gitlab." i]::before,
+.msg .body a[href*="gitcode." i]::before,
+.msg .body a[href*="gitee.com" i]::before,
+.msg .body a[href*="bitbucket.org" i]::before {
+  --link-icon-color: #f05133;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23000'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round'%3E%3Cpath d='M4.5 4.2v7.6M4.5 8h4.5a2 2 0 0 0 2-2V5'/%3E%3C/g%3E%3Ccircle cx='4.5' cy='2.6' r='1.7'/%3E%3Ccircle cx='4.5' cy='13.4' r='1.7'/%3E%3Ccircle cx='11' cy='3.4' r='1.7'/%3E%3C/svg%3E");
+}
+
+/* 4. 邮件链接 */
+.markdown-body a[href^="mailto:" i]::before,
+.msg .body a[href^="mailto:" i]::before {
+  --link-icon-color: var(--accent);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='1.8' y='3.2' width='12.4' height='9.6' rx='1.6'/%3E%3Cpath d='M2.3 4.2 8 8.7l5.7-4.5'/%3E%3C/svg%3E");
+}
+
+/* 5. Task(勾选框图标) */
+.markdown-body a[data-resource-link*="/tasks/"]::before,
+.msg .body a[data-resource-link*="/tasks/"]::before {
+  --link-icon-color: var(--ok);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2' y='2' width='12' height='12' rx='2.6'/%3E%3Cpath d='M5 8.2 7.1 10.3 11.2 5.8'/%3E%3C/svg%3E");
+}
+
+/* 6. Channel(# 井号图标) */
+.markdown-body a[data-resource-link*="/channels/"]::before,
+.msg .body a[data-resource-link*="/channels/"]::before {
+  --link-icon-color: var(--accent);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath transform='translate(2.2 2.2)' d='M4.6 .8 3.2 10.6M8.8 .8 7.4 10.6M1.2 3.8h9.4M.6 7.6h9.4'/%3E%3C/svg%3E");
+}
+
+/* 7. 项目文档(文档页图标) */
+.markdown-body a[data-resource-link*="/documents/"]::before,
+.markdown-body a[data-resource-link$="/documents"]::before,
+.markdown-body a[data-doc-link]::before,
+.msg .body a[data-resource-link*="/documents/"]::before,
+.msg .body a[data-resource-link$="/documents"]::before,
+.msg .body a[data-doc-link]::before {
+  --link-icon-color: #0ea5e9;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 1.8h6l3.2 3.2v9.2a1 1 0 0 1-1 1h-8.2a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M9.3 1.9v3.2h3.2M5.2 8.2h5.6M5.2 11h4'/%3E%3C/svg%3E");
+}
+
+/* 8. 本地代码仓文件(代码文件图标 + 轻背景胶囊提升可点击感) */
+.markdown-body a[data-resource-link*="/repos/"],
+.msg .body a[data-resource-link*="/repos/"] {
+  padding: 0 4px 1px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.markdown-body a[data-resource-link*="/repos/"]:hover,
+.msg .body a[data-resource-link*="/repos/"]:hover {
+  background: var(--accent-soft);
+}
+.markdown-body a[data-resource-link*="/repos/"]::before,
+.msg .body a[data-resource-link*="/repos/"]::before {
+  --link-icon-color: #f05133;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 1.8h5.8l3.2 3.2v9.2a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z'/%3E%3Cpath d='M6.5 8.1 4.8 9.8l1.7 1.7M9.5 8.1l1.7 1.7-1.7 1.7'/%3E%3C/svg%3E");
+}
+
+/* 9. 本地代码仓目录 / 仓库根(文件夹图标) */
+.markdown-body a[data-resource-link*="/repos/"][data-repo-kind="dir"]::before,
+.markdown-body a[data-resource-link$="/repos"]::before,
+.msg .body a[data-resource-link*="/repos/"][data-repo-kind="dir"]::before,
+.msg .body a[data-resource-link$="/repos"]::before {
+  --link-icon-color: #d97706;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.4 1.6h5.1A1.2 1.2 0 0 1 14 5.8v6.8a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.6V4.2Z'/%3E%3C/svg%3E");
+}
+
+/* 10. 面板 / 任务看板(看板列图标) */
+.markdown-body a[data-resource-link*="/dashboards"]::before,
+.msg .body a[data-resource-link*="/dashboards"]::before {
+  --link-icon-color: #8b5cf6;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linejoin='round'%3E%3Crect x='2' y='2.4' width='12' height='11.2' rx='1.6'/%3E%3Cpath d='M6 2.6v10.8M10 2.6v10.8'/%3E%3C/svg%3E");
+}
+
+/* 11. 准则(书签规范图标) */
+.markdown-body a[data-resource-link*="/guidelines"]::before,
+.msg .body a[data-resource-link*="/guidelines"]::before {
+  --link-icon-color: #0d9488;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.2 2.4h8.6a1.2 1.2 0 0 1 1.2 1.2v10l-4.5-2.6L4 13.6v-10a1.2 1.2 0 0 0-.8-1.2Z'/%3E%3C/svg%3E");
+}
+
+/* 12. Skill(闪电图标) */
+.markdown-body a[data-resource-link*="/skills"]::before,
+.msg .body a[data-resource-link*="/skills"]::before {
+  --link-icon-color: #d97706;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23000'%3E%3Cpath d='M9.3 1.4 3.4 8.9h4.1L6.7 14.6l5.9-7.5H8.5l.8-5.7Z'/%3E%3C/svg%3E");
+}
+
+/* 13. 自动化(流程齿轮图标) */
+.markdown-body a[data-resource-link*="/automations"]::before,
+.msg .body a[data-resource-link*="/automations"]::before {
+  --link-icon-color: #6366f1;
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='2.3'/%3E%3Cpath d='M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2'/%3E%3C/svg%3E");
+}
+
+/* 14. 回收站(回收箱图标) */
+.markdown-body a[data-resource-link*="/recycle-bin"]::before,
+.msg .body a[data-resource-link*="/recycle-bin"]::before {
+  --link-icon-color: var(--muted);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.8 4.4h10.4M6 4.4V2.8h4v1.6M4.4 4.4l.7 9a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.7-9'/%3E%3C/svg%3E");
+}
+
+/* 15. 项目设置 / 全局设置 / 运行状态 */
+.markdown-body a[data-resource-link*="/settings"]::before,
+.markdown-body a[data-page-link]::before,
+.msg .body a[data-resource-link*="/settings"]::before,
+.msg .body a[data-page-link]::before {
+  --link-icon-color: var(--muted);
+  --link-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M2.5 4.5h11M2.5 8h11M2.5 11.5h11'/%3E%3Ccircle cx='5.5' cy='4.5' r='1.4' fill='%23000'/%3E%3Ccircle cx='10.5' cy='8' r='1.4' fill='%23000'/%3E%3Ccircle cx='6.8' cy='11.5' r='1.4' fill='%23000'/%3E%3C/svg%3E");
+}

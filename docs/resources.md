@@ -35,6 +35,7 @@ MissionCrew 资源分为两个互相关联但用途不同的层级：
 | Skill | `/resources/<project>/skills/<skill-id>` | 项目 Skill ID | Skill 的 `SKILL.md` 页面 |
 | Skill 内文件 | `/resources/<project>/skills/<skill-id>/<relative-path>` | Skill 目录内相对路径 | 文件树中的对应文件 |
 | 项目文档 | `/resources/<project>/documents/<relative-path>` | 文档库内相对路径 | 对应版本化文档页 |
+| 本地代码仓 / 文件 / 目录 | `/resources/<project>/repos/<repo-id>[/<relative-path>][?wt=<worktree>][#L<起行>[-L<止行>]]` | 项目内代码仓 ID 与仓内相对路径 | 直接打开时进入本地代码仓阅览页；在消息或页面内点击时从右侧弹出文件/目录预览侧栏，可一键跳转到正式阅览页 |
 | 项目回收站 | `/resources/<project>/recycle-bin` | 项目 ID | 全部可恢复项目资源的统一列表 |
 | 项目设置 | `/resources/<project>/settings[/<section>]` | 项目 ID；可选分区 `info`、`notify`、`res`、`roles`、`credentials` | 项目设置页，带分区时滚到该分区（`settings/credentials` 是凭据表单，`credential.request` 的回执用它） |
 | 自动化 | `/resources/<project>/automations/<automation-id>` | 项目内自动化短 ID | 对应自动化详情页 |
@@ -43,6 +44,7 @@ MissionCrew 资源分为两个互相关联但用途不同的层级：
 
 ```markdown
 [架构文档](/resources/acme-shop/documents/architecture/current.md)
+[核心入口文件](/resources/acme-shop/repos/backend/src/main.py#L10-L40)
 [端到端测试准则](/resources/acme-shop/guidelines/web-e2e-testing)
 [任务看板](/resources/acme-shop/dashboards/tasks)
 [架构讨论频道](/resources/acme-shop/channels/architecture-doc)
@@ -224,7 +226,7 @@ Web 目录树由文件清单中的相对路径即时构造，不存在独立的�
 
 - `channel-history.json` 是供当前 Agent 按需读取的角色隔离历史，不是频道事实源的公开下载地址。
 - `runtime/` 是诊断和最近输出目录，不应出现在最终回复或业务提交中。
-- 项目代码仓和普通本地路径属于 Runtime 授权资源，不由 `/resources/...` 暴露。
+- 未绑定到项目代码仓的任意本机路径属于 Runtime 本地环境，不由 `/resources/...` 暴露；已绑定的本地代码仓（及其合法 Git Worktree）可通过 `/resources/<project>/repos/<repo-id>[/<relative-path>]` 提供只读 Web 阅览与侧栏预览。
 - Runtime、模型、全局设置和项目设置是系统页面，不是项目内容资源。
 
 这一区分可以避免“允许 Agent 读取某个目录”被误解为“该目录可以通过 Web 公开访问”。

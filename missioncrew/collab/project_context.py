@@ -13,7 +13,7 @@ from .github import github_cli_dir
 from .documents import DocumentLibrary, document_resource_url
 from .platform_docs import platform_docs_dir
 from .resource_urls import (guideline_resource_url, missioncrew_project_url,
-                            skill_resource_url)
+                            repo_resource_url, skill_resource_url)
 from .skills import (effective_skills, global_skill_library_dir,
                      project_skill_library_dir, skill_context_dir,
                      skill_directory_version, write_skill_context)
@@ -200,6 +200,15 @@ def render_project_context(project: Project, library: DocumentLibrary,
         if raw and raw not in allowed_dirs:
             allowed_dirs.append(raw)
     dirs_section = "\n".join(f"  - {path}" for path in allowed_dirs) or "  (no local directories)"
+    local_repo_links = [
+        f"  - `{repo.id}` (`{repo.path}`): `{repo_resource_url(project.id, repo.id)}/<relative path>`"
+        for repo in project.repos if repo.path
+    ]
+    repo_links_section = (
+        "\n- Bound local repositories for Web links (click in chat opens a side preview and can "
+        "jump to the full repository browser):\n" + "\n".join(local_repo_links)
+        if local_repo_links else ""
+    )
     guidelines = _effective_project_guidelines(project, store, sync=False)
     guideline_summaries = [
         _render_guideline_summary(doc) for doc in guidelines if doc.enabled
@@ -219,7 +228,7 @@ def render_project_context(project: Project, library: DocumentLibrary,
         "# Must Follow\n"
         "- Project and workspace directories (local repositories, MissionCrew workspace and "
         "runtime directories for this run):\n"
-        f"{dirs_section}\n"
+        f"{dirs_section}{repo_links_section}\n"
         "- Local paths and temporary files: MissionCrew does not block access to your own "
         "runtime/agent directories or paths referenced by your global/user prompts. Keep "
         "task-specific temporary files in a directory the repository already uses (such as "
@@ -254,7 +263,12 @@ def render_project_context(project: Project, library: DocumentLibrary,
         "(details in section 3 of the manual).\n"
         "- Linking: a final reply that references project documents must write them as "
         "`[title](" + documents_url + "/path)`; never output internal read/write directories, the "
-        "real `.missioncrew` path or `file://` links. URLs of other resources: channel "
+        "real `.missioncrew` path or `file://` links. When referencing files or directories in a "
+        "bound local repository (or its git worktree), link them as "
+        f"`[label]({project_url}/repos/<repo id>/<relative path>)` (append `#L<line>` or "
+        "`#L<start>-L<end>` for line ranges, and `?wt=<worktree path>` when targeting a worktree "
+        "outside the main repository root) so humans can preview them in a side panel directly "
+        "from chat. URLs of other resources: channel "
         f"`{project_url}/channels/<channel id>`, task `{project_url}/tasks/<task id>`, "
         f"dashboard `{project_url}/dashboards/<dashboard id>` (the built-in task board id is "
         f"`tasks`), guideline `{project_url}/guidelines/<name>`, skill `{project_url}/skills/<id>`, "

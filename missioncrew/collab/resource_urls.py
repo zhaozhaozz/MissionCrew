@@ -12,7 +12,7 @@ from urllib.parse import quote
 _PROJECT_ID_RE = re.compile(r"[\w-]+")
 RESOURCE_TYPES = frozenset({
     "documents", "channels", "tasks", "dashboards", "guidelines", "skills",
-    "automations", "recycle-bin", "settings",
+    "automations", "recycle-bin", "settings", "repos",
 })
 # 项目设置页里可以直达的分区(页面上对应 id 为 sec-proj-<分区> 的区块)
 SETTINGS_SECTIONS = frozenset({"info", "notify", "res", "roles", "credentials"})
@@ -88,3 +88,27 @@ def skill_resource_url(project_id: str, skill_id: str,
             raise ValueError("Skill 文件路径必须是 Skill 目录内的相对路径")
         segments.extend(parts)
     return missioncrew_resource_url(project_id, "skills", *segments)
+
+
+def repo_resource_url(project_id: str, repo_id: str,
+                      relative: str | None = None, *,
+                      worktree: str | None = None,
+                      line: int | None = None,
+                      end_line: int | None = None) -> str:
+    """构造本地代码仓及其文件/目录的公开 Web URL。"""
+    segments = [repo_id]
+    if relative:
+        cleaned = relative.replace("\\", "/").strip("/")
+        if cleaned:
+            parts = cleaned.split("/")
+            if any(not part or part in (".", "..") for part in parts):
+                raise ValueError("代码仓路径必须是仓库内的相对路径")
+            segments.extend(parts)
+    url = missioncrew_resource_url(project_id, "repos", *segments)
+    if worktree:
+        url += f"?wt={quote(str(worktree).strip(), safe='')}"
+    if line is not None and line > 0:
+        url += f"#L{int(line)}"
+        if end_line is not None and end_line > line:
+            url += f"-L{int(end_line)}"
+    return url

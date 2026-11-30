@@ -450,7 +450,8 @@ function fmtBody(text, markdown = false, mentionSpans = []) {
     cursor = end;
   }
   held += chars.slice(cursor).join("");
-  const html = markdown ? miniMarkdown(held) : esc(held);
+  const html = markdown ? miniMarkdown(held)
+    : (typeof linkifyPlainText === "function" ? linkifyPlainText(held) : esc(held));
   return html.replace(/\uE100(\d+)\uE101/g, (_, index) => mentions[Number(index)]);
 }
 

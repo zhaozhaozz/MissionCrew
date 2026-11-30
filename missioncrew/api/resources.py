@@ -8,6 +8,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Response
 
 from ..collab.recycle_bin import recycle_project_resource
+from ..collab.resource_urls import repo_resource_url
 from ..collab.repo_browser import (
     RepoBrowserError,
     build_repo_overview,
@@ -16,6 +17,7 @@ from ..collab.repo_browser import (
     get_git_log,
     get_repo_git_status,
     get_repo_worktrees,
+    inspect_repo_path,
     list_directory_tree,
     read_repo_file,
     read_repo_raw_bytes,
@@ -104,7 +106,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         store.put_project(project)
         store.audit("human", "resource_added",
                     detail=f"project={project_id} resource={resource.id} kind={resource.kind}")
-        return resource.__dict__
+        return {**resource.__dict__,
+                "resource_url": repo_resource_url(project_id, resource.id)}
 
     @app.post("/api/projects/{project_id}/resources/{resource_id}/refresh")
     def refresh_resource(project_id: str, resource_id: str):
@@ -129,7 +132,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         store.audit("human", "resource_refreshed",
                     detail=f"project={project_id} resource={resource_id} "
                            f"kind={res.kind} remote={res.remote}")
-        return res.__dict__
+        return {**res.__dict__,
+                "resource_url": repo_resource_url(project_id, res.id)}
 
     @app.delete("/api/projects/{project_id}/resources/{resource_id}")
     def delete_resource(project_id: str, resource_id: str):
@@ -153,6 +157,23 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         res = _must_resource(project_id, resource_id)
         try:
             return build_repo_overview(res.__dict__, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/inspect")
+    def resource_inspect(project_id: str, resource_id: str, path: str = "",
+                         show_hidden: bool = True, worktree: str = "",
+                         full: bool = False):
+        res = _must_resource(project_id, resource_id)
+        try:
+            payload = inspect_repo_path(
+                res.path, path, show_hidden=show_hidden,
+                worktree=worktree, full=full)
+            return {
+                "resource": {**res.__dict__,
+                             "resource_url": repo_resource_url(project_id, res.id)},
+                **payload,
+            }
         except RepoBrowserError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
 

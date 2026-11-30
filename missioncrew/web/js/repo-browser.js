@@ -7,6 +7,7 @@ const REPO_DETAIL_HEIGHT_KEY = "mc.repoCommitDetailHeight";
 const REPO_SHOW_HIDDEN_KEY = "mc.repoShowHidden";
 const REPO_HIDE_IGNORED_KEY = "mc.repoHideIgnored";
 const REPO_CODE_WRAP_KEY = "mc.repoCodeWrap";
+const REPO_DRAWER_WIDTH_KEY = "mc.repoDrawerWidth";
 
 const repoState = {
   projectId: null,
@@ -27,6 +28,8 @@ const repoState = {
   searchResults: null,
   searchLoading: false,
   selectedFile: null,
+  pendingInspectPath: "",   // 路由直达 /resources/.../repos/<id>/<path> 待识别是文件还是目录
+  highlightLines: null,     // { start, end } 行高亮区间
   selectedFileRev: "",      // 非空时预览指定提交版本的历史文件
   selectedFileRevRepo: "",
   fileData: null,
@@ -87,6 +90,8 @@ function resetRepoBrowserState() {
   repoState.searchQuery = "";
   repoState.searchResults = null;
   repoState.selectedFile = null;
+  repoState.pendingInspectPath = "";
+  repoState.highlightLines = null;
   repoState.selectedFileRev = "";
   repoState.selectedFileRevRepo = "";
   repoState.fileData = null;
@@ -105,20 +110,33 @@ function resetRepoBrowserState() {
   repoState.commitFileDiff = null;
 }
 
-function repoBaseApiUrl() {
-  return `/api/projects/${encodeURIComponent(currentProject)}/resources/${encodeURIComponent(repoState.repoId)}`;
+function buildRepoResourceUrl(projectId, repoId, relPath = "", { worktree = "", lines = null } = {}) {
+  const segments = [repoId, ...String(relPath || "").split("/").filter(Boolean)];
+  let url = missionCrewResourceUrl(projectId, "repos", ...segments);
+  if (worktree) url += `?wt=${encodeURIComponent(worktree)}`;
+  if (lines?.start) {
+    url += lines.end > lines.start ? `#L${lines.start}-L${lines.end}` : `#L${lines.start}`;
+  }
+  return url;
 }
 
-function repoRawFileUrl(filePath, { inline = false, revision = "", gitRepo = "" } = {}) {
+function repoBaseApiUrl(projectId = currentProject, repoId = repoState.repoId) {
+  return `/api/projects/${encodeURIComponent(projectId)}/resources/${encodeURIComponent(repoId)}`;
+}
+
+function repoRawFileUrl(filePath, {
+  inline = false, revision = "", gitRepo = "",
+  projectId = currentProject, repoId = repoState.repoId, worktree = repoState.worktree,
+} = {}) {
   const encoded = String(filePath || "").split("/").filter(Boolean)
     .map(encodeURIComponent).join("/");
   const params = new URLSearchParams();
   if (inline) params.set("inline", "1");
-  if (repoState.worktree) params.set("worktree", repoState.worktree);
+  if (worktree) params.set("worktree", worktree);
   if (revision) params.set("revision", revision);
   if (gitRepo) params.set("git_repo", gitRepo);
   const qs = params.toString();
-  return `${repoBaseApiUrl()}/raw/${encoded}${qs ? `?${qs}` : ""}`;
+  return `${repoBaseApiUrl(projectId, repoId)}/raw/${encoded}${qs ? `?${qs}` : ""}`;
 }
 
 function resolveRepoRelativePath(baseFile, src) {
@@ -333,12 +351,36 @@ async function loadRepoBrowserData(keepExpanded = false) {
           await loadRepoDirectory(d);
         }
       }
-      if (repoState.selectedFile) {
+      if (repoState.pendingInspectPath) {
+        const inspectTarget = repoState.pendingInspectPath;
+        repoState.pendingInspectPath = "";
+        try {
+          const qsInspect = new URLSearchParams({ path: inspectTarget });
+          if (repoState.worktree) qsInspect.set("worktree", repoState.worktree);
+          const info = await api("GET", `${repoBaseApiUrl()}/inspect?${qsInspect.toString()}`);
+          if (token !== repoState._loadToken) return;
+          if (info.kind === "dir") {
+            repoState.selectedFile = null;
+            repoState.fileData = null;
+            await revealRepoFolderInTree(info.tree?.path || inspectTarget);
+            renderRepoPreviewOnly();
+          } else if (info.kind === "file") {
+            await openRepoFile(info.file.path, {
+              revealInTree: true,
+              skipUrlSync: true,
+              highlightLines: repoState.highlightLines,
+            });
+          }
+        } catch (_) {
+          /* 路径不存在等错误由 api() 提示 */
+        }
+      } else if (repoState.selectedFile) {
         await openRepoFile(repoState.selectedFile, {
           revealInTree: true,
           revision: repoState.selectedFileRev,
           gitRepo: repoState.selectedFileRevRepo,
           skipUrlSync: true,
+          highlightLines: repoState.highlightLines,
         });
       } else if (ov.readme_path) {
         void loadRepoReadme(ov.readme_path);
@@ -576,6 +618,7 @@ async function loadRepoReadme(readmePath) {
 async function openRepoFile(filePath, options = {}) {
   const token = ++repoState._fileToken;
   repoState.selectedFile = filePath;
+  repoState.highlightLines = options.highlightLines ?? null;
   repoState.selectedFileRev = options.revision || "";
   repoState.selectedFileRevRepo = options.gitRepo ?? "";
   repoState.fileData = null;
@@ -1318,11 +1361,15 @@ function renderRepoPreviewOnly() {
   postProcessRepoPreview();
 }
 
-function postProcessRepoPreview() {
-  const pane = document.getElementById("repo-preview-pane");
-  if (!pane) return;
+function postProcessRepoPreview(container = document.getElementById("repo-preview-pane")) {
+  if (!container) return;
   if (typeof renderMarkdownDiagrams === "function") {
-    void renderMarkdownDiagrams(pane);
+    void renderMarkdownDiagrams(container);
+  }
+  const hlLine = container.querySelector(".text-line.line-hl");
+  if (hlLine) {
+    const surface = hlLine.closest(".repo-file-surface");
+    if (surface) requestAnimationFrame(() => revealWithinScrollBox(surface, hlLine));
   }
 }
 
@@ -1426,11 +1473,16 @@ function repoPreviewContentHtml() {
 
   const rawUrl = repoRawFileUrl(f.path, { inline: false, revision: f.revision, gitRepo: f.git_repo || "" });
   const inlineUrl = repoRawFileUrl(f.path, { inline: true, revision: f.revision, gitRepo: f.git_repo || "" });
+  const shareUrl = buildRepoResourceUrl(currentProject, repoState.repoId, f.path, {
+    worktree: repoState.worktree, lines: repoState.highlightLines,
+  });
 
   const headHtml = `<div class="repo-file-head">
     <div class="repo-file-crumbs">${crumbs}</div>
     <button type="button" class="ghost compact" title="复制相对路径"
       data-copy="${esc(f.path)}" onclick="copyRepoText(this.dataset.copy, '文件路径')">复制路径</button>
+    ${!f.revision ? `<button type="button" class="ghost compact" title="复制站内可点击预览链接"
+      data-copy="${esc(shareUrl)}" onclick="copyRepoText(this.dataset.copy, '预览链接')">复制链接</button>` : ""}
     ${stMeta ? `<span class="repo-st-pill ${stMeta.cls}" title="${esc(stMeta.title)}">${esc(stMeta.title)} (${esc(stMeta.label)})</span>` : ""}
     <span class="muted repo-file-meta">${esc(formatBytes(f.size))}${f.lines ? ` · ${f.lines} 行` : ""}${f.language ? ` · ${esc(f.language)}` : ""}</span>
     <span class="guideline-toolbar-spacer"></span>
@@ -1508,7 +1560,10 @@ function repoPreviewContentHtml() {
     </div>`;
   } else {
     contentHtml = `<div class="repo-file-surface repo-code-surface">
-      ${highlightedCodeLinesHtml(f.content || "", f.language, { wrap: repoState.codeWrap })}
+      ${highlightedCodeLinesHtml(f.content || "", f.language, {
+        wrap: repoState.codeWrap,
+        highlightLines: repoState.highlightLines,
+      })}
     </div>`;
   }
 
@@ -1957,9 +2012,447 @@ function repoWorktreesPageHtml() {
 /* 在代码仓 Markdown 预览中点击相对链接时,直接跳转到代码仓内对应文件 */
 function openRepoMarkdownLink(event, target) {
   event.preventDefault();
+  if (event?.target?.closest?.("#repo-drawer") && repoDrawer.open) {
+    const baseFile = repoDrawer.data?.kind === "file" ? repoDrawer.data.file.path : repoDrawer.path;
+    const resolved = resolveRepoRelativePath(baseFile, target);
+    if (!resolved) return false;
+    void openRepoPreviewDrawer({
+      projectId: repoDrawer.projectId,
+      repoId: repoDrawer.repoId,
+      path: resolved,
+      worktree: repoDrawer.worktree,
+      lines: null,
+    });
+    return false;
+  }
   const baseFile = repoState.selectedFile || repoState.readmeData?.path || "";
   const resolved = resolveRepoRelativePath(baseFile, target);
   if (!resolved) return false;
   void openRepoFile(resolved, { revealInTree: true });
   return false;
+}
+
+/* ---- 右侧代码仓文件/目录预览侧栏(从消息等处点击 /resources/<project>/repos/... 弹出) ---- */
+const repoDrawer = {
+  open: false,
+  projectId: null,
+  repoId: null,
+  path: "",
+  worktree: "",
+  lines: null,
+  showHidden: localStorage.getItem(REPO_SHOW_HIDDEN_KEY) !== "0",
+  viewMode: "preview",      // preview | raw | diff
+  diffStaged: false,
+  codeWrap: localStorage.getItem(REPO_CODE_WRAP_KEY) === "1",
+  width: Math.max(320, Math.min(Number(localStorage.getItem(REPO_DRAWER_WIDTH_KEY)) || 520, 960)),
+  loading: false,
+  error: "",
+  data: null,               // /inspect 返回体
+  diffData: null,
+  diffLoading: false,
+  _token: 0,
+  _diffToken: 0,
+};
+
+function _syncRepoDrawerVisibility() {
+  const drawer = document.getElementById("repo-drawer");
+  const backdrop = document.getElementById("repo-drawer-backdrop");
+  if (!drawer) return;
+  drawer.hidden = !repoDrawer.open;
+  drawer.style.width = `${repoDrawer.width}px`;
+  if (backdrop) backdrop.hidden = !repoDrawer.open;
+}
+
+function closeRepoPreviewDrawer() {
+  if (!repoDrawer.open) return;
+  repoDrawer.open = false;
+  repoDrawer._token += 1;
+  repoDrawer._diffToken += 1;
+  _syncRepoDrawerVisibility();
+}
+
+async function openRepoPreviewDrawer(source, options = {}) {
+  let projectId, repoId, path, worktree, lines;
+  if (source?.segments) {
+    projectId = source.projectId;
+    repoId = source.segments[0] || "";
+    path = source.segments.slice(1).join("/");
+    worktree = source.query?.wt || "";
+    lines = source.lines || null;
+  } else {
+    projectId = source?.projectId || currentProject;
+    repoId = source?.repoId || "";
+    path = source?.path || "";
+    worktree = source?.worktree || "";
+    lines = source?.lines || null;
+  }
+  if (!projectId || !repoId) {
+    toast("无法解析代码仓预览链接", "error");
+    return;
+  }
+  // 若是从 Task 详情等顶层模态弹窗中点击的链接,先收起弹窗以免遮住侧栏
+  if (typeof dlg !== "undefined" && dlg?.open && typeof closeTaskDialog === "function") {
+    closeTaskDialog(false);
+  }
+
+  repoDrawer.open = true;
+  repoDrawer.projectId = projectId;
+  repoDrawer.repoId = repoId;
+  repoDrawer.path = path;
+  repoDrawer.worktree = worktree;
+  repoDrawer.lines = lines;
+  repoDrawer.loading = true;
+  repoDrawer.error = "";
+  repoDrawer.data = null;
+  repoDrawer.diffData = null;
+  repoDrawer.viewMode = "preview";
+  _syncRepoDrawerVisibility();
+  renderRepoDrawer();
+
+  const token = ++repoDrawer._token;
+  try {
+    const params = new URLSearchParams({
+      path,
+      show_hidden: repoDrawer.showHidden ? "1" : "0",
+    });
+    if (worktree) params.set("worktree", worktree);
+    if (options.full) params.set("full", "1");
+    const data = await api("GET", `${repoBaseApiUrl(projectId, repoId)}/inspect?${params.toString()}`);
+    if (token !== repoDrawer._token || !repoDrawer.open) return;
+    repoDrawer.data = data;
+    repoDrawer.loading = false;
+    if (data.kind === "file") {
+      const k = data.file?.kind;
+      repoDrawer.viewMode = (k === "markdown" || k === "svg") && !lines ? "preview" : "raw";
+    }
+    renderRepoDrawer();
+  } catch (_) {
+    if (token !== repoDrawer._token || !repoDrawer.open) return;
+    repoDrawer.loading = false;
+    repoDrawer.error = "无法读取该本地文件或目录（可能已移动、删除或不属于当前项目代码仓）";
+    renderRepoDrawer();
+  }
+}
+
+function openRepoDrawerInFullPage() {
+  if (!repoDrawer.projectId || !repoDrawer.repoId) return;
+  const targetUrl = buildRepoResourceUrl(
+    repoDrawer.projectId,
+    repoDrawer.repoId,
+    repoDrawer.path,
+    { worktree: repoDrawer.worktree, lines: repoDrawer.lines },
+  );
+  closeRepoPreviewDrawer();
+  if (!targetUrl) return;
+  history.pushState(null, "", targetUrl);
+  void applyRoute();
+}
+
+async function setRepoDrawerViewMode(mode, staged = null) {
+  repoDrawer.viewMode = mode;
+  if (staged !== null) repoDrawer.diffStaged = staged;
+  if (mode === "diff" && repoDrawer.data?.kind === "file" && repoDrawer.data.file?.git_status) {
+    const st = repoDrawer.data.file.git_status;
+    if (staged === null) repoDrawer.diffStaged = !st.unstaged && Boolean(st.staged);
+    const token = ++repoDrawer._diffToken;
+    repoDrawer.diffLoading = true;
+    renderRepoDrawer();
+    try {
+      const f = repoDrawer.data.file;
+      const params = new URLSearchParams({
+        path: f.path,
+        git_repo: f.git_repo || "",
+        staged: repoDrawer.diffStaged ? "1" : "0",
+        untracked: st.untracked ? "1" : "0",
+      });
+      if (st.orig_path) params.set("orig_path", st.orig_path);
+      if (repoDrawer.worktree) params.set("worktree", repoDrawer.worktree);
+      const diff = await api(
+        "GET", `${repoBaseApiUrl(repoDrawer.projectId, repoDrawer.repoId)}/git/diff?${params.toString()}`);
+      if (token !== repoDrawer._diffToken || !repoDrawer.open) return;
+      repoDrawer.diffData = diff;
+    } catch (_) {
+      if (token !== repoDrawer._diffToken) return;
+      repoDrawer.diffData = null;
+    } finally {
+      if (token === repoDrawer._diffToken) {
+        repoDrawer.diffLoading = false;
+        renderRepoDrawer();
+      }
+    }
+    return;
+  }
+  renderRepoDrawer();
+}
+
+function toggleRepoDrawerCodeWrap() {
+  repoDrawer.codeWrap = !repoDrawer.codeWrap;
+  localStorage.setItem(REPO_CODE_WRAP_KEY, repoDrawer.codeWrap ? "1" : "0");
+  renderRepoDrawer();
+}
+
+function toggleRepoDrawerHidden() {
+  repoDrawer.showHidden = !repoDrawer.showHidden;
+  localStorage.setItem(REPO_SHOW_HIDDEN_KEY, repoDrawer.showHidden ? "1" : "0");
+  void openRepoPreviewDrawer({
+    projectId: repoDrawer.projectId,
+    repoId: repoDrawer.repoId,
+    path: repoDrawer.path,
+    worktree: repoDrawer.worktree,
+    lines: repoDrawer.lines,
+  });
+}
+
+function startRepoDrawerResize(event) {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  const drawer = document.getElementById("repo-drawer");
+  if (!drawer) return;
+  const startX = event.clientX;
+  const startWidth = drawer.getBoundingClientRect().width;
+  document.body.style.cursor = "col-resize";
+  document.body.style.userSelect = "none";
+  const move = ev => {
+    const maxW = Math.min(960, Math.floor(window.innerWidth * 0.78));
+    repoDrawer.width = Math.max(320, Math.min(startWidth + (startX - ev.clientX), maxW));
+    drawer.style.width = `${repoDrawer.width}px`;
+  };
+  const stop = () => {
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    localStorage.setItem(REPO_DRAWER_WIDTH_KEY, String(Math.round(repoDrawer.width)));
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", stop);
+    window.removeEventListener("pointercancel", stop);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", stop);
+  window.addEventListener("pointercancel", stop);
+}
+
+function resetRepoDrawerWidth() {
+  repoDrawer.width = 520;
+  localStorage.removeItem(REPO_DRAWER_WIDTH_KEY);
+  const drawer = document.getElementById("repo-drawer");
+  if (drawer) drawer.style.width = `${repoDrawer.width}px`;
+}
+
+function _drawerNavigate(nextPath) {
+  void openRepoPreviewDrawer({
+    projectId: repoDrawer.projectId,
+    repoId: repoDrawer.repoId,
+    path: nextPath,
+    worktree: repoDrawer.worktree,
+    lines: null,
+  });
+}
+
+function renderRepoDrawer() {
+  const root = document.getElementById("repo-drawer");
+  if (!root || !repoDrawer.open) return;
+
+  const res = repoDrawer.data?.resource;
+  const repoLabel = res?.name || repoDrawer.repoId || "代码仓";
+  const shareUrl = buildRepoResourceUrl(
+    repoDrawer.projectId, repoDrawer.repoId, repoDrawer.path,
+    { worktree: repoDrawer.worktree, lines: repoDrawer.lines },
+  );
+
+  // 可点击面包屑:仓根 / 目录 / 文件
+  const pathParts = String(repoDrawer.path || "").split("/").filter(Boolean);
+  let acc = "";
+  const crumbItems = [
+    `<button type="button" class="repo-crumb${pathParts.length ? "" : " current"}"
+      onclick="_drawerNavigate('')">${esc(repoLabel)}</button>`,
+  ];
+  for (let i = 0; i < pathParts.length; i += 1) {
+    acc = acc ? `${acc}/${pathParts[i]}` : pathParts[i];
+    const isLast = i === pathParts.length - 1;
+    crumbItems.push(`<span class="repo-crumb-sep">/</span>`);
+    if (isLast) {
+      crumbItems.push(`<span class="repo-crumb current">${esc(pathParts[i])}</span>`);
+    } else {
+      crumbItems.push(`<button type="button" class="repo-crumb" data-path="${esc(acc)}"
+        onclick="_drawerNavigate(this.dataset.path)">${esc(pathParts[i])}</button>`);
+    }
+  }
+
+  const headHtml = `<div class="repo-drawer-resizer" onpointerdown="startRepoDrawerResize(event)"
+      ondblclick="resetRepoDrawerWidth()" title="拖动调整侧栏宽度，双击恢复默认"></div>
+    <div class="repo-drawer-head">
+      <div class="repo-drawer-title">
+        <span class="repo-drawer-icon">${res?.kind === "git" ? GIT_ICON_SVG : "📁"}</span>
+        <div class="repo-file-crumbs">${crumbItems.join("")}</div>
+      </div>
+      <div class="repo-drawer-actions">
+        <button type="button" class="action compact" title="在正式代码仓阅览页面打开"
+          onclick="openRepoDrawerInFullPage()">完整页 ↗</button>
+        <button type="button" class="ghost compact" title="关闭预览侧栏 (Esc)"
+          onclick="closeRepoPreviewDrawer()">✕</button>
+      </div>
+    </div>`;
+
+  const wtBanner = repoDrawer.worktree
+    ? `<div class="repo-wt-banner">
+        <span>Worktree: <code>${esc(repoDrawer.data?.active_worktree?.branch || repoDrawer.worktree)}</code></span>
+      </div>` : "";
+
+  if (repoDrawer.loading) {
+    root.innerHTML = `${headHtml}${wtBanner}<div class="viewer-loading" role="status" aria-label="正在加载预览"><i></i></div>`;
+    return;
+  }
+  if (repoDrawer.error || !repoDrawer.data) {
+    root.innerHTML = `${headHtml}${wtBanner}
+      <div class="repo-empty-page">
+        <div class="empty">${esc(repoDrawer.error || "无法预览该路径")}</div>
+        <button type="button" class="ghost compact" onclick="openRepoDrawerInFullPage()">前往代码仓页查看</button>
+      </div>`;
+    return;
+  }
+
+  let bodyHtml = "";
+  if (repoDrawer.data.kind === "dir") {
+    const tree = repoDrawer.data.tree || {};
+    const entries = tree.entries || [];
+    const subBar = `<div class="repo-drawer-subbar">
+      <span class="muted">目录 · ${entries.length} 项</span>
+      <span class="guideline-toolbar-spacer"></span>
+      <button type="button" class="ghost compact ${repoDrawer.showHidden ? "active" : ""}"
+        title="显示/隐藏点文件" onclick="toggleRepoDrawerHidden()">.*</button>
+      <button type="button" class="ghost compact" data-copy="${esc(shareUrl)}"
+        onclick="copyRepoText(this.dataset.copy, '预览链接')">复制链接</button>
+    </div>`;
+    const parentRow = tree.parent !== null && tree.parent !== undefined
+      ? `<div class="rt-row rt-dir" data-path="${esc(tree.parent)}" onclick="_drawerNavigate(this.dataset.path)">
+          <span class="rt-icon">⬆</span><span class="rt-name">上一级目录</span></div>` : "";
+    const entryRows = entries.map(entry => {
+      if (entry.kind === "dir") {
+        const dirSt = entry.dir_status ? gitStatusMeta(entry.dir_status) : null;
+        const gitBadge = entry.git_repo && entry.git_repo_info
+          ? `<span class="rt-git-badge">${esc(entry.git_repo_info.branch || "git")}${entry.git_repo_info.dirty ? "•" : ""}</span>` : "";
+        return `<div class="rt-row rt-dir${entry.ignored ? " ignored" : ""}${dirSt ? ` ${dirSt.cls}` : ""}"
+          data-path="${esc(entry.path)}" onclick="_drawerNavigate(this.dataset.path)" title="${esc(entry.path)}">
+          <span class="rt-icon">${entry.git_repo ? GIT_ICON_SVG : "📁"}</span>
+          <span class="rt-name">${esc(entry.name)}</span>
+          ${gitBadge}
+          ${dirSt ? `<span class="rt-dir-dot ${dirSt.cls}"></span>` : ""}
+        </div>`;
+      }
+      const st = entry.git_status ? gitStatusMeta(entry.git_status) : null;
+      return `<div class="rt-row rt-file${entry.ignored ? " ignored" : ""}${st ? ` ${st.cls}` : ""}"
+        data-path="${esc(entry.path)}" onclick="_drawerNavigate(this.dataset.path)" title="${esc(entry.path)}">
+        <span class="rt-icon">${repoFileIcon(entry)}</span>
+        <span class="rt-name">${esc(entry.name)}</span>
+        <span class="muted repo-drawer-size">${esc(formatBytes(entry.size))}</span>
+        ${st ? `<span class="rt-status ${st.cls}" title="${esc(st.title)}">${esc(st.label)}</span>` : ""}
+      </div>`;
+    }).join("") || `<div class="empty" style="padding:20px">目录为空</div>`;
+    bodyHtml = `${subBar}<div class="repo-drawer-dirlist">${parentRow}${entryRows}</div>`;
+  } else {
+    const f = repoDrawer.data.file;
+    const st = f.git_status;
+    const stMeta = st ? gitStatusMeta(st.status) : null;
+    const canPreview = f.kind === "markdown" || f.kind === "html" || f.kind === "svg";
+    const hasDiff = Boolean(st && st.has_diff);
+    const rawUrl = repoRawFileUrl(f.path, {
+      inline: false, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+    });
+    const inlineUrl = repoRawFileUrl(f.path, {
+      inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+    });
+    const lineTag = repoDrawer.lines?.start
+      ? `<span class="pill">L${repoDrawer.lines.start}${repoDrawer.lines.end > repoDrawer.lines.start ? `-${repoDrawer.lines.end}` : ""}</span>` : "";
+
+    const subBar = `<div class="repo-drawer-subbar">
+      ${stMeta ? `<span class="repo-st-pill ${stMeta.cls}">${esc(stMeta.title)}</span>` : ""}
+      ${lineTag}
+      <span class="muted">${esc(formatBytes(f.size))}${f.lines ? ` · ${f.lines} 行` : ""}${f.language ? ` · ${esc(f.language)}` : ""}</span>
+      <span class="guideline-toolbar-spacer"></span>
+      ${canPreview ? `<div class="guideline-view-toggle">
+        <button type="button" class="ghost compact ${repoDrawer.viewMode === "preview" ? "active" : ""}"
+          onclick="setRepoDrawerViewMode('preview')">预览</button>
+        <button type="button" class="ghost compact ${repoDrawer.viewMode === "raw" ? "active" : ""}"
+          onclick="setRepoDrawerViewMode('raw')">源码</button>
+      </div>` : ""}
+      ${hasDiff ? `<button type="button" class="ghost compact ${repoDrawer.viewMode === "diff" ? "active" : ""}"
+        onclick="setRepoDrawerViewMode(repoDrawer.viewMode === 'diff' ? '${canPreview ? "preview" : "raw"}' : 'diff')">Diff</button>` : ""}
+      ${(f.kind === "text" || repoDrawer.viewMode === "raw") ? `<button type="button" class="ghost compact ${repoDrawer.codeWrap ? "active" : ""}"
+        onclick="toggleRepoDrawerCodeWrap()">换行</button>` : ""}
+      <button type="button" class="ghost compact" data-copy="${esc(f.path)}"
+        onclick="copyRepoText(this.dataset.copy, '文件路径')">路径</button>
+      <a class="ghost compact repo-download-btn" href="${esc(rawUrl)}" download>下载</a>
+    </div>`;
+
+    const truncBanner = f.truncated
+      ? `<div class="repo-trunc-banner">
+          <span>大文件仅展示前部（共 ${esc(formatBytes(f.size))}）</span>
+          <button type="button" class="ghost compact"
+            onclick="openRepoPreviewDrawer({ projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, path: repoDrawer.path, worktree: repoDrawer.worktree, lines: repoDrawer.lines }, { full: true })">加载更多</button>
+        </div>` : "";
+
+    let surface = "";
+    if (repoDrawer.viewMode === "diff" && hasDiff) {
+      const both = Boolean(st.staged && st.unstaged);
+      const bar = `<div class="repo-diff-toolbar">
+        ${both ? `<div class="guideline-view-toggle">
+          <button type="button" class="ghost compact ${!repoDrawer.diffStaged ? "active" : ""}"
+            onclick="setRepoDrawerViewMode('diff', false)">未暂存</button>
+          <button type="button" class="ghost compact ${repoDrawer.diffStaged ? "active" : ""}"
+            onclick="setRepoDrawerViewMode('diff', true)">已暂存</button>
+        </div>` : `<span class="muted">${st.untracked ? "未跟踪新文件" : repoDrawer.diffStaged ? "已暂存变更" : "工作区变更"}</span>`}
+        ${repoDrawer.diffData ? `<span class="gd-stat"><b class="added">+${repoDrawer.diffData.additions}</b> <b class="removed">-${repoDrawer.diffData.deletions}</b></span>` : ""}
+      </div>`;
+      const diffBody = repoDrawer.diffLoading
+        ? `<div class="viewer-loading"><i></i></div>`
+        : renderGitInlineDiffHtml(repoDrawer.diffData);
+      surface = `<div class="repo-file-surface repo-diff-surface">${bar}${diffBody}</div>`;
+    } else if (f.kind === "image" || (f.kind === "svg" && repoDrawer.viewMode === "preview")) {
+      surface = `<div class="repo-file-surface repo-media-surface">
+        <div class="doc-image"><img src="${esc(inlineUrl)}" alt="${esc(f.name)}"
+          style="cursor:zoom-in" onclick="openImagePreview(this.src, this.alt)"></div>
+      </div>`;
+    } else if (f.kind === "audio") {
+      surface = `<div class="repo-file-surface repo-media-surface"><audio controls src="${esc(inlineUrl)}" style="width:100%"></audio></div>`;
+    } else if (f.kind === "video") {
+      surface = `<div class="repo-file-surface repo-media-surface"><video controls src="${esc(inlineUrl)}" style="max-width:100%;max-height:60vh;border-radius:8px"></video></div>`;
+    } else if (f.kind === "pdf") {
+      surface = `<div class="repo-file-surface repo-html-surface"><iframe title="${esc(f.name)}" src="${esc(inlineUrl)}"></iframe></div>`;
+    } else if (f.kind === "binary") {
+      surface = `<div class="repo-file-surface"><div class="empty">二进制文件（${esc(formatBytes(f.size))}），请点击「下载」查看。</div></div>`;
+    } else if (f.kind === "markdown" && repoDrawer.viewMode === "preview") {
+      const mdHtml = markdownPreviewHtml(f.content || "", {
+        imageResolver: src => {
+          const resolved = resolveRepoRelativePath(f.path, src);
+          return resolved ? repoRawFileUrl(resolved, {
+            inline: true, projectId: repoDrawer.projectId, repoId: repoDrawer.repoId, worktree: repoDrawer.worktree,
+          }) : null;
+        },
+      });
+      surface = `<div class="repo-file-surface repo-md-surface"><article class="markdown-body">${mdHtml}</article></div>`;
+    } else if (f.kind === "html" && repoDrawer.viewMode === "preview") {
+      surface = `<div class="repo-file-surface repo-html-surface">
+        <iframe sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+          referrerpolicy="no-referrer" title="${esc(f.name)}" src="${esc(inlineUrl)}"></iframe>
+      </div>`;
+    } else {
+      surface = `<div class="repo-file-surface repo-code-surface">
+        ${highlightedCodeLinesHtml(f.content || "", f.language, {
+          wrap: repoDrawer.codeWrap,
+          highlightLines: repoDrawer.lines,
+        })}
+      </div>`;
+    }
+    bodyHtml = `${subBar}${truncBanner}${surface}`;
+  }
+
+  root.innerHTML = `${headHtml}${wtBanner}${bodyHtml}`;
+  postProcessRepoPreview(root);
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && repoDrawer.open && !document.querySelector("dialog[open]")) {
+      closeRepoPreviewDrawer();
+    }
+  });
 }

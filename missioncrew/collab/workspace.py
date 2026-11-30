@@ -26,7 +26,7 @@ from .guidelines import sync_global_guideline_library, sync_guideline_library
 from .manual import render_manual
 from .platform_docs import INDEX_NAME, sync_platform_docs
 from .project_context import guideline_context_dir, write_guideline_context
-from .resource_urls import missioncrew_project_url
+from .resource_urls import missioncrew_project_url, repo_resource_url
 from .skills import (link_points_to, relative_link_target, skill_context_dir,
                      sync_global_skill_library, sync_project_skill_library,
                      write_skill_context)
@@ -389,7 +389,9 @@ def migrate_resource_workspace_links(store: Store) -> int:
 
 def _render_project_file(project: Project) -> str:
     repos = "\n".join(
-        f"- {repo.name or repo.id}: {repo.path or repo.remote or 'no local path configured'}"
+        f"- {repo.name or repo.id} (id: `{repo.id}`"
+        + (f", web: `{repo_resource_url(project.id, repo.id)}`" if repo.path else "")
+        + f"): {repo.path or repo.remote or 'no local path configured'}"
         for repo in project.repos) or "- not configured"
     return (
         f"# {project.name}\n\n"

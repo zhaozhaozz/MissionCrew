@@ -23,13 +23,15 @@ function emptyRoute(project = null, tab = "chat") {
   return { project, tab, globalScope: false, chan: null, doc: null, task: null, dashboard: null,
            guideline: undefined, skill: undefined, skillFile: null,
            automation: undefined, section: null,
-           repo: null, repoMode: null, repoFile: null, repoGit: "", repoWorktree: "" };
+           repo: null, repoMode: null, repoFile: null, repoPath: "",
+           repoGit: "", repoWorktree: "", repoLines: null };
 }
 
 function parsePath() {
   // 兼容旧的 hash 链接(/#/default/settings):路径为根时读 hash
-  const raw = location.pathname !== "/" ? location.pathname
-            : location.hash.replace(/^#/, "");
+  const raw = location.pathname !== "/"
+    ? `${location.pathname}${location.search || ""}${location.hash || ""}`
+    : (location.hash || "").replace(/^#/, "");
   const resource = missionCrewResourceReference(raw);
   if (resource) {
     const route = emptyRoute(resource.projectId);
@@ -50,6 +52,14 @@ function parsePath() {
     } else if (resource.type === "skills") {
       route.tab = "skills"; route.skill = id || null;
       route.skillFile = rest.join("/") || null;
+    } else if (resource.type === "repos") {
+      route.tab = "repos";
+      route.repo = id || null;
+      route.repoPath = rest.join("/") || "";
+      route.repoMode = resource.query?.mode || "files";
+      route.repoGit = resource.query?.git || "";
+      route.repoWorktree = resource.query?.wt || "";
+      route.repoLines = resource.lines || null;
     } else if (resource.type === "automations") {
       route.tab = "automations"; route.automation = id || null;
     } else if (resource.type === "recycle-bin") {
@@ -60,7 +70,7 @@ function parsePath() {
     }
     return route;
   }
-  const parts = raw.replace(/^\/+/, "").split("/").map(value => {
+  const parts = raw.split(/[?#]/, 1)[0].replace(/^\/+/, "").split("/").map(value => {
     try { return decodeURIComponent(value); } catch (_) { return value; }
   });
   if (parts[0] === "global-settings" && parts[1] === "guidelines") {
@@ -179,15 +189,23 @@ function syncUrl(push = true) {
     path = missionCrewDocumentUrl(currentProject, docSelected || "");
   if (currentTab === "repos") {
     const rs = typeof repoState !== "undefined" ? repoState : null;
-    path = `/${encodeURIComponent(currentProject)}/repos`
-      + (rs?.repoId ? `/${encodeURIComponent(rs.repoId)}` : "");
+    const segments = [];
+    if (rs?.repoId) {
+      segments.push(rs.repoId);
+      if (rs.mode === "files" && rs.selectedFile && !rs.selectedFileRev) {
+        segments.push(...String(rs.selectedFile).split("/").filter(Boolean));
+      }
+    }
+    path = missionCrewResourceUrl(currentProject, "repos", ...segments);
     const qsParts = [];
     if (rs?.mode && rs.mode !== "files") qsParts.push(`mode=${encodeURIComponent(rs.mode)}`);
-    if (rs?.mode === "files" && rs?.selectedFile && !rs?.selectedFileRev)
-      qsParts.push(`file=${encodeURIComponent(rs.selectedFile)}`);
     if (rs?.selectedGitRepo) qsParts.push(`git=${encodeURIComponent(rs.selectedGitRepo)}`);
     if (rs?.worktree) qsParts.push(`wt=${encodeURIComponent(rs.worktree)}`);
     if (qsParts.length) path += `?${qsParts.join("&")}`;
+    if (rs?.mode === "files" && rs?.selectedFile && !rs?.selectedFileRev && rs?.highlightLines?.start) {
+      const hl = rs.highlightLines;
+      path += hl.end > hl.start ? `#L${hl.start}-L${hl.end}` : `#L${hl.start}`;
+    }
   }
   if (currentTab === "guidelines") {
     path = typeof guidelineScope !== "undefined" && guidelineScope === "global"
@@ -212,7 +230,8 @@ function syncUrl(push = true) {
     path = missionCrewResourceUrl(currentProject, "recycle-bin");
   if (currentTab === "proj")
     path = missionCrewResourceUrl(currentProject, "settings");
-  if ((location.pathname + (location.search || "")) === path && !location.hash) return;
+  const currentFull = location.pathname + (location.search || "") + (location.hash || "");
+  if (currentFull === path) return;
   if (push) history.pushState(null, "", path);      // 用户操作:产生历史记录
   else history.replaceState(null, "", path);        // 规范化:不产生历史记录
 }
@@ -290,6 +309,8 @@ async function applyRoute() {
         ? r.repoMode : "files";
       repoState.selectedGitRepo = r.repoGit || "";
       repoState.selectedFile = r.repoFile || null;
+      repoState.pendingInspectPath = r.repoPath || "";
+      repoState.highlightLines = r.repoLines || null;
       repoState.selectedFileRev = "";
     }
     if (r.tab === "custom") {
@@ -371,6 +392,13 @@ function openMissionCrewResourceLink(event, target) {
     openTask(taskId, currentTab === "board").catch(() => {});
     return false;
   }
+  // 本地代码仓文件/目录链接:在消息或其他页面点击时从右侧弹出预览侧栏,不打断当前上下文;
+  // 侧栏顶部可一键跳转到正式的代码仓阅览页
+  if (resource.type === "repos" && resource.segments[0]
+      && currentTab !== "repos" && typeof openRepoPreviewDrawer === "function") {
+    openRepoPreviewDrawer(resource);
+    return false;
+  }
   history.pushState(null, "", resource.url);
   void applyRoute();
   return false;
@@ -438,6 +466,7 @@ async function setProject(id, updateRoute = true) {
   docViewer.reset();
   docExpanded.clear();
   if (typeof resetRepoBrowserState === "function") resetRepoBrowserState();
+  if (typeof closeRepoPreviewDrawer === "function") closeRepoPreviewDrawer();
   closeTaskDialog(false);
   renderSidebar(); renderBoard(); renderCustomBoards(); renderTaskRulesPage();
   if (currentTab === "proj") renderProjSettings();
@@ -516,6 +545,7 @@ function switchTab(tab, options = {}) {
   if (tab === "custom") renderCustomBoards(true);
   if (tab === "task-rules") renderTaskRulesPage(true);
   if (tab === "docs") renderDocuments();
+  if (tab === "repos" && typeof closeRepoPreviewDrawer === "function") closeRepoPreviewDrawer();
   if (tab === "repos" && typeof renderRepoBrowser === "function") renderRepoBrowser();
   if (tab === "automations") renderAutomationPage(true);
   if (tab === "recycle-bin") renderRecycleBin();

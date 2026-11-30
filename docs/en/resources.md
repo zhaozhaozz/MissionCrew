@@ -35,6 +35,7 @@ Each resource type below has corresponding Agent Tool actions (see [Agent Tool A
 | Skill | `/resources/<project>/skills/<skill-id>` | Project skill ID | The skill's `SKILL.md` page |
 | File inside a skill | `/resources/<project>/skills/<skill-id>/<relative-path>` | Relative path within the skill directory | The corresponding file in the file tree |
 | Project document | `/resources/<project>/documents/<relative-path>` | Relative path within the document library | The corresponding versioned document page |
+| Local code repository / file / directory | `/resources/<project>/repos/<repo-id>[/<relative-path>][?wt=<worktree>][#L<start>[-L<end>]]` | Repository ID within the project and relative path inside it | Opened directly: the local repository browser page; clicking in chat or inside a page: opens a right-side file/directory preview drawer with one-click navigation to the full page |
 | Project recycle bin | `/resources/<project>/recycle-bin` | Project ID | A unified list of all restorable project resources |
 | Project settings | `/resources/<project>/settings[/<section>]` | Project ID; optional section `info`, `notify`, `res`, `roles`, `credentials` | The project settings page, scrolled to the section when one is given (`settings/credentials` is the credentials form, used by the `credential.request` receipt) |
 | Automation | `/resources/<project>/automations/<automation-id>` | Short automation ID within the project | The corresponding automation detail page |
@@ -43,6 +44,7 @@ For example:
 
 ```markdown
 [Architecture document](/resources/acme-shop/documents/architecture/current.md)
+[Core entry file](/resources/acme-shop/repos/backend/src/main.py#L10-L40)
 [End-to-end testing guideline](/resources/acme-shop/guidelines/web-e2e-testing)
 [Task board](/resources/acme-shop/dashboards/tasks)
 [Architecture discussion channel](/resources/acme-shop/channels/architecture-doc)
@@ -224,7 +226,7 @@ The following may live in the MissionCrew workspace or settings but has no proje
 
 - `channel-history.json` is role-isolated history for the current agent to read on demand; it is not a public download address for the channel's source of truth.
 - `runtime/` is a directory for diagnostics and recent output, and must not appear in final replies or business commits.
-- Project code repositories and ordinary local paths are resources authorized to the runtime and are not exposed through `/resources/...`.
+- Arbitrary local paths that are not bound as project code repositories belong to the runtime's local environment and are not exposed through `/resources/...`; bound local repositories (and their valid git worktrees) are exposed read-only via `/resources/<project>/repos/<repo-id>[/<relative-path>]` for Web browsing and side-panel preview.
 - Runtimes, models, global settings, and project settings are system pages, not project content resources.
 
 This distinction keeps "allowing an agent to read a directory" from being misread as "the directory can be accessed publicly through the Web".

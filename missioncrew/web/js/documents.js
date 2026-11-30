@@ -91,7 +91,8 @@ function resolveDocRelativePath(src) {
 }
 
 function openMarkdownDocumentLink(event, path) {
-  if (currentTab === "repos" && typeof openRepoMarkdownLink === "function") {
+  if ((currentTab === "repos" || event?.target?.closest?.("#repo-drawer"))
+      && typeof openRepoMarkdownLink === "function") {
     return openRepoMarkdownLink(event, path);
   }
   event.preventDefault();

@@ -328,13 +328,18 @@ function _highlightMarkupLine(line) {
 }
 
 /** 渲染带行号与语法高亮的代码视图;超过 4000 行时自动退回纯文本加速渲染。 */
-function highlightedCodeLinesHtml(text, language = "", { wrap = false } = {}) {
+function highlightedCodeLinesHtml(text, language = "", { wrap = false, highlightLines = null } = {}) {
   const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
   const useHighlight = Boolean(language) && lines.length <= 4000;
   const state = { inBlockComment: false };
+  const hlStart = Number(highlightLines?.start) || 0;
+  const hlEnd = Number(highlightLines?.end) || hlStart;
   const rows = lines.map((line, index) => {
+    const lineNo = index + 1;
+    const isHl = hlStart > 0 && lineNo >= hlStart && lineNo <= hlEnd;
     const html = useHighlight ? highlightCodeLine(line, language, state) : _hlEsc(line);
-    return `<div class="text-line"><span class="line-no">${index + 1}</span>` +
+    return `<div class="text-line${isHl ? " line-hl" : ""}" data-line="${lineNo}">` +
+      `<span class="line-no">${lineNo}</span>` +
       `<span class="line-text">${html || "&#8203;"}</span></div>`;
   }).join("");
   return `<div class="text-lines repo-code-lines${wrap ? " wrap" : ""}">${rows}</div>`;

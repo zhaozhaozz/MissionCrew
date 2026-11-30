@@ -545,3 +545,167 @@ def test_repo_browser_enclosing_repo_renames_subrepo_worktrees_and_ref_guard(see
         params={"path": "fix.txt", "worktree": str(sub_wt)}).json()
     assert wt_file["content"] == "fixed\n"
 
+
+def test_repo_resource_url_inspect_and_agent_context(seeded, tmp_path):
+    """本地代码仓文件/目录 URL、/inspect 端点与 Agent 提示词/手册引导。"""
+    from missioncrew.collab.manual import render_manual
+    from missioncrew.collab.project_context import render_project_context
+    from missioncrew.collab.documents import library_for
+    from missioncrew.collab.resource_urls import repo_resource_url
+
+    assert repo_resource_url("webshop", "app") == "/resources/webshop/repos/app"
+    assert repo_resource_url("webshop", "app", "src/中文 文件.py", line=12, end_line=20) == (
+        "/resources/webshop/repos/app/src/%E4%B8%AD%E6%96%87%20%E6%96%87%E4%BB%B6.py#L12-L20"
+    )
+    assert repo_resource_url("webshop", "app", "src/a.py", worktree="/tmp/wt-1") == (
+        "/resources/webshop/repos/app/src/a.py?wt=%2Ftmp%2Fwt-1"
+    )
+
+    client = _client(seeded)
+    repo = _init_git_repo(tmp_path / "demo-app", branch="main")
+    _commit_file(repo, "src/main.py", "line1\nline2\nline3\n", "init")
+    added = client.post("/api/projects/webshop/resources", json={"target": str(repo)}).json()
+    rid = added["id"]
+    assert added["resource_url"] == f"/resources/webshop/repos/{rid}"
+
+    # /inspect 一次探测并返回目录或文件预览数据
+    ins_dir = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect?path=src").json()
+    assert ins_dir["kind"] == "dir"
+    assert any(e["name"] == "main.py" for e in ins_dir["tree"]["entries"])
+
+    ins_file = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect?path=src/main.py").json()
+    assert ins_file["kind"] == "file"
+    assert ins_file["file"]["content"] == "line1\nline2\nline3\n"
+
+    # 直接访问 /resources/<project>/repos/... 返回 SPA 入口
+    assert client.get(f"/resources/webshop/repos/{rid}/src/main.py").status_code == 200
+
+    # Agent 公共上下文与手册都引导使用 /resources/<project>/repos/<repo id>/<relative path>
+    project = seeded.get_project("webshop")
+    ctx_text = render_project_context(project, library_for("webshop"), store=seeded)
+    assert f"/resources/webshop/repos/{rid}/<relative path>" in ctx_text
+    assert "#L<start>-L<end>" in ctx_text
+    manual_text = render_manual(project)
+    assert "/repos/<repo id>[/<relative path>]" in manual_text
+
+
+def test_repo_message_links_open_right_drawer_and_all_link_icons_styled():
+    """验证消息里的本地代码仓链接弹出右侧预览栏、修饰键打开完整页、裸链接识别与全类链接图标。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    web_js = repo_root / "missioncrew" / "web" / "js"
+    css = (repo_root / "missioncrew" / "web" / "css" / "app.css").read_text(encoding="utf-8")
+
+    # 各类链接图标 CSS 选择器完整覆盖
+    for needle in (
+        'a[data-resource-link*="/tasks/"]::before',
+        'a[data-resource-link*="/channels/"]::before',
+        'a[data-resource-link*="/documents/"]::before',
+        'a[data-resource-link*="/repos/"]::before',
+        'a[data-resource-link*="/repos/"][data-repo-kind="dir"]::before',
+        'a[data-resource-link*="/dashboards"]::before',
+        'a[data-resource-link*="/guidelines"]::before',
+        'a[data-resource-link*="/skills"]::before',
+        'a[data-resource-link*="/automations"]::before',
+        'a[data-resource-link*="/recycle-bin"]::before',
+        'a[data-resource-link*="/settings"]::before',
+        'a[href^="https://github.com" i]::before',
+        'a[href^="https://" i]::before',
+        'a[href^="mailto:" i]::before',
+        ".repo-drawer",
+        ".text-line.line-hl",
+    ):
+        assert needle in css, f"missing CSS rule: {needle}"
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const calls = [];
+const context = {
+  location: { origin: "http://localhost", pathname: "/resources/webshop/channels/general", search: "", hash: "" },
+  window: { addEventListener() {} },
+  localStorage: { getItem: () => null },
+  history: { pushState: (_, __, url) => calls.push(["push", url]), replaceState() {} },
+  toast: message => calls.push(["toast", message]),
+  esc: value => String(value ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])),
+  overview: { projects: [{ id: "webshop" }] },
+  currentProject: "webshop",
+  currentTab: "chat",
+};
+vm.createContext(context);
+for (const name of ["markdown.js", "router.js", "code-highlight.js"])
+  vm.runInContext(fs.readFileSync(process.argv[1] + "/" + name, "utf8"), context);
+context.applyRoute = async () => calls.push(["route"]);
+context.openRepoPreviewDrawer = res => calls.push(["drawer", res.projectId, res.segments, res.lines, res.query?.wt || ""]);
+
+// 1. Markdown 与裸链接解析(文件 vs 目录、行号、worktree、GitHub、外部网页)
+const md = context.miniMarkdown(
+  "文件 [main.py](/resources/webshop/repos/app/src/main.py?wt=%2Ftmp%2Fwt#L10-L20)，" +
+  "目录 [src](/resources/webshop/repos/app/src)，" +
+  "无扩展名文件 [Makefile](/resources/webshop/repos/app/Makefile)，" +
+  "裸外链 https://github.com/org/repo/issues/5，" +
+  "裸仓链接 /resources/webshop/repos/app/README.md。"
+);
+assert.ok(md.includes('data-repo-kind="file"'));
+assert.ok(md.includes('data-repo-kind="dir"'));
+assert.ok(md.includes('href="https://github.com/org/repo/issues/5"'));
+assert.ok(md.includes('data-resource-link="/resources/webshop/repos/app/README.md"'));
+
+// 纯文本消息(人类发送)同样自动识别链接
+const plain = context.linkifyPlainText("请看 /resources/webshop/repos/app/src/a.py#L3 和 https://example.com/doc。");
+assert.ok(plain.includes('data-resource-link="/resources/webshop/repos/app/src/a.py#L3"'));
+assert.ok(plain.includes('href="https://example.com/doc"') && plain.endsWith("。"));
+
+// 2. 在聊天页点击代码仓链接 -> 弹出右侧预览侧栏(不跳转页面)
+calls.length = 0;
+let prevented = false;
+const ret = context.openMissionCrewResourceLink(
+  { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault: () => { prevented = true; } },
+  "/resources/webshop/repos/app/src/main.py?wt=%2Ftmp%2Fwt#L10-L20"
+);
+assert.strictEqual(ret, false);
+assert.strictEqual(prevented, true);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(calls)), [["drawer", "webshop", ["app", "src", "main.py"], { start: 10, end: 20 }, "/tmp/wt"]]);
+
+// 3. 按住 Ctrl/Cmd 点击交还浏览器新标签打开完整页
+calls.length = 0;
+const modRet = context.openMissionCrewResourceLink(
+  { ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, preventDefault() {} },
+  "/resources/webshop/repos/app/src/main.py"
+);
+assert.strictEqual(modRet, true);
+assert.deepStrictEqual(calls, []);
+
+// 4. 已在正式代码仓页内点击 -> 走路由切换而非弹窗
+calls.length = 0;
+context.currentTab = "repos";
+context.openMissionCrewResourceLink(
+  { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, preventDefault() {} },
+  "/resources/webshop/repos/app/src/main.py#L5"
+);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(calls)), [["push", "/resources/webshop/repos/app/src/main.py#L5"], ["route"]]);
+
+// 5. parsePath 正确解析带路径、worktree 与行号的正式页面地址
+context.location.pathname = "/resources/webshop/repos/app/src/main.py";
+context.location.search = "?wt=%2Ftmp%2Fwt";
+context.location.hash = "#L12-L18";
+const parsed = context.parsePath();
+assert.strictEqual(parsed.tab, "repos");
+assert.strictEqual(parsed.repo, "app");
+assert.strictEqual(parsed.repoPath, "src/main.py");
+assert.strictEqual(parsed.repoWorktree, "/tmp/wt");
+assert.deepStrictEqual(JSON.parse(JSON.stringify(parsed.repoLines)), { start: 12, end: 18 });
+
+// 6. 代码行高亮标记
+const hlHtml = context.highlightedCodeLinesHtml("a\nb\nc\nd", "python", { highlightLines: { start: 2, end: 3 } });
+assert.ok(hlHtml.includes('class="text-line line-hl" data-line="2"'));
+assert.ok(hlHtml.includes('class="text-line line-hl" data-line="3"'));
+assert.ok(hlHtml.includes('class="text-line" data-line="1"'));
+console.log("DRAWER_AND_ICONS_OK");
+"""
+    proc = subprocess.run(["node", "-e", script, str(web_js)], capture_output=True, text=True, check=True)
+    assert "DRAWER_AND_ICONS_OK" in proc.stdout
+
+

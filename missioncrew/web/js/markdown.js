@@ -2,8 +2,48 @@
    所有文档型预览共用安全正文渲染和 YAML front matter 属性表。 */
 const MISSIONCREW_RESOURCE_TYPES = new Set([
   "documents", "channels", "tasks", "dashboards", "guidelines", "skills",
-  "automations", "recycle-bin", "settings",
+  "automations", "recycle-bin", "settings", "repos",
 ]);
+
+const REPO_EXTENSIONLESS_FILES = new Set([
+  "makefile", "gnumakefile", "dockerfile", "license", "licence", "readme",
+  "gemfile", "rakefile", "procfile", "jenkinsfile", "vagrantfile", "brewfile",
+  "authors", "changelog", "contributing", "copying", "notice", "owners",
+  "codeowners", "justfile", "taskfile", "caddyfile", "podfile", "fastfile",
+]);
+
+function parseMarkdownQuery(queryStr) {
+  const out = {};
+  const raw = String(queryStr || "").replace(/^\?/, "");
+  if (!raw) return out;
+  for (const part of raw.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const k = eq >= 0 ? part.slice(0, eq) : part;
+    const v = eq >= 0 ? part.slice(eq + 1) : "";
+    try { out[decodeURIComponent(k.replace(/\+/g, " "))] = decodeURIComponent(v.replace(/\+/g, " ")); }
+    catch (_) { out[k] = v; }
+  }
+  return out;
+}
+
+function parseMarkdownLineAnchor(hashStr) {
+  const match = String(hashStr || "").match(/^#L(\d+)(?:-L?(\d+))?$/i);
+  if (!match) return null;
+  const start = parseInt(match[1], 10);
+  const end = match[2] ? parseInt(match[2], 10) : start;
+  if (!Number.isFinite(start) || start < 1) return null;
+  return { start, end: Number.isFinite(end) && end >= start ? end : start };
+}
+
+function guessRepoResourceKind(segments, trailingSlash, lines) {
+  if (segments.length <= 1 || trailingSlash) return "dir";
+  if (lines) return "file";
+  const last = String(segments[segments.length - 1] || "");
+  if (!last) return "dir";
+  if (last.includes(".") || REPO_EXTENSIONLESS_FILES.has(last.toLowerCase())) return "file";
+  return "dir";
+}
 
 /* 页面地址(地址栏里的 /<项目>/<页面>,如 /acme-shop/proj):没有 /resources 形式的页面
    只有这种地址,人从地址栏复制、旧消息里也有。只按形状识别成站内页面链接,项目是否
@@ -44,7 +84,12 @@ function missionCrewDocumentUrl(projectId, path = "") {
 
 function missionCrewResourceReference(target) {
   const raw = String(target || "").trim();
-  let pathname = raw.split(/[?#]/, 1)[0].replace(/\\/g, "/");
+  const hashIdx = raw.indexOf("#");
+  const hashStr = hashIdx >= 0 ? raw.slice(hashIdx) : "";
+  const withoutHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const queryIdx = withoutHash.indexOf("?");
+  const queryStr = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "";
+  let pathname = (queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash).replace(/\\/g, "/");
   if (/^https?:\/\//i.test(pathname)) {
     try {
       const parsed = new URL(pathname);
@@ -52,6 +97,7 @@ function missionCrewResourceReference(target) {
       pathname = parsed.pathname;
     } catch (_) { return null; }
   }
+  const trailingSlash = pathname.length > 1 && pathname.endsWith("/");
   const rawParts = pathname.replace(/^\/+/, "").split("/");
   const decode = value => {
     try { return decodeURIComponent(value); } catch (_) { return value; }
@@ -61,8 +107,26 @@ function missionCrewResourceReference(target) {
     const type = canonicalMissionCrewResourceType(decode(rawParts[2]));
     const segments = rawParts.slice(3).filter(Boolean).map(decode);
     if (MISSIONCREW_RESOURCE_TYPES.has(type)) {
-      return { projectId, type, segments,
-               url: missionCrewResourceUrl(projectId, type, ...segments) };
+      let url = missionCrewResourceUrl(projectId, type, ...segments);
+      const query = type === "repos" ? parseMarkdownQuery(queryStr) : {};
+      const lines = type === "repos" ? parseMarkdownLineAnchor(hashStr) : null;
+      if (type === "repos") {
+        if (trailingSlash && segments.length > 1) url += "/";
+        const qsParts = [];
+        if (query.wt) qsParts.push(`wt=${encodeURIComponent(query.wt)}`);
+        if (query.mode) qsParts.push(`mode=${encodeURIComponent(query.mode)}`);
+        if (query.git) qsParts.push(`git=${encodeURIComponent(query.git)}`);
+        if (qsParts.length) url += `?${qsParts.join("&")}`;
+        if (lines) url += lines.end > lines.start ? `#L${lines.start}-L${lines.end}` : `#L${lines.start}`;
+      }
+      const ref = { projectId, type, segments, url };
+      if (type === "repos") {
+        ref.query = query;
+        ref.hash = lines ? (lines.end > lines.start ? `#L${lines.start}-L${lines.end}` : `#L${lines.start}`) : "";
+        ref.lines = lines;
+        ref.repoKind = guessRepoResourceKind(segments, trailingSlash, lines);
+      }
+      return ref;
     }
   }
   // 历史消息曾发布平台真实路径。只识别 MissionCrew 自有文档入口，
@@ -117,8 +181,53 @@ function markdownCopyButton({ inline = false, title = "复制" } = {}) {
     ` title="${title}"></button>`;
 }
 
+const MARKDOWN_BARE_URL_RE =
+  /(^|[^\w/.-])((?:https?:\/\/|\/resources\/)[^\s<>'"\uE000\uE001，。；：！？、（）【】《》「」『』]+)/g;
+
+function _replaceBareUrls(value, hold) {
+  return value.replace(MARKDOWN_BARE_URL_RE, (full, prefix, rawUrl) => {
+    const [url, tail] = _trimBareUrlTail(rawUrl);
+    if (!url || url === "http://" || url === "https://") return full;
+    const resource = missionCrewResourceReference(url);
+    if (resource) return prefix + hold(_resourceLinkHtml(resource, esc(url))) + tail;
+    if (/^https?:\/\//i.test(url)) {
+      const page = missionCrewPageReference(url);
+      if (page) {
+        return prefix + hold(`<a href="${esc(page.url)}" data-page-link="${esc(page.url)}" ` +
+          `onclick="return openMissionCrewPageLink(event,this.dataset.pageLink)">${esc(url)}</a>`) + tail;
+      }
+      return prefix + hold(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`) + tail;
+    }
+    return full;
+  });
+}
+
 function markdownInline(source) {
   return markdownInlineWithTokens(source, []);
+}
+
+/* 纯文本消息(如人类发送的聊天消息):保留原样换行与普通字符,只把显式 [文字](URL) 与
+   裸 http(s)://、/resources/... 转成可点击链接,共用同一套图标与点击路由。 */
+function linkifyPlainText(source) {
+  const tokens = [];
+  const hold = html => `\uE000${tokens.push(html) - 1}\uE001`;
+  let value = String(source ?? "");
+  value = value.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, target) => {
+    const href = target.trim();
+    const resource = missionCrewResourceReference(href);
+    if (resource) return hold(_resourceLinkHtml(resource, esc(label)));
+    const page = missionCrewPageReference(href);
+    if (page) {
+      return hold(`<a href="${esc(page.url)}" data-page-link="${esc(page.url)}" ` +
+        `onclick="return openMissionCrewPageLink(event,this.dataset.pageLink)">${esc(label)}</a>`);
+    }
+    if (/^(https?:\/\/|mailto:)/i.test(href)) {
+      return hold(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+    }
+    return full;
+  });
+  value = _replaceBareUrls(value, hold);
+  return esc(value).replace(/\uE000(\d+)\uE001/g, (_, index) => tokens[Number(index)]);
 }
 
 /* CommonMark 反斜杠转义:反斜杠后面的 ASCII 标点按字面输出,且不再参与链接、强调等
@@ -133,8 +242,40 @@ function markdownUnescape(value) {
   return String(value).replace(MARKDOWN_ESCAPED_CHAR, (_, code) => String.fromCharCode(Number(code)));
 }
 
+function _trimBareUrlTail(raw) {
+  let url = raw;
+  let tail = "";
+  while (url.length) {
+    const ch = url[url.length - 1];
+    if (/[.,;:!?。，；：！？、】》」』'"`]/.test(ch)) {
+      tail = ch + tail;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (ch === ")" && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+      tail = ch + tail;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (ch === "]" && (url.match(/\[/g) || []).length < (url.match(/\]/g) || []).length) {
+      tail = ch + tail;
+      url = url.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return [url, tail];
+}
+
+function _resourceLinkHtml(resource, labelHtml) {
+  const kindAttr = resource.type === "repos"
+    ? ` data-repo-kind="${esc(resource.repoKind || "file")}"` : "";
+  return `<a href="${esc(resource.url)}" data-resource-link="${esc(resource.url)}"${kindAttr} ` +
+    `onclick="return openMissionCrewResourceLink(event,this.dataset.resourceLink)">${labelHtml}</a>`;
+}
+
 // 链接标题可以包含代码等行内标记；递归解析时必须复用占位符表。
-function markdownInlineWithTokens(source, tokens) {
+function markdownInlineWithTokens(source, tokens, insideLink = false) {
   const hold = html => `\uE000${tokens.push(html) - 1}\uE001`;
   let value = String(source ?? "");
   value = value.replace(MARKDOWN_CODE_OR_ESCAPE, (_, code, char) => code !== undefined
@@ -150,25 +291,27 @@ function markdownInlineWithTokens(source, tokens) {
       return hold(`<img class="markdown-image" src="${esc(src)}" ` +
         `alt="${esc(markdownUnescape(alt))}" loading="lazy">`);
     });
-  value = value.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
-    (_, label, target) => {
-      const safeLabel = markdownInlineWithTokens(label, tokens);
-      const href = markdownUnescape(target).trim();
-      const resource = missionCrewResourceReference(href);
-      if (resource)
-        return hold(`<a href="${esc(resource.url)}" data-resource-link="${esc(resource.url)}" ` +
-          `onclick="return openMissionCrewResourceLink(event,this.dataset.resourceLink)">${safeLabel}</a>`);
-      const page = missionCrewPageReference(href);
-      if (page)
-        return hold(`<a href="${esc(page.url)}" data-page-link="${esc(page.url)}" ` +
-          `onclick="return openMissionCrewPageLink(event,this.dataset.pageLink)">${safeLabel}</a>`);
-      if (/^(https?:\/\/|mailto:)/i.test(href))
-        return hold(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`);
-      if (href.startsWith("#")) return hold(`<a href="${esc(href)}">${safeLabel}</a>`);
-      if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return hold(safeLabel);
-      return hold(`<a href="#" data-doc-link="${esc(href)}" ` +
-        `onclick="return openMarkdownDocumentLink(event,this.dataset.docLink)">${safeLabel}</a>`);
-    });
+  if (!insideLink) {
+    value = value.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
+      (_, label, target) => {
+        const safeLabel = markdownInlineWithTokens(label, tokens, true);
+        const href = markdownUnescape(target).trim();
+        const resource = missionCrewResourceReference(href);
+        if (resource) return hold(_resourceLinkHtml(resource, safeLabel));
+        const page = missionCrewPageReference(href);
+        if (page)
+          return hold(`<a href="${esc(page.url)}" data-page-link="${esc(page.url)}" ` +
+            `onclick="return openMissionCrewPageLink(event,this.dataset.pageLink)">${safeLabel}</a>`);
+        if (/^(https?:\/\/|mailto:)/i.test(href))
+          return hold(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>`);
+        if (href.startsWith("#")) return hold(`<a href="${esc(href)}">${safeLabel}</a>`);
+        if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return hold(safeLabel);
+        return hold(`<a href="#" data-doc-link="${esc(href)}" ` +
+          `onclick="return openMarkdownDocumentLink(event,this.dataset.docLink)">${safeLabel}</a>`);
+      });
+    // 裸 URL 自动识别:站内 /resources/... 与外部 http(s)://(代码段和显式链接已被占位保护)
+    value = _replaceBareUrls(value, hold);
+  }
   let html = esc(value)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")

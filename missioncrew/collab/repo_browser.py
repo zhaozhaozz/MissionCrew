@@ -1856,6 +1856,35 @@ def get_git_commit_detail(resource_path: str, sha: str, *,
     }
 
 
+def inspect_repo_path(resource_path: str, rel_path: str = "", *,
+                      show_hidden: bool = True,
+                      worktree: str = "",
+                      full: bool = False) -> dict[str, Any]:
+    """探测代码仓内路径是目录还是文件并一次返回对应的预览载荷(供消息侧栏预览)。"""
+    browse_root, active_wt = resolve_browse_root(resource_path, worktree)
+    norm_path = _normalize_rel_path(rel_path, allow_empty=True)
+    target = _safe_resolve_inside(browse_root, norm_path, must_exist=True)
+    if target.is_dir():
+        tree = list_directory_tree(
+            resource_path, norm_path, show_hidden=show_hidden, worktree=worktree)
+        return {
+            "kind": "dir",
+            "browse_root": str(browse_root),
+            "active_worktree": active_wt,
+            "tree": tree,
+        }
+    if target.is_file():
+        file_info = read_repo_file(
+            resource_path, norm_path, worktree=worktree, full=full)
+        return {
+            "kind": "file",
+            "browse_root": str(browse_root),
+            "active_worktree": active_wt,
+            "file": file_info,
+        }
+    raise RepoBrowserError(f"不支持预览该路径类型: {norm_path or '.'}", 400)
+
+
 def get_repo_git_status(resource_path: str, *,
                         git_repo: str = "",
                         worktree: str = "") -> dict[str, Any]:
