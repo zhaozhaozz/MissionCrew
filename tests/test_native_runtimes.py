@@ -303,6 +303,47 @@ def test_codex_resets_delta_flag_for_subsequent_nonstreamed_message(tmp_path):
     assert "".join(text for kind, text in events if kind == "text") == expected
 
 
+def test_codex_emits_structured_json_for_multiline_command_and_tools(tmp_path):
+    """Codex 多行 commandExecution 与工具均以结构化 JSON + call_id 上报，避免按换行拆碎。"""
+    from missioncrew.runtime.codex import _CodexSession
+    events: list[tuple[str, str]] = []
+    cfg = _config(tmp_path, "codex", "CMD", {}, events)
+    session = _CodexSession(
+        backend_id="codex", command=["codex"], workdir=str(tmp_path),
+        session_key="k", persistent=False)
+    session._active_config = cfg
+    multiline_cmd = "/usr/bin/zsh -lc \"set -eu\nif [ -z \\\"$id\\\" ]; then\n  exit 1\nfi\""
+    session._notification("item/started", {
+        "item": {"id": "cmd-9", "type": "commandExecution", "command": multiline_cmd}})
+    session._notification("item/commandExecution/outputDelta", {
+        "itemId": "cmd-9", "delta": "ok\n"})
+    session._notification("item/completed", {
+        "item": {"id": "cmd-9", "type": "commandExecution", "exitCode": 0,
+                 "status": "completed", "aggregatedOutput": "ok\n"}})
+    session._notification("item/started", {
+        "item": {"id": "cmd-10", "type": "commandExecution", "command": "false"}})
+    session._notification("item/completed", {
+        "item": {"id": "cmd-10", "type": "commandExecution", "exitCode": 2,
+                 "status": "failed"}})
+    session._notification("item/started", {
+        "item": {"id": "ws-1", "type": "webSearch", "query": "missioncrew"}})
+    session._notification("item/completed", {
+        "item": {"id": "ws-1", "type": "webSearch", "query": "missioncrew"}})
+
+    tools = [json.loads(text) for kind, text in events if kind == "tool"]
+    assert tools[0] == {"name": "Bash", "input": {"command": multiline_cmd}, "call_id": "cmd-9"}
+    assert tools[1] == {"name": "Bash", "input": {"command": "false"}, "call_id": "cmd-10"}
+    assert tools[2] == {"name": "WebSearch", "input": {"query": "missioncrew"}, "call_id": "ws-1"}
+
+    json_results = []
+    for kind, text in events:
+        if kind == "tool_result" and text.startswith("{"):
+            json_results.append(json.loads(text))
+    assert json_results[0] == {"name": "Bash", "output": "ok\n", "call_id": "cmd-9"}
+    assert json_results[1] == {"name": "Bash", "output": "", "call_id": "cmd-10", "error": "退出码 2"}
+    assert json_results[2] == {"name": "WebSearch", "output": "missioncrew", "call_id": "ws-1"}
+
+
 @pytest.mark.parametrize("adapter,provider_cls", [
     ("claude_code", ClaudeRuntimeProvider),
     ("codex", CodexRuntimeProvider),

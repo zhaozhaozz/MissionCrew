@@ -37,6 +37,8 @@ def test_stream_events_stay_in_memory_until_read_and_merge_per_run(store):
     store.stream_run_event(run_id, "plan", json.dumps({"schema": "plan/v1", "steps": [{"title": "A", "status": "done"}]}))
     store.stream_run_event(run_id, "tool", json.dumps({"name": "read_file", "call_id": "1"}))
     store.stream_run_event(run_id, "tool", json.dumps({"name": "read_file", "call_id": "2"}))
+    store.stream_run_event(run_id, "tool_result", json.dumps({"name": "read_file", "call_id": "1", "output": "a"}))
+    store.stream_run_event(run_id, "tool_result", json.dumps({"name": "read_file", "call_id": "2", "output": "b"}))
     assert _persisted(store, run_id) == []               # 调用线程没有写库
     assert [(e["kind"], e["content"]) for e in store.run_events(run_id)] == [
         ("text", "answer complete"),
@@ -45,6 +47,8 @@ def test_stream_events_stay_in_memory_until_read_and_merge_per_run(store):
         ("plan", '{"schema": "plan/v1", "steps": [{"title": "A", "status": "done"}]}'),
         ("tool", '{"name": "read_file", "call_id": "1"}'),
         ("tool", '{"name": "read_file", "call_id": "2"}'),
+        ("tool_result", '{"name": "read_file", "call_id": "1", "output": "a"}'),
+        ("tool_result", '{"name": "read_file", "call_id": "2", "output": "b"}'),
     ]
     assert store.run_live_output(other) == "elsewhere"
 

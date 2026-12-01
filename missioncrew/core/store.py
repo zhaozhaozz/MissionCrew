@@ -2595,7 +2595,7 @@ class Store:
         stripped = content.strip()
         if kind == "plan" and stripped.startswith(("{", "[")):
             return True
-        if kind == "tool" and stripped.startswith("{") and stripped.endswith("}"):
+        if kind in ("tool", "tool_result") and stripped.startswith("{") and stripped.endswith("}"):
             return True
         return False
 

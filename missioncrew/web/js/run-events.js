@@ -358,12 +358,62 @@ function parsePlainToolLine(line) {
   return { name, arg: rest, inputText: rest };
 }
 
+const ACP_TOOL_STATUS_RE = /^(.+?)\s+(completed|failed|in_progress|pending)$/;
+
+function startsMultilineShellTool(line) {
+  const trimmed = line.trim();
+  return /^(?:Bash|bash|shell|exec)\s+/.test(trimmed)
+    && !/^(?:Bash|bash|shell|exec)\s+[\{\[]/.test(trimmed);
+}
+
+function startsNewToolAfterShell(line) {
+  if (/^\s/.test(line)) return false;
+  if (/^(?:Bash|WebSearch)\s+/.test(line)) return true;
+  const m = line.match(/^([A-Za-z_][\w.:-]*)\s+(\{.*)$/);
+  if (!m) return false;
+  // 排除 JS/TS/shell 语句(如 `import { readFileSync } from ...`),只认真实 JSON 参数载荷
+  const rest = m[2].trim();
+  if (rest.startsWith('{"') || rest === "{}") return true;
+  try { JSON.parse(rest); return true; } catch (_) { return false; }
+}
+
+/* 拆分可能合并在同一条纯文本 tool 事件里的多条工具调用,但保留多行 shell 命令(如
+   Codex 旧格式 "Bash /usr/bin/zsh -lc \"...\\n...\"" )作为单条记录,不把命令体拆碎。 */
+function splitPlainToolRecords(raw) {
+  const lines = String(raw || "").split(/\r?\n/);
+  const records = [];
+  let current = "";
+  let inShellCmd = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (inShellCmd && current) current += "\n";
+      continue;
+    }
+    if (!current) {
+      current = line;
+      inShellCmd = startsMultilineShellTool(line);
+      continue;
+    }
+    if (inShellCmd && !startsNewToolAfterShell(line)) {
+      current += "\n" + line;
+    } else {
+      records.push(current.trim());
+      current = line;
+      inShellCmd = startsMultilineShellTool(line);
+    }
+  }
+  if (current.trim()) records.push(current.trim());
+  return records;
+}
+
 /* 把原始 run_events 按时间配对为 Harness 结构化过程列表(直接替换原 run-card 展示):
    每次工具调用(tool)与对应的返回(tool_result)合并成同一张卡片,
    同时呈现思考、步骤清单、文件变更、后台 Agent、权限交互、用量与调试元信息。 */
-function pairRunTraceItems(events) {
+function pairRunTraceItems(events, runStatus = "") {
   const items = [];
   const pendingByCallId = new Map();
+  const toolsByCallId = new Map();
   const pendingByName = new Map();
   const pendingQueue = [];
   const agentItems = new Map();
@@ -373,7 +423,10 @@ function pairRunTraceItems(events) {
   const enqueueTool = item => {
     items.push(item);
     pendingQueue.push(item);
-    if (item.callId) pendingByCallId.set(item.callId, item);
+    if (item.callId) {
+      pendingByCallId.set(item.callId, item);
+      toolsByCallId.set(item.callId, item);
+    }
     if (item.name) {
       if (!pendingByName.has(item.name)) pendingByName.set(item.name, []);
       pendingByName.get(item.name).push(item);
@@ -432,7 +485,9 @@ function pairRunTraceItems(events) {
         continue;
       }
       const payload = parseStructuredRunEvent(ev);
-      if (payload && typeof payload === "object") {
+      const isToolEnvelope = payload && typeof payload === "object" && !Array.isArray(payload)
+        && ("name" in payload || "input" in payload || "call_id" in payload || "summary" in payload);
+      if (isToolEnvelope) {
         const name = String(payload.name || "tool").trim();
         const callId = payload.call_id ? String(payload.call_id) : "";
         const title = (typeof payload.summary === "string" && payload.summary.trim())
@@ -443,10 +498,10 @@ function pairRunTraceItems(events) {
           inputText, outputText: "", errorText: "", state: "running",
         });
       } else {
-        const lines = String(ev.content || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        lines.forEach((line, idx) => {
+        const records = splitPlainToolRecords(ev.content);
+        records.forEach((line, idx) => {
           // ACP 工具状态更新: "<label> completed|failed" 归并到同标签进行中卡片
-          const acpDone = line.match(/^(.+?)\s+(completed|failed|in_progress|pending)$/);
+          const acpDone = !line.includes("\n") && line.match(ACP_TOOL_STATUS_RE);
           if (acpDone) {
             const [, label, st] = acpDone;
             const existing = pendingByName.get(label)?.[0];
@@ -486,7 +541,9 @@ function pairRunTraceItems(events) {
 
     if (ev.kind === "tool_result") {
       const payload = parseStructuredRunEvent(ev);
-      if (payload && typeof payload === "object") {
+      const isResultEnvelope = payload && typeof payload === "object" && !Array.isArray(payload)
+        && ("call_id" in payload || "output" in payload || "error" in payload || "name" in payload);
+      if (isResultEnvelope) {
         const name = String(payload.name || "").trim();
         const callId = payload.call_id ? String(payload.call_id) : "";
         const hasErr = Boolean(payload.error);
@@ -496,10 +553,10 @@ function pairRunTraceItems(events) {
           : "";
         const outText = typeof payload.output === "string" ? payload.output
           : (payload.output != null ? JSON.stringify(payload.output, null, 2) : "");
-        const target = takePending(callId, name);
+        const target = takePending(callId, name) || (callId ? toolsByCallId.get(callId) : null);
         if (target) {
-          target.outputText = outText;
-          target.errorText = errText;
+          if (outText) target.outputText = outText;
+          if (errText) target.errorText = errText;
           target.state = hasErr ? "error" : "done";
           lastMatchedTool = target;
         } else {
@@ -587,14 +644,26 @@ function pairRunTraceItems(events) {
     if (ev.kind === "status" || ev.kind === "stderr") {
       const raw = String(ev.content || "").trim();
       if (!raw) continue;
-      // Codex 命令结束退出码回填到对应命令卡片
-      const exitMatch = raw.match(/命令结束\s+exit=(\d+)/);
-      if (exitMatch && lastMatchedTool) {
-        if (exitMatch[1] !== "0") {
-          lastMatchedTool.state = "error";
-          if (!lastMatchedTool.errorText) lastMatchedTool.errorText = `退出码 ${exitMatch[1]}`;
+      // Codex 旧格式命令结束退出码回填:先收口待完成的 Bash(无输出命令不发 tool_result),再回填刚配对的命令
+      const exitMatch = raw.match(/命令结束\s+exit=(\S+)(?:\s+status=(\S+))?/);
+      if (exitMatch) {
+        const target = pendingByName.get("Bash")?.length ? takePending("", "Bash") : lastMatchedTool;
+        if (target) {
+          const exitVal = exitMatch[1];
+          const stVal = exitMatch[2] || "";
+          const failed = (exitVal !== "0" && exitVal !== "None")
+            || stVal === "failed" || stVal === "declined" || stVal === "error";
+          if (failed) {
+            target.state = "error";
+            if (!target.errorText) {
+              target.errorText = exitVal !== "None" ? `退出码 ${exitVal}` : `命令${stVal || "失败"}`;
+            }
+          } else {
+            target.state = "done";
+          }
+          lastMatchedTool = target;
+          continue;
         }
-        continue;
       }
       if (raw.includes("等待后台任务")) {
         const line = raw.split(/\r?\n/).filter(Boolean).pop() || raw;
@@ -630,6 +699,11 @@ function pairRunTraceItems(events) {
         type: "meta", key: `meta:${ev.id}`, kind: ev.kind,
         label: meta.label, preview, text: String(ev.content || ""),
       });
+    }
+  }
+  if (runStatus === "done") {
+    for (const item of items) {
+      if (item.type === "tool" && item.state === "running") item.state = "done";
     }
   }
   return items;
@@ -816,7 +890,7 @@ function isStructuredRunEvent(kind, content) {
   if (RUN_EVENT_STRUCTURED_KINDS.has(kind)) return true;
   const trimmed = String(content || "").trim();
   if (kind === "plan" && (trimmed.startsWith("{") || trimmed.startsWith("["))) return true;
-  if (kind === "tool" && trimmed.startsWith("{") && trimmed.endsWith("}")) return true;
+  if ((kind === "tool" || kind === "tool_result") && trimmed.startsWith("{") && trimmed.endsWith("}")) return true;
   return false;
 }
 
@@ -1211,7 +1285,7 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
 function paintRunCardBody(run, card, events, liveUsage = null) {
   card.openTraceItems ||= new Set();
   const body = card.el.querySelector(".rc-events");
-  const items = pairRunTraceItems(events);
+  const items = pairRunTraceItems(events, card.runStatus || run?.status || "");
   const usage = extractLiveUsage(events, liveUsage);
   const usageHtml = usage ? `<div class="rc-usage">${renderLiveUsageBar(usage)}</div>` : "";
   const moreHtml = card.loadingEarlier

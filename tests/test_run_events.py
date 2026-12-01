@@ -980,6 +980,36 @@ assert.strictEqual(plainPaired[0].inputText, "pytest -q");
 assert.strictEqual(plainPaired[0].outputText, "1 failed");
 assert.strictEqual(plainPaired[0].state, "error");
 
+// 3b. Codex 历史多行命令(含 heredoc / import { ... } / if / fi)合并成单条 Bash,
+//     无输出命令按"命令结束 exit=0"收口,JSON 原文 stdout 不误判为空结构化信封
+const codexLegacy = context.pairRunTraceItems([
+  { id: 20, kind: "tool", content: 'Bash /usr/bin/zsh -lc "node - <<\'EOF\'\nimport { readFileSync } from \'node:fs\';\nif [ -z \\"$id\\" ]; then\n  exit 1\nfi\nEOF"\n' },
+  { id: 21, kind: "tool_result", content: '{"assistant_egress":true,"ok":1}\n' },
+  { id: 22, kind: "status", content: "命令结束 exit=0 status=completed\n" },
+  { id: 23, kind: "tool", content: 'Bash /usr/bin/zsh -lc "echo silent\nls"\n' },
+  { id: 24, kind: "status", content: "命令结束 exit=0 status=completed\n" },
+], "running");
+assert.strictEqual(codexLegacy.length, 2);
+assert.strictEqual(codexLegacy[0].name, "Bash");
+assert.ok(codexLegacy[0].inputText.includes("import { readFileSync }") && codexLegacy[0].inputText.includes("EOF\""));
+assert.strictEqual(codexLegacy[0].outputText, '{"assistant_egress":true,"ok":1}');
+assert.strictEqual(codexLegacy[0].state, "done");
+assert.strictEqual(codexLegacy[1].name, "Bash");
+assert.strictEqual(codexLegacy[1].state, "done");
+
+// 3c. Codex 新结构化 JSON 工具 + 流式 outputDelta + item/completed 合并到同一卡片,无孤儿
+const codexStructured = context.pairRunTraceItems([
+  { id: 30, kind: "tool", content: JSON.stringify({ name: "Bash", call_id: "c1", input: { command: "echo 1\necho 2" } }) },
+  { id: 31, kind: "tool_result", content: "1\n" },
+  { id: 32, kind: "tool_result", content: "2\n" },
+  { id: 33, kind: "tool_result", content: JSON.stringify({ name: "Bash", call_id: "c1", output: "", error: "退出码 1" }) },
+], "running");
+assert.strictEqual(codexStructured.length, 1);
+assert.strictEqual(codexStructured[0].inputText, "echo 1\necho 2");
+assert.strictEqual(codexStructured[0].outputText, "1\n2");
+assert.strictEqual(codexStructured[0].errorText, "退出码 1");
+assert.strictEqual(codexStructured[0].state, "error");
+
 // 4. 运行结束 -> 移除动态气泡
 card.runStatus = "done";
 context.syncRunLiveOutput({ ...run, status: "done" }, card, pane, evs2, "done", plan2, usage2);

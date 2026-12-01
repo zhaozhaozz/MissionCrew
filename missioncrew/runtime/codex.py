@@ -490,22 +490,67 @@ class _CodexSession:
                 self._saw_text_delta = False
                 self._message_item_id = ""
         elif item_type == "commandExecution":
+            call_id = str(item.get("id") or "")
             if completed:
-                safe_emit(emit, "status", f"命令结束 exit={item.get('exitCode')} status={item.get('status')}\n")
+                exit_code = item.get("exitCode")
+                status = str(item.get("status") or "")
+                output = str(item.get("aggregatedOutput") or item.get("output") or "")
+                failed = (exit_code not in (None, 0)
+                          or status in ("failed", "declined", "error"))
+                payload = {
+                    "name": "Bash",
+                    "output": output[:4000],
+                    **({"call_id": call_id} if call_id else {}),
+                }
+                if failed:
+                    payload["error"] = (
+                        f"退出码 {exit_code}" if exit_code not in (None, 0)
+                        else f"命令{status or '失败'}"
+                    )
+                emit_json(emit, "tool_result", payload)
             else:
-                safe_emit(emit, "tool", f"Bash {item.get('command', '')}\n")
+                emit_json(emit, "tool", {
+                    "name": "Bash",
+                    "input": {"command": str(item.get("command") or "")},
+                    **({"call_id": call_id} if call_id else {}),
+                })
         elif item_type == "fileChange":
             paths = [str(change.get("path") or change.get("filePath") or "")
                      for change in item.get("changes") or [] if isinstance(change, dict)]
             safe_emit(emit, "file_change",
                       f"{'完成' if completed else '修改'}文件: {', '.join(filter(None, paths))}\n")
         elif item_type in ("mcpToolCall", "dynamicToolCall", "collabAgentToolCall"):
-            name = item.get("tool") or item_type
-            detail = item.get("result") if completed else item.get("arguments")
-            safe_emit(emit, "tool_result" if completed else "tool",
-                      f"{name} {json.dumps(detail, ensure_ascii=False, default=str)[:800]}\n")
+            call_id = str(item.get("id") or "")
+            name = str(item.get("tool") or item_type)
+            if completed:
+                err = item.get("error")
+                payload = {
+                    "name": name,
+                    "output": item.get("result") if item.get("result") is not None else "",
+                    **({"call_id": call_id} if call_id else {}),
+                    **({"error": err} if err else {}),
+                }
+                emit_json(emit, "tool_result", payload)
+            else:
+                emit_json(emit, "tool", {
+                    "name": name,
+                    "input": item.get("arguments") if item.get("arguments") is not None else {},
+                    **({"call_id": call_id} if call_id else {}),
+                })
         elif item_type == "webSearch":
-            safe_emit(emit, "tool", f"WebSearch {item.get('query', '')}\n")
+            call_id = str(item.get("id") or "")
+            if completed:
+                emit_json(emit, "tool_result", {
+                    "name": "WebSearch",
+                    "output": str(item.get("query") or ""),
+                    **({"call_id": call_id} if call_id else {}),
+                })
+            else:
+                emit_json(emit, "tool", {
+                    "name": "WebSearch",
+                    "input": {"query": str(item.get("query") or "")},
+                    **({"call_id": call_id} if call_id else {}),
+                })
         elif item_type == "plan" and completed:
             safe_emit(emit, "plan", str(item.get("text") or ""))
 
