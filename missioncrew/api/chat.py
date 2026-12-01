@@ -257,10 +257,11 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
 
     @app.get("/api/chat/runs/{run_id}/events")
     def run_events(run_id: int):
-        # live_output / live_plan 不受最近 N 行事件窗口限制,供实时输出气泡使用
+        # live_output / live_plan / live_usage 不受最近 N 行事件窗口限制,供实时动态气泡使用
         return {"events": store.run_events(run_id),
                 "live_output": store.run_live_output(run_id),
-                "live_plan": store.run_live_plan(run_id)}
+                "live_plan": store.run_live_plan(run_id),
+                "live_usage": store.run_live_usage(run_id)}
 
     @app.post("/api/chat/runs/{run_id}/interactions/{request_id}")
     def respond_runtime_interaction(run_id: int, request_id: str,

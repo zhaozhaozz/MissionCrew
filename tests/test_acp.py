@@ -1155,7 +1155,11 @@ def test_trae_turn_emits_unified_usage_event(tmp_path):
     result = _adapter("trae", "trae").run(_effort_cfg(tmp_path, backend, "", events))
 
     assert result.success, result.summary
-    [usage] = _usage_events(events)
+    usages = _usage_events(events)
+    assert len(usages) >= 1
+    # 回合进行中的 usage_update 也会实时发一条带上下文占用的 usage/v1
+    assert any((u.get("context_used"), u.get("context_window")) == (13564, 190000) for u in usages)
+    usage = usages[-1]
     assert usage["schema"] == "usage/v1"
     assert usage["turn"] == {"input": 27082, "cache_read": 13504, "cache_write": 0,
                              "output": 35, "reasoning": 0, "total": 27117}

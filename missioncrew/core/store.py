@@ -2772,6 +2772,21 @@ class Store:
             return self._normalize_stored_plan(str(legacy[0]["content"]))
         return None
 
+    def run_live_usage(self, run_id: int) -> Optional[dict]:
+        """返回本轮运行最新的 usage/v1 快照(上下文窗口/占用/Token 用量),不受窗口限制。"""
+        self._flush_run_events()
+        rows = self._query(
+            "SELECT content FROM run_events WHERE run_id=? AND kind='usage' "
+            "ORDER BY id DESC LIMIT 5", (run_id,))
+        for row in rows:
+            try:
+                parsed = json.loads(str(row["content"]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("schema") == "usage/v1":
+                return parsed
+        return None
+
     def rewrite_run_events(self, run_id: int, transform: Callable[[str], str],
                            kinds: set[str]) -> int:
         """在最终发布前改写已合并的文本事件，覆盖跨 chunk 的敏感路径。"""

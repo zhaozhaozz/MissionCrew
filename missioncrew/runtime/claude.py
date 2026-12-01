@@ -47,9 +47,23 @@ _RESULT_USAGE_KEYS = ("usage", "total_cost_usd", "duration_ms", "duration_api_ms
                       "num_turns", "modelUsage")
 
 
-def _result_usage(result: dict) -> dict:
+def _model_context_window(model_usage: object) -> Optional[float]:
+    if not isinstance(model_usage, dict):
+        return None
+    windows = [
+        entry["contextWindow"] for entry in model_usage.values()
+        if isinstance(entry, dict) and isinstance(entry.get("contextWindow"), (int, float))
+        and entry["contextWindow"] > 0
+    ]
+    return max(windows) if windows else None
+
+
+def _result_usage(result: dict, *, context_used: object = None,
+                  context_window: object = None) -> dict:
     raw = {key: result[key] for key in _RESULT_USAGE_KEYS if key in result}
+    win = _model_context_window(result.get("modelUsage")) or context_window
     return build_usage(raw, turn=usage_section(result.get("usage"), _RESULT_USAGE_FIELDS),
+                       context_window=win, context_used=context_used,
                        cost_usd=result.get("total_cost_usd"),
                        duration_ms=result.get("duration_ms"))
 
@@ -286,6 +300,8 @@ class _ClaudeSession:
         self._last_config: Optional[ExecutionConfig] = None
         # Claude 的后台 Agent 会跨越一次或多次顶层 result。task lifecycle
         # 消息是权威状态；tool id 只用于兼容尚未发送 task_started 的旧版本。
+        self._context_window: Optional[float] = None
+        self._last_context_used: Optional[float] = None
         self._native_agents: dict[str, dict] = {}
         self._pending_native_agents: set[str] = set()
         self._agent_tool_calls: dict[str, dict] = {}
@@ -900,6 +916,20 @@ class _ClaudeSession:
                     detail = json.dumps(block.get("input") or {}, ensure_ascii=False)
                     safe_emit(emit, "tool",
                               f"{block.get('name', '?')} {detail[:800]}\n")
+            msg_usage = (message.get("message") or {}).get("usage")
+            if isinstance(msg_usage, dict) and msg_usage:
+                step_turn = usage_section(msg_usage, _RESULT_USAGE_FIELDS)
+                ctx_used = ((step_turn.get("input") or 0)
+                            + (step_turn.get("cache_read") or 0)
+                            + (step_turn.get("cache_write") or 0))
+                if ctx_used > 0:
+                    self._last_context_used = ctx_used
+                live_usage = build_usage(
+                    {"usage": msg_usage}, turn=step_turn,
+                    context_window=self._context_window,
+                    context_used=self._last_context_used)
+                if live_usage:
+                    emit_json(emit, "usage", live_usage)
             # 一条 assistant 消息结束(流式与整块两条路径都会收到该事件):
             # 补换行,后续消息不与它拼在同一行
             self._finish_output_line(sink)
@@ -1006,7 +1036,12 @@ class _ClaudeSession:
             if self._is_replayed_result(message):
                 return
             self._result = message
-            usage = _result_usage(message)
+            detected_window = _model_context_window(message.get("modelUsage"))
+            if detected_window:
+                self._context_window = detected_window
+            usage = _result_usage(
+                message, context_used=self._last_context_used,
+                context_window=self._context_window)
             if usage:
                 emit_json(self._emit(), "usage", usage)
             success = (not bool(message.get("is_error"))

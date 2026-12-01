@@ -349,4 +349,13 @@ def test_update_steps_and_tool_progress_emitted_as_plan_and_summary(runtime):
     assert all(t.get("name") != "update_steps" for t in tools)
     read_tool = next(t for t in tools if t.get("name") == "read_file")
     assert read_tool["summary"] == "读取文件：src/main.py"
+    assert read_tool["call_id"] == "11"
+    results = [json.loads(text) for kind, text in events if kind == "tool_result"]
+    read_res = next(r for r in results if r.get("call_id") == "11")
+    assert read_res["output"] == "10 lines"
+    # step_update 完成时也会实时发出带 context_used 的 usage/v1
+    usages = [json.loads(text) for kind, text in events if kind == "usage"]
+    assert len(usages) == 2
+    assert usages[0]["context_used"] == 15
+    assert usages[-1]["context_used"] == 15
     assert any(kind == "status" and "等待后台任务完成（2 个后台任务）" in text for kind, text in events)

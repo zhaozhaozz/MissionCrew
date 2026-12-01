@@ -36,9 +36,15 @@ _USAGE_FIELDS = {"input": "input", "cache_read": "cacheRead", "cache_write": "ca
                  "output": "output", "total": "totalTokens"}
 
 
-def _usage_payload(usage: dict) -> dict:
+def _usage_payload(usage: dict, *, context_window: object = None) -> dict:
     cost = usage.get("cost")
-    return build_usage(usage, turn=usage_section(usage, _USAGE_FIELDS),
+    turn = usage_section(usage, _USAGE_FIELDS)
+    ctx_used = ((turn.get("input") or 0)
+                + (turn.get("cache_read") or 0)
+                + (turn.get("cache_write") or 0))
+    return build_usage(usage, turn=turn,
+                       context_window=context_window,
+                       context_used=ctx_used if ctx_used > 0 else None,
                        cost_usd=cost.get("total") if isinstance(cost, dict) else cost)
 
 # models.json 支持的 API 协议(与 pi 的 KnownApi 对齐,只放平台明确要
@@ -271,6 +277,8 @@ class _PiSession:
         self._turn_error = ""
         self._stop_reason = ""
         self._last_usage: dict = {}
+        self._emitted_usage = False
+        self._context_window: Optional[float] = None
         self._finish_timer: Optional[threading.Timer] = None
         self._restarting_client = False
         self.created_at = time.time()
@@ -345,9 +353,17 @@ class _PiSession:
         self.client.connect()
         state = self.client.request("get_state", timeout=30)
         self._remember_session_file(state)
+        self._remember_context_window(state)
         safe_emit(config.emit, "status",
                   f"pi 会话已{'恢复' if resume_file else '启动'}"
                   f" model={self._state_model(state)}\n")
+
+    def _remember_context_window(self, state: dict) -> None:
+        model = state.get("model") if isinstance(state, dict) else None
+        if isinstance(model, dict):
+            win = model.get("contextWindow")
+            if isinstance(win, (int, float)) and win > 0:
+                self._context_window = win
 
     @staticmethod
     def _state_model(state: dict) -> str:
@@ -373,10 +389,13 @@ class _PiSession:
         model = config.backend.model
         if model and "/" in model:
             state = self.client.request("get_state", timeout=15)
+            self._remember_context_window(state)
             if self._state_model(state) != model:
                 provider, _, model_id = model.partition("/")
                 self.client.request("set_model", {
                     "provider": provider, "modelId": model_id}, timeout=15)
+                updated = self.client.request("get_state", timeout=15)
+                self._remember_context_window(updated)
         if config.effort:
             try:
                 self.client.request("set_thinking_level",
@@ -412,6 +431,7 @@ class _PiSession:
                 self._turn_error = ""
                 self._stop_reason = ""
                 self._last_usage = {}
+                self._emitted_usage = False
                 self._cancel_finish_timer()
             try:
                 self._ensure_client(config)
@@ -441,7 +461,8 @@ class _PiSession:
                     adapters._save_session(
                         config, self.session_file, injection_mode,
                         adapters._turn_bytes(prompt, output))
-                usage = _usage_payload(self._last_usage) if self._last_usage else {}
+                usage = (_usage_payload(self._last_usage, context_window=self._context_window)
+                         if self._last_usage and not self._emitted_usage else {})
                 if usage:
                     emit_json(config.emit, "usage", usage)
                 # 成功但零输出时 summary 保持为空:交给聊天层的"无输出"
@@ -516,8 +537,12 @@ class _PiSession:
                 self._stop_reason = stop_reason
             self._turn_error = error_message
             usage = message.get("usage")
+            live_usage: dict = {}
             if isinstance(usage, dict):
                 self._last_usage = usage
+                live_usage = _usage_payload(usage, context_window=self._context_window)
+                if live_usage:
+                    self._emitted_usage = True
             if not self._saw_text_delta:
                 # 无流式 delta(部分 API 一次性返回):从消息内容兜底取正文。
                 text = "\n".join(
@@ -526,6 +551,8 @@ class _PiSession:
                     if isinstance(item, dict) and item.get("type") == "text")
                 if text.strip():
                     fallback_text = text
+        if live_usage:
+            emit_json(emit, "usage", live_usage)
         if fallback_text:
             self._append_output_text(emit, fallback_text)
         # 一条 assistant 消息结束:空白消息丢弃,有内容才在下一条前插横线

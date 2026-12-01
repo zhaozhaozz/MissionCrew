@@ -280,69 +280,453 @@ function extractLivePlan(events, livePlan) {
   return null;
 }
 
-function summarizeToolEvent(event) {
-  const payload = parseStructuredRunEvent(event);
-  if (payload && typeof payload === "object") {
-    if (typeof payload.summary === "string" && payload.summary.trim()) return payload.summary.trim();
-    const name = String(payload.name || "").trim();
-    if (name) return `调用工具：${name}`;
-  }
-  const line = String(event.content || "").trim().split(/\r?\n/, 1)[0].trim();
-  if (!line) return "";
-  return line.length > 96 ? line.slice(0, 95) + "…" : line;
-}
-
-function extractLiveActivity(events) {
-  // 1. 仍在运行的后台 Agent / 后台任务优先提示
-  const agentStates = new Map();
-  for (const ev of events) {
-    if (ev.kind !== "backend_agent") continue;
-    const payload = parseStructuredRunEvent(ev);
-    if (!payload) continue;
-    const key = payload.task_id || payload.tool_use_id || payload.description || String(ev.id);
-    agentStates.set(key, payload);
-  }
-  const activeAgents = [...agentStates.values()]
-    .filter(p => ["running", "progress", "waiting"].includes(p.status || "running"));
-  if (activeAgents.length) {
-    const latest = activeAgents[activeAgents.length - 1];
-    const desc = latest.description || latest.agent_type || "后台任务";
-    return { kind: "agent", label: "后台任务", text: desc };
-  }
-  // 2. 末尾的实时活动:尚未返回的 tool、等待后台任务提示、或正在输出的 thinking
+function extractLiveUsage(events, liveUsage) {
+  if (isUsagePayload(liveUsage)) return liveUsage;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
-    if (ev.kind === "usage" || ev.kind === "input" || ev.kind === "command"
-        || ev.kind === "plan" || ev.kind === "text") continue;
-    if (ev.kind === "tool_result") return null;   // 最近的工具已结束,不再显示旧工具名
-    if (ev.kind === "tool") {
-      if (parsePlanPayload(ev.content)) continue; // update_steps 已由 .live-plan 展示
-      const text = summarizeToolEvent(ev);
-      return text ? { kind: "tool", label: "正在执行", text } : null;
+    if (ev.kind !== "usage") continue;
+    const payload = parseStructuredRunEvent(ev);
+    if (isUsagePayload(payload)) return payload;
+  }
+  return null;
+}
+
+function clipTraceText(text, maxLen = 6000) {
+  const raw = String(text ?? "");
+  if (raw.length <= maxLen) return raw;
+  return `${raw.slice(0, maxLen)}\n…（共 ${raw.length.toLocaleString()} 字符，已折叠尾部）`;
+}
+
+function firstLineClip(text, maxLen = 76) {
+  const line = String(text ?? "").trim().split(/\r?\n/, 1)[0].trim();
+  if (!line) return "";
+  return line.length <= maxLen ? line : line.slice(0, maxLen - 1) + "…";
+}
+
+function shortPathTail(value) {
+  const raw = String(value || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!raw) return "";
+  const parts = raw.split("/").filter(Boolean);
+  return parts.length > 2 ? parts.slice(-2).join("/") : raw;
+}
+
+function formatToolInputText(input) {
+  if (input === null || input === undefined) return "";
+  if (typeof input === "string") return input.trim();
+  if (typeof input === "object") {
+    const keys = Object.keys(input);
+    if (!keys.length) return "";
+    // 只有单个命令行/正文字符串参数时直接展示原文,比转义 JSON 清晰得多
+    if (keys.length === 1 && typeof input[keys[0]] === "string"
+        && ["command", "cmd", "CommandLine"].includes(keys[0])) {
+      return input[keys[0]].trim();
     }
+    return JSON.stringify(input, null, 2);
+  }
+  return String(input);
+}
+
+function inferToolTitle(name, input) {
+  const cleanName = String(name || "tool").trim();
+  if (input && typeof input === "object") {
+    const cmd = input.command || input.cmd || input.CommandLine;
+    if (typeof cmd === "string" && cmd.trim()) return `${cleanName} · ${firstLineClip(cmd, 68)}`;
+    const path = input.file_path || input.path || input.Path || input.TargetFile || input.AbsolutePath;
+    if (typeof path === "string" && path.trim()) return `${cleanName} · ${shortPathTail(path)}`;
+    const q = input.query || input.Query || input.pattern || input.Pattern || input.url || input.Url || input.description || input.Description;
+    if (typeof q === "string" && q.trim()) return `${cleanName} · ${firstLineClip(q, 64)}`;
+  } else if (typeof input === "string" && input.trim()) {
+    return `${cleanName} · ${firstLineClip(input, 68)}`;
+  }
+  return cleanName;
+}
+
+function parsePlainToolLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const sp = trimmed.search(/\s/);
+  if (sp < 0) return { name: trimmed, arg: null, inputText: "" };
+  const name = trimmed.slice(0, sp);
+  const rest = trimmed.slice(sp + 1).trim();
+  if (rest.startsWith("{") || rest.startsWith("[")) {
+    try {
+      const obj = JSON.parse(rest);
+      return { name, arg: obj, inputText: formatToolInputText(obj) };
+    } catch (_) { /* 截断的 JSON 原样展示 */ }
+  }
+  return { name, arg: rest, inputText: rest };
+}
+
+/* 把扁平过程事件流按时间配对为结构化时间线:
+   每次工具调用(tool)与对应的返回(tool_result)合并成同一张卡片,
+   同时归并 thinking / file_change / backend_agent / 后台等待状态。 */
+function pairRunTraceItems(events) {
+  const items = [];
+  const pendingByCallId = new Map();
+  const pendingByName = new Map();
+  const pendingQueue = [];
+  const agentItems = new Map();
+  let lastMatchedTool = null;
+
+  const enqueueTool = item => {
+    items.push(item);
+    pendingQueue.push(item);
+    if (item.callId) pendingByCallId.set(item.callId, item);
+    if (item.name) {
+      if (!pendingByName.has(item.name)) pendingByName.set(item.name, []);
+      pendingByName.get(item.name).push(item);
+    }
+  };
+
+  const removeFromPending = item => {
+    if (!item) return;
+    if (item.callId && pendingByCallId.get(item.callId) === item) pendingByCallId.delete(item.callId);
+    const qi = pendingQueue.indexOf(item);
+    if (qi >= 0) pendingQueue.splice(qi, 1);
+    if (item.name && pendingByName.has(item.name)) {
+      const list = pendingByName.get(item.name);
+      const ni = list.indexOf(item);
+      if (ni >= 0) list.splice(ni, 1);
+    }
+  };
+
+  const takePending = (callId, name) => {
+    let target = callId ? pendingByCallId.get(callId) : null;
+    if (!target && name && pendingByName.get(name)?.length) {
+      target = pendingByName.get(name)[0];
+    }
+    if (!target && pendingQueue.length) {
+      target = pendingQueue[0];
+    }
+    if (target) removeFromPending(target);
+    return target || null;
+  };
+
+  for (const ev of events) {
+    if (ev.kind === "thinking") {
+      const raw = String(ev.content || "").trim();
+      if (!raw) continue;
+      const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const preview = firstLineClip((lines[lines.length - 1] || raw).replace(/^#+\s*|\*\*/g, ""), 82);
+      items.push({ type: "thinking", key: `think:${ev.id}`, preview, text: raw });
+      continue;
+    }
+
+    if (ev.kind === "tool") {
+      if (parsePlanPayload(ev.content)) continue;   // update_steps 由 .live-plan 独立展示
+      const payload = parseStructuredRunEvent(ev);
+      if (payload && typeof payload === "object") {
+        const name = String(payload.name || "tool").trim();
+        const callId = payload.call_id ? String(payload.call_id) : "";
+        const title = (typeof payload.summary === "string" && payload.summary.trim())
+          ? payload.summary.trim() : inferToolTitle(name, payload.input);
+        const inputText = formatToolInputText(payload.input);
+        enqueueTool({
+          type: "tool", key: `tool:${callId || ev.id}`, callId, name, title,
+          inputText, outputText: "", errorText: "", state: "running",
+        });
+      } else {
+        const lines = String(ev.content || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        lines.forEach((line, idx) => {
+          // ACP 工具状态更新: "<label> completed|failed" 归并到同标签进行中卡片
+          const acpDone = line.match(/^(.+?)\s+(completed|failed|in_progress|pending)$/);
+          if (acpDone) {
+            const [, label, st] = acpDone;
+            const existing = pendingByName.get(label)?.[0];
+            if (existing) {
+              if (st === "completed" || st === "failed") {
+                existing.state = st === "failed" ? "error" : "done";
+                removeFromPending(existing);
+                lastMatchedTool = existing;
+              }
+              return;
+            }
+            if (st === "completed" || st === "failed") {
+              items.push({
+                type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: label, title: label,
+                inputText: "", outputText: "", errorText: st === "failed" ? "执行失败" : "",
+                state: st === "failed" ? "error" : "done",
+              });
+              return;
+            }
+            enqueueTool({
+              type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: label, title: label,
+              inputText: "", outputText: "", errorText: "", state: "running",
+            });
+            return;
+          }
+          const parsed = parsePlainToolLine(line);
+          if (!parsed) return;
+          enqueueTool({
+            type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: parsed.name,
+            title: inferToolTitle(parsed.name, parsed.arg),
+            inputText: parsed.inputText, outputText: "", errorText: "", state: "running",
+          });
+        });
+      }
+      continue;
+    }
+
+    if (ev.kind === "tool_result") {
+      const payload = parseStructuredRunEvent(ev);
+      if (payload && typeof payload === "object") {
+        const name = String(payload.name || "").trim();
+        const callId = payload.call_id ? String(payload.call_id) : "";
+        const hasErr = Boolean(payload.error);
+        const errText = hasErr
+          ? (typeof payload.error === "string" ? payload.error
+            : payload.error.message || JSON.stringify(payload.error, null, 2))
+          : "";
+        const outText = typeof payload.output === "string" ? payload.output
+          : (payload.output != null ? JSON.stringify(payload.output, null, 2) : "");
+        const target = takePending(callId, name);
+        if (target) {
+          target.outputText = outText;
+          target.errorText = errText;
+          target.state = hasErr ? "error" : "done";
+          lastMatchedTool = target;
+        } else {
+          const orphan = {
+            type: "tool", key: `tr:${callId || ev.id}`, callId, name: name || "tool",
+            title: name ? `工具结果 · ${name}` : "工具结果",
+            inputText: "", outputText: outText, errorText: errText,
+            state: hasErr ? "error" : "done",
+          };
+          items.push(orphan);
+          lastMatchedTool = orphan;
+        }
+      } else {
+        const raw = String(ev.content || "").trim();
+        if (!raw) continue;
+        const isErr = raw.startsWith("✗ ");
+        const cleanOut = isErr ? raw.slice(2) : raw;
+        const target = takePending("", "");
+        if (target) {
+          target.outputText = target.outputText ? `${target.outputText}\n${cleanOut}` : cleanOut;
+          if (isErr) target.errorText = cleanOut;
+          target.state = isErr ? "error" : "done";
+          lastMatchedTool = target;
+        } else if (lastMatchedTool) {
+          // 连续流式输出增量(如 Codex commandExecution outputDelta)拼到上一条命令结果
+          lastMatchedTool.outputText = lastMatchedTool.outputText
+            ? `${lastMatchedTool.outputText}\n${cleanOut}` : cleanOut;
+          if (isErr) { lastMatchedTool.errorText = cleanOut; lastMatchedTool.state = "error"; }
+        } else {
+          items.push({
+            type: "tool", key: `tr:${ev.id}`, callId: "", name: "tool", title: "工具输出",
+            inputText: "", outputText: cleanOut, errorText: isErr ? cleanOut : "",
+            state: isErr ? "error" : "done",
+          });
+        }
+      }
+      continue;
+    }
+
+    if (ev.kind === "file_change") {
+      const raw = String(ev.content || "").trim();
+      if (!raw) continue;
+      items.push({ type: "file", key: `file:${ev.id}`, title: firstLineClip(raw, 76), text: raw });
+      continue;
+    }
+
+    if (ev.kind === "backend_agent") {
+      const payload = parseStructuredRunEvent(ev);
+      if (!payload) continue;
+      const key = `agent:${payload.task_id || payload.tool_use_id || payload.description || ev.id}`;
+      const existing = agentItems.get(key);
+      if (existing) {
+        existing.payload = payload;
+      } else {
+        const node = { type: "agent", key, payload };
+        agentItems.set(key, node);
+        items.push(node);
+      }
+      continue;
+    }
+
     if (ev.kind === "status" || ev.kind === "stderr") {
       const raw = String(ev.content || "").trim();
       if (!raw) continue;
+      // Codex 命令结束退出码回填到对应命令卡片
+      const exitMatch = raw.match(/命令结束\s+exit=(\d+)/);
+      if (exitMatch && lastMatchedTool) {
+        if (exitMatch[1] !== "0") {
+          lastMatchedTool.state = "error";
+          if (!lastMatchedTool.errorText) lastMatchedTool.errorText = `退出码 ${exitMatch[1]}`;
+        }
+        continue;
+      }
       if (raw.includes("等待后台任务")) {
         const line = raw.split(/\r?\n/).filter(Boolean).pop() || raw;
-        return { kind: "wait", label: "等待中", text: line };
+        const prev = items[items.length - 1];
+        if (prev?.type === "status" && prev.text === line) continue;
+        items.push({ type: "status", key: `st:${ev.id}`, tone: "wait", label: "等待中", text: line });
+        continue;
       }
       const bgMatch = raw.match(/waiting\b.*?\bfor\s+(\d+)\s+background task/i);
       if (bgMatch) {
-        return { kind: "wait", label: "等待中", text: `等待后台任务完成（${bgMatch[1]} 个后台任务）` };
+        const line = `等待后台任务完成（${bgMatch[1]} 个后台任务）`;
+        const prev = items[items.length - 1];
+        if (prev?.type === "status" && prev.text === line) continue;
+        items.push({ type: "status", key: `st:${ev.id}`, tone: "wait", label: "等待中", text: line });
       }
-      return null;
     }
-    if (ev.kind === "thinking") {
-      const lines = String(ev.content || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      const last = (lines[lines.length - 1] || "").replace(/^#+\s*|\*\*/g, "").trim();
-      if (!last) return null;
-      return { kind: "thinking", label: "思考中",
-               text: last.length > 96 ? last.slice(0, 95) + "…" : last };
-    }
-    return null;
   }
-  return null;
+  return items;
+}
+
+function renderLiveUsageBar(usage) {
+  if (!isUsagePayload(usage)) return "";
+  const turn = usage.turn || {};
+  const section = Object.keys(turn).length ? turn : (usage.total || {});
+  const contextWindow = usageNumber(usage.context_window);
+  const used = usageNumber(usage.context_used)
+    || (contextWindow > 0
+      ? (usageNumber(turn.total) || ((usageNumber(turn.input) || 0) + (usageNumber(turn.output) || 0)))
+      : NaN);
+
+  const parts = [];
+  if (contextWindow > 0 && used > 0) {
+    const percent = Math.min(100, Math.round(used / contextWindow * 100));
+    const tone = percent >= 90 ? "critical" : percent >= 70 ? "warning" : "healthy";
+    parts.push(
+      `<span class="lu-ctx" title="当前上下文占用 ${esc(Math.round(used).toLocaleString())} / ${esc(Math.round(contextWindow).toLocaleString())} tokens">` +
+      `<span class="lu-k">上下文</span>` +
+      `<span class="lu-track ${tone}" role="progressbar" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100">` +
+      `<i style="width:${percent}%"></i></span>` +
+      `<b>${esc(fmtTokenCount(used))} / ${esc(fmtTokenCount(contextWindow))}</b>` +
+      `<span class="lu-pct">${percent}%</span></span>`
+    );
+  } else if (used > 0) {
+    parts.push(
+      `<span class="lu-ctx" title="当前请求上下文占用 ${esc(Math.round(used).toLocaleString())} tokens">` +
+      `<span class="lu-k">上下文</span><b>${esc(fmtTokenCount(used))}</b></span>`
+    );
+  }
+
+  for (const [label, text, value] of usageSectionEntries(section)) {
+    if (label === "合计" && (Number.isFinite(usageNumber(section.input)) || Number.isFinite(usageNumber(section.output))))
+      continue;
+    parts.push(`<span class="lu-pill" title="${esc(Number(value).toLocaleString())} tokens"><em>${esc(label)}</em>${esc(text)}</span>`);
+  }
+  const cost = usageNumber(usage.cost_usd);
+  if (cost > 0) {
+    parts.push(`<span class="lu-pill lu-cost" title="预估费用"><em>费用</em>${esc(fmtUsageCost(cost))}</span>`);
+  }
+  return parts.length ? `<div class="lu-bar">${parts.join("")}</div>` : "";
+}
+
+function renderLivePlanBox(plan, isOpen) {
+  const { total, done, current, failed, percent } = planStats(plan);
+  const currentHint = failed ? `失败：${failed.title}` : current ? current.title : (done === total ? "已全部完成" : "");
+  const noteHtml = plan.explanation ? `<div class="rp-note">${esc(plan.explanation)}</div>` : "";
+  const itemsHtml = plan.steps.map(step => {
+    const meta = PLAN_STATUS_META[step.status] || PLAN_STATUS_META.pending;
+    return `<li class="rp-step is-${meta.cls}">` +
+      `<span class="rp-mark" title="${esc(meta.label)}" aria-hidden="true">${meta.icon}</span>` +
+      `<span class="rp-text">${esc(step.title)}</span></li>`;
+  }).join("");
+  return `<details class="live-block live-plan-box"${isOpen ? " open" : ""}>` +
+    `<summary class="lb-sum">` +
+      `<span class="lb-caret" aria-hidden="true"></span>` +
+      `<span class="rp-title">执行步骤</span>` +
+      `<span class="rp-count">${done}/${total}</span>` +
+      `<span class="rp-bar" role="progressbar" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100"><i style="width:${percent}%"></i></span>` +
+      (currentHint ? `<span class="lb-hint">${esc(currentHint)}</span>` : "") +
+    `</summary>` +
+    `<div class="lb-body">${noteHtml}<ol class="rp-list">${itemsHtml}</ol></div>` +
+  `</details>`;
+}
+
+function renderTraceItemHtml(item, openItems) {
+  const isOpen = openItems?.has(item.key) ? " open" : "";
+  if (item.type === "tool") {
+    const st = item.state || "done";
+    const mark = st === "running" ? "●" : st === "error" ? "✕" : "✓";
+    const stTag = st === "running" ? `<span class="lt-state running">执行中</span>`
+      : st === "error" ? `<span class="lt-state error">失败</span>` : "";
+    const showName = item.name && item.title !== item.name && !item.title.startsWith(item.name + " ");
+    const namePill = showName ? `<code class="lt-tool-name">${esc(item.name)}</code>` : "";
+    const inBlock = item.inputText
+      ? `<div class="lt-io is-in"><div class="lt-io-head">输入</div><pre class="lt-code">${esc(clipTraceText(item.inputText, 3000))}</pre></div>`
+      : "";
+    let outBlock = "";
+    if (st === "running" && !item.outputText && !item.errorText) {
+      outBlock = `<div class="lt-io is-pending"><div class="lt-io-head">输出</div><div class="lt-waiting">正在执行，等待返回…</div></div>`;
+    } else if (item.errorText && item.errorText !== item.outputText) {
+      outBlock = (item.outputText
+        ? `<div class="lt-io is-out"><div class="lt-io-head">输出</div><pre class="lt-code">${esc(clipTraceText(item.outputText))}</pre></div>` : "")
+        + `<div class="lt-io is-err"><div class="lt-io-head">错误</div><pre class="lt-code">${esc(clipTraceText(item.errorText, 3000))}</pre></div>`;
+    } else if (item.outputText || item.errorText) {
+      const cls = st === "error" ? "is-err" : "is-out";
+      const label = st === "error" ? "错误" : "输出";
+      outBlock = `<div class="lt-io ${cls}"><div class="lt-io-head">${label}</div><pre class="lt-code">${esc(clipTraceText(item.errorText || item.outputText))}</pre></div>`;
+    } else {
+      outBlock = `<div class="lt-io is-out"><div class="lt-io-head">输出</div><div class="lt-waiting">(无输出)</div></div>`;
+    }
+    return `<details class="lt-item lt-tool is-${st}" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">${mark}</span>` +
+      `<span class="lt-title">${esc(item.title)}</span>${namePill}${stTag}` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body">${inBlock}${outBlock}</div></details>`;
+  }
+  if (item.type === "thinking") {
+    return `<details class="lt-item lt-thinking" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">💭</span>` +
+      `<span class="lt-kind">思考</span><span class="lt-title">${esc(item.preview)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body"><div class="lt-think-text">${esc(clipTraceText(item.text, 5000))}</div></div></details>`;
+  }
+  if (item.type === "file") {
+    return `<details class="lt-item lt-file" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">✎</span>` +
+      `<span class="lt-kind">文件</span><span class="lt-title">${esc(item.title)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body"><pre class="lt-code">${esc(clipTraceText(item.text))}</pre></div></details>`;
+  }
+  if (item.type === "agent") {
+    const status = item.payload.status || "running";
+    return `<div class="lt-item lt-agent is-${esc(status)}">${renderBackendAgent(item.payload)}</div>`;
+  }
+  return `<div class="lt-item lt-status is-${esc(item.tone || "info")}">` +
+    `<span class="la-dot ${esc(item.tone || "")}" aria-hidden="true"></span>` +
+    `<span class="la-tag">${esc(item.label || "状态")}</span>` +
+    `<span class="la-text">${esc(item.text)}</span></div>`;
+}
+
+function renderLiveTraceBox(items, isOpen, openItems) {
+  const toolItems = items.filter(i => i.type === "tool");
+  const runningTool = [...toolItems].reverse().find(i => i.state === "running");
+  const activeAgent = [...items].reverse().find(
+    i => i.type === "agent" && ["running", "progress", "waiting"].includes(i.payload.status || "running"));
+  const last = items[items.length - 1];
+  const isActive = Boolean(runningTool || activeAgent || last?.type === "status" || last?.type === "thinking");
+
+  const stats = [];
+  if (toolItems.length) stats.push(`${toolItems.length} 次工具调用`);
+  const thinkCount = items.filter(i => i.type === "thinking").length;
+  if (thinkCount) stats.push(`${thinkCount} 段思考`);
+  const errCount = toolItems.filter(i => i.state === "error").length;
+  if (errCount) stats.push(`${errCount} 项失败`);
+
+  let liveHint = "";
+  if (runningTool) liveHint = `正在执行：${runningTool.title}`;
+  else if (activeAgent) liveHint = `后台任务：${activeAgent.payload.description || activeAgent.payload.agent_type || "运行中"}`;
+  else if (last?.type === "status") liveHint = last.text;
+  else if (last?.type === "thinking") liveHint = `思考中：${last.preview}`;
+  else if (last?.type === "tool") liveHint = `最近完成：${last.title}`;
+
+  const bodyHtml = items.map(item => renderTraceItemHtml(item, openItems)).join("");
+  return `<details class="live-block live-trace-box${isActive ? " is-active" : ""}"${isOpen ? " open" : ""}>` +
+    `<summary class="lb-sum">` +
+      `<span class="lb-caret" aria-hidden="true"></span>` +
+      `<span class="lt-pulse${isActive ? " active" : ""}" aria-hidden="true"></span>` +
+      `<span class="lb-title">执行过程</span>` +
+      (stats.length ? `<span class="lb-stats">${esc(stats.join(" · "))}</span>` : "") +
+      (liveHint ? `<span class="lb-hint">${esc(liveHint)}</span>` : "") +
+    `</summary>` +
+    `<div class="lb-body lt-list">${bodyHtml}</div>` +
+  `</details>`;
 }
 
 /* ---- 用量事件 ----
@@ -589,24 +973,29 @@ function tickRunElapsed() {
 // 运行结束后卡片切为固定耗时、实时框移除,平时无匹配元素,每秒一次的扫描开销可忽略
 setInterval(tickRunElapsed, 1000);
 
-/* 运行期间的实时动态气泡:把 text 过程输出、plan/v1 执行步骤清单(如 Antigravity
-   update_steps)、当前工具/后台等待活动与待处理提问聚合成一个跟随更新的气泡,
-   一轮运行只有一个;运行结束后移除,由正式发布的 Agent 消息接替展示。 */
-function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null) {
+/* 运行期间的实时动态气泡(Harness 风格):把上下文/用量条、可折叠执行步骤清单、
+   可折叠执行过程(思考 + 工具输入/输出配对卡片)、实时 Markdown 正文与待处理提问
+   聚合成一个跟随更新的气泡;运行结束后移除,由正式发布的 Agent 消息接替展示。 */
+function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null, liveUsage = null) {
   const existing = pane.querySelector(`.run-live-output[data-run-id="${run.id}"]`);
   // 以 card 上同步记录的最新状态为准:事件请求在途时运行可能已经结束,
   // 晚到的回调不能按调用时捕获的旧状态把刚移除的实时框重新建回来
   const live = ["queued", "running", "waiting_user"]
     .includes(card.runStatus || run.status);
-  // 优先用接口全量拼接的 live_output / live_plan:过程事件窗口只保留最近 N 行,
-  // 长运行里最早的输出段或步骤清单会被挤出窗口
+  // 优先用接口全量拼接的 live_output / live_plan / live_usage:过程事件窗口只保留最近 N 行
   const text = !live ? ""
     : liveOutput != null ? String(liveOutput)
     : events.filter(e => e.kind === "text").map(e => e.content).join("");
   const asks = live ? pendingInteractions(events) : [];
   const plan = live ? extractLivePlan(events, livePlan) : null;
-  const activity = live ? extractLiveActivity(events) : null;
-  if (!text.trim() && !asks.length && !plan && !activity) { existing?.remove(); return; }
+  const usage = live ? extractLiveUsage(events, liveUsage) : null;
+  const traceItems = live ? pairRunTraceItems(events) : [];
+  if (!text.trim() && !asks.length && !plan && !usage && !traceItems.length) { existing?.remove(); return; }
+
+  card.openTraceItems ||= new Set();
+  if (card.livePlanOpen === undefined) card.livePlanOpen = true;
+  if (card.liveTraceOpen === undefined) card.liveTraceOpen = !text.trim();
+
   let bubble = existing;
   if (!bubble) {
     const color = roleColor[run.role_id] || "#888";
@@ -616,39 +1005,83 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null)
     bubble.innerHTML = `<span class="avatar" style="background:${esc(color)}">${esc((run.role_id[0] || "?").toUpperCase())}</span>
       <div class="msg-main">
         <div class="head"><span class="author" style="color:${esc(color)}">@${esc(run.role_id)}</span>
-          <span class="via"><span class="rc-live-state">运行中</span> · 已用 ${runElapsedHtml(run)} · 过程实时更新</span></div>
-        <div class="body markdown-body"><div class="live-plan" hidden></div><div class="live-activity" hidden></div><div class="live-text markdown-body" hidden></div><div class="live-ask"></div></div>
+          <span class="via"><span class="rc-live-state">运行中</span> · 已用 ${runElapsedHtml(run)}</span></div>
+        <div class="body markdown-body"><div class="live-usage" hidden></div><div class="live-plan" hidden></div><div class="live-trace" hidden></div><div class="live-text markdown-body" hidden></div><div class="live-ask"></div></div>
       </div>`;
     // 多个 Agent 并行时各自的输出框以角色色左描边区分归属
     bubble.querySelector(".body").style.borderLeftColor = color;
     card.el.after(bubble);
   }
+  // 实时气泡就位后默认收起上方原始事件日志卡(若用户未手动展开),避免上下重复刷屏
+  if (live && !card.userToggled) card.el.open = false;
+
   bubble.querySelector(".rc-live-state").textContent = liveStateLabel(asks, plan);
-  // 步骤清单只在内容变化时更新,避免轮询抖动
+
+  // 1. 实时上下文窗口 & Token 用量条
+  const usageEl = bubble.querySelector(".live-usage");
+  if (usageEl) {
+    const usageHtml = usage ? renderLiveUsageBar(usage) : "";
+    usageEl.hidden = !usageHtml;
+    if (usageEl.dataset.usageKey !== usageHtml) {
+      usageEl.dataset.usageKey = usageHtml;
+      usageEl.innerHTML = usageHtml;
+    }
+  }
+
+  // 2. 可折叠执行步骤清单(plan/v1):记住用户折叠状态
   const planEl = bubble.querySelector(".live-plan");
   if (planEl) {
     const planKey = plan ? JSON.stringify(plan) : "";
     planEl.hidden = !plan;
     if (planEl.dataset.planKey !== planKey) {
       planEl.dataset.planKey = planKey;
-      planEl.innerHTML = plan ? renderPlanPayload(plan) : "";
+      planEl.innerHTML = plan ? renderLivePlanBox(plan, card.livePlanOpen) : "";
+      const box = planEl.querySelector(".live-plan-box");
+      if (box) box.addEventListener("toggle", () => { card.livePlanOpen = box.open; });
     }
   }
-  // 当前正在执行的过程活动(工具调用 / 后台任务等待 / 思考摘要)
-  const actEl = bubble.querySelector(".live-activity");
-  if (actEl) {
-    const actKey = activity ? `${activity.kind}:${activity.label}:${activity.text}` : "";
-    actEl.hidden = !activity;
-    if (actEl.dataset.activityKey !== actKey) {
-      actEl.dataset.activityKey = actKey;
-      actEl.innerHTML = activity
-        ? `<span class="la-dot ${esc(activity.kind)}" aria-hidden="true"></span>` +
-          `<span class="la-tag">${esc(activity.label)}</span>` +
-          `<span class="la-text">${esc(activity.text)}</span>`
-        : "";
+
+  // 3. 可折叠执行过程(思考 + 工具输入/输出配对卡片):保留折叠态与滚动位置
+  const traceEl = bubble.querySelector(".live-trace");
+  if (traceEl) {
+    const traceKey = traceItems.length
+      ? JSON.stringify(traceItems.map(i => [
+          i.key, i.state || "", i.title || i.preview || "",
+          (i.outputText || "").length, (i.errorText || "").length,
+          i.payload?.status || "", i.text?.length || 0,
+        ]))
+      : "";
+    traceEl.hidden = !traceItems.length;
+    if (traceEl.dataset.traceKey !== traceKey) {
+      const prevList = traceEl.querySelector(".lt-list");
+      const stickBottom = !prevList
+        || prevList.scrollHeight - prevList.scrollTop - prevList.clientHeight < 36;
+      const prevScrollTop = prevList ? prevList.scrollTop : 0;
+      traceEl.dataset.traceKey = traceKey;
+      traceEl.innerHTML = traceItems.length
+        ? renderLiveTraceBox(traceItems, card.liveTraceOpen, card.openTraceItems) : "";
+      const outer = traceEl.querySelector(".live-trace-box");
+      if (outer) {
+        outer.addEventListener("toggle", () => {
+          card.liveTraceOpen = outer.open;
+          if (outer.open) {
+            const list = outer.querySelector(".lt-list");
+            if (list) list.scrollTop = list.scrollHeight;
+          }
+        });
+      }
+      traceEl.querySelectorAll("details.lt-item[data-trace-key]").forEach(el => {
+        el.addEventListener("toggle", () => {
+          if (el.open) card.openTraceItems.add(el.dataset.traceKey);
+          else card.openTraceItems.delete(el.dataset.traceKey);
+        });
+      });
+      const nextList = traceEl.querySelector(".lt-list");
+      if (nextList) nextList.scrollTop = stickBottom ? nextList.scrollHeight : prevScrollTop;
     }
   }
-  // 不限高、整体随消息流展开;正文未变化时不重建 DOM,保留用户的划选状态
+
+  // 4. 实时 Markdown 正文:正文未变化时不重建 DOM,保留用户的划选状态
   const textEl = bubble.querySelector(".live-text");
   const hasText = Boolean(text.trim());
   textEl.hidden = !hasText;
@@ -658,7 +1091,8 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null)
     textEl.innerHTML = hasText ? fmtBody(text, true) : "";
   }
   syncMessageCopyButton(bubble, text);
-  // 提问表单只在待处理请求集合变化时重建:轮询刷新不能清掉用户已选/已填的回答
+
+  // 5. 提问表单只在待处理请求集合变化时重建:轮询刷新不能清掉用户已选/已填的回答
   const askEl = bubble.querySelector(".live-ask");
   const askKey = asks.map(a => a.payload.request_id).join(",");
   if (askEl.dataset.askKey !== askKey) {
@@ -700,7 +1134,7 @@ async function renderRunEvents(run, card, pane = document.getElementById("msgs")
         }
       });
     });
-    syncRunLiveOutput(run, card, pane, events, d.live_output, d.live_plan);
+    syncRunLiveOutput(run, card, pane, events, d.live_output, d.live_plan, d.live_usage);
     // 内外滚动都只在原本贴底时跟随,不打断正在回看历史的读者
     if (innerNear) body.scrollTop = body.scrollHeight;
     if (outerNear) pane.scrollTop = pane.scrollHeight;

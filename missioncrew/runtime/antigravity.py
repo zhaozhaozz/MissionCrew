@@ -100,8 +100,16 @@ class _Turn:
         self.result: dict | None = None
         self.error = ""
         self.step_usage: dict[int, dict] = {}
+        self.last_context_used: float = 0
         self.tools: set[int] = set()
         self.plan_steps: set[int] = set()
+
+    def _turn_usage_totals(self) -> dict:
+        turn: dict = {}
+        for section in self.step_usage.values():
+            for name, count in section.items():
+                turn[name] = turn.get(name, 0) + count
+        return turn
 
     def handle(self, message: dict) -> None:
         event = message.get("event")
@@ -155,33 +163,46 @@ class _Turn:
                             "name": tool_name, "output": info.get("output", ""),
                         })
                 else:
+                    call_id = str(index) if isinstance(index, int) else ""
                     if isinstance(index, int) and index not in self.tools:
                         self.tools.add(index)
                         summary = _format_tool_summary(tool_name, params)
                         emit_json(self.config.emit, "tool", {
                             "name": tool_name or None,
                             "input": params,
+                            **({"call_id": call_id} if call_id else {}),
                             **({"summary": summary} if summary else {}),
                         })
                     if state in ("DONE", "ERROR"):
                         emit_json(self.config.emit, "tool_result", {
                             "name": tool_name or None,
                             "output": info.get("output", ""),
+                            **({"call_id": call_id} if call_id else {}),
                             **({"error": info["error"]} if "error" in info else {}),
                         })
             if payload.get("state") == "DONE" and isinstance(index, int):
-                self.step_usage[index] = usage_section(payload.get("usage"), _USAGE_FIELDS)
+                step = usage_section(payload.get("usage"), _USAGE_FIELDS)
+                if step:
+                    self.step_usage[index] = step
+                    # 单次模型请求的输入(未命中缓存 + 缓存命中)即当前上下文占用
+                    ctx_used = (step.get("input") or 0) + (step.get("cache_read") or 0)
+                    if ctx_used > 0:
+                        self.last_context_used = ctx_used
+                    live_usage = build_usage(
+                        {"step_index": index, "usage": payload.get("usage")},
+                        turn=self._turn_usage_totals(),
+                        context_used=self.last_context_used or None)
+                    if live_usage:
+                        emit_json(self.config.emit, "usage", live_usage)
         elif event == "result":
             self.result = payload
-            turn: dict = {}
-            for section in self.step_usage.values():
-                for name, count in section.items():
-                    turn[name] = turn.get(name, 0) + count
+            turn = self._turn_usage_totals()
             duration = payload.get("duration_seconds")
             # result.usage 是会话累计值,不能标成本轮用量。
             usage = build_usage(
                 {"usage": payload.get("usage"), "duration_seconds": duration},
                 turn=turn, total=usage_section(payload.get("usage"), _USAGE_FIELDS),
+                context_used=self.last_context_used or None,
                 duration_ms=duration * 1000 if isinstance(duration, (int, float)) else None)
             if usage:
                 emit_json(self.config.emit, "usage", usage)

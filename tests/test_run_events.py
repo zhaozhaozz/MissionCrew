@@ -121,6 +121,17 @@ def test_run_live_plan_survives_event_window_and_preserves_structured_rows(store
         "steps": [{"title": "旧任务步骤", "status": "done"}],
     }
 
+    # run_live_usage 同样不受 200 行窗口限制,始终返回最新的 usage/v1
+    u1 = json.dumps({"schema": "usage/v1", "context_used": 120000, "context_window": 200000,
+                     "turn": {"input": 4000, "output": 500}})
+    store.append_run_event(22, "usage", u1)
+    for i in range(230):
+        store.append_run_event(22, "thinking", f"t{i}")
+        store.append_run_event(22, "tool_result", f"ok {i}\n")
+    assert all(e["kind"] != "usage" for e in store.run_events(22))
+    assert store.run_live_usage(22)["context_used"] == 120000
+    assert store.run_live_usage(22)["context_window"] == 200000
+
 
 def test_duplicate_reply_output_is_removed_exactly(store):
     store.append_run_event(10, "thinking", "先思考\n")
@@ -560,13 +571,13 @@ def test_chat_ui_shows_execution_combo_and_folds_long_replies(seeded):
 
 
 def test_chat_ui_live_bubble_renders_plan_checklist_and_activity(seeded):
-    """动态气泡在仅有 update_steps/plan 或正在执行工具时即出现并实时更新，结束后移除。"""
+    """Harness 风格实时气泡:可折叠步骤/执行过程、工具输入输出精确配对、上下文窗口与用量条。"""
     client = TestClient(create_app())
     run_js = client.get("/assets/js/run-events.js").text
     css = client.get("/assets/css/app.css").text
     assert 'const PLAN_SCHEMA = "plan/v1"' in run_js
-    assert ".run-live-output .live-plan:not([hidden])" in css
-    assert ".run-live-output .live-activity:not([hidden])" in css
+    assert ".lu-bar" in css and ".live-block" in css
+    assert ".lt-tool.is-running" in css and ".lt-io.is-err .lt-code" in css
     assert ".rp-step.is-in-progress" in css
 
     node = shutil.which("node")
@@ -583,6 +594,10 @@ class FakeEl {
     this.dataset = {};
     this.style = {};
     this.hidden = false;
+    this.open = true;
+    this.scrollHeight = 100;
+    this.scrollTop = 0;
+    this.clientHeight = 100;
     this.children = [];
     this.parentNode = null;
     this._innerHTML = "";
@@ -595,8 +610,9 @@ class FakeEl {
       this._parts = {
         ".body": new FakeEl("div"),
         ".rc-live-state": new FakeEl("span"),
+        ".live-usage": new FakeEl("div"),
         ".live-plan": new FakeEl("div"),
-        ".live-activity": new FakeEl("div"),
+        ".live-trace": new FakeEl("div"),
         ".live-text": new FakeEl("div"),
         ".live-ask": new FakeEl("div"),
       };
@@ -608,6 +624,8 @@ class FakeEl {
     this.parentNode.children = this.parentNode.children.filter(c => c !== this);
     this.parentNode = null;
   }
+  addEventListener() {}
+  querySelectorAll() { return []; }
   querySelector(sel) {
     if (this._parts && this._parts[sel]) return this._parts[sel];
     const m = sel.match(/^\.run-live-output\[data-run-id="(\d+)"\]$/);
@@ -620,7 +638,7 @@ const pane = new FakeEl("div");
 const cardEl = new FakeEl("details");
 cardEl.parentNode = pane;
 pane.children.push(cardEl);
-const card = { el: cardEl, runStatus: "running" };
+const card = { el: cardEl, runStatus: "running", userToggled: false };
 const copiedArgs = [];
 
 const context = {
@@ -643,7 +661,7 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
 
 const run = { id: 42, role_id: "agy", status: "running", created_at: Math.floor(Date.now() / 1000) - 5 };
 
-// 1. 尚无 text，仅有 update_steps(plan/v1) + 正在执行的工具 -> 立即建动态气泡
+// 1. 尚无正文，仅有 plan + 并行工具调用(乱序返回通过 call_id 精确配对) + 实时上下文/用量
 const plan1 = {
   schema: "plan/v1",
   steps: [
@@ -651,22 +669,48 @@ const plan1 = {
     { title: "修复并验证", status: "pending" },
   ],
 };
+const usage1 = {
+  schema: "usage/v1",
+  context_used: 128000,
+  context_window: 200000,
+  turn: { input: 3500, output: 600, cache_read: 124500 },
+  cost_usd: 0.04,
+};
 const evs1 = [
-  { id: 1, kind: "plan", content: JSON.stringify(plan1) },
-  { id: 2, kind: "tool", content: JSON.stringify({ name: "run_command", summary: "执行命令：git status" }) },
+  { id: 1, kind: "thinking", content: "先并行检查日志与仓库状态" },
+  { id: 2, kind: "tool", content: JSON.stringify({ call_id: "10", name: "run_command", summary: "执行命令：git status", input: { CommandLine: "git status" } }) },
+  { id: 3, kind: "tool", content: JSON.stringify({ call_id: "11", name: "read_file", summary: "读取文件：src/main.py", input: { Path: "/repo/src/main.py" } }) },
+  // 11 先于 10 完成 -> 精确配对到 read_file，run_command 仍保持执行中
+  { id: 4, kind: "tool_result", content: JSON.stringify({ call_id: "11", name: "read_file", output: "120 lines" }) },
 ];
-context.syncRunLiveOutput(run, card, pane, evs1, "", plan1);
+context.syncRunLiveOutput(run, card, pane, evs1, "", plan1, usage1);
 const bubble = pane.querySelector('.run-live-output[data-run-id="42"]');
 assert.ok(bubble);
+// 动态气泡出现后默认收起上方原始日志卡片(未手动切换时)
+assert.strictEqual(cardEl.open, false);
 assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 0/2");
+
+// 上下文窗口与用量条
+const usageHtml = bubble.querySelector(".live-usage").innerHTML;
+assert.strictEqual(bubble.querySelector(".live-usage").hidden, false);
+assert.ok(usageHtml.includes("128k / 200k") && usageHtml.includes("64%"));
+assert.ok(usageHtml.includes("3,500") && usageHtml.includes("$0.04"));
+
+// 步骤清单可折叠块
+const planHtml = bubble.querySelector(".live-plan").innerHTML;
 assert.strictEqual(bubble.querySelector(".live-plan").hidden, false);
-assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("检查远端日志"));
-assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("is-in-progress"));
-assert.strictEqual(bubble.querySelector(".live-activity").hidden, false);
-assert.ok(bubble.querySelector(".live-activity").innerHTML.includes("执行命令：git status"));
+assert.ok(planHtml.includes("live-plan-box") && planHtml.includes("检查远端日志"));
+
+// 可折叠执行过程: 工具输入/输出配对正确
+const traceHtml = bubble.querySelector(".live-trace").innerHTML;
+assert.strictEqual(bubble.querySelector(".live-trace").hidden, false);
+assert.ok(traceHtml.includes("live-trace-box") && traceHtml.includes("2 次工具调用"));
+assert.ok(traceHtml.includes("正在执行：执行命令：git status"));
+assert.ok(traceHtml.includes("120 lines") && traceHtml.includes("git status"));
+assert.ok(traceHtml.includes("先并行检查日志与仓库状态"));
 assert.strictEqual(bubble.querySelector(".live-text").hidden, true);
 
-// 2. 步骤推进且工具结束 + 出现正文 -> 同一个气泡原地动态更新
+// 2. 10 报错结束 + 步骤推进 + 出现正文 + 仅有 context_used 无 context_window 的用量
 const plan2 = {
   schema: "plan/v1",
   steps: [
@@ -674,30 +718,40 @@ const plan2 = {
     { title: "修复并验证", status: "in_progress" },
   ],
 };
+const usage2 = {
+  schema: "usage/v1",
+  context_used: 324000,
+  turn: { input: 6000, output: 1200, cache_read: 318000 },
+};
 const evs2 = [
   ...evs1,
-  { id: 3, kind: "tool_result", content: JSON.stringify({ name: "run_command", output: "clean" }) },
-  { id: 4, kind: "plan", content: JSON.stringify(plan2) },
-  { id: 5, kind: "text", content: "已完成日志排查，正在修复代码。" },
+  { id: 5, kind: "tool_result", content: JSON.stringify({ call_id: "10", name: "run_command", error: { message: "permission denied" } }) },
+  { id: 6, kind: "text", content: "已完成日志排查，正在修复代码。" },
 ];
-context.syncRunLiveOutput(run, card, pane, evs2, "已完成日志排查，正在修复代码。", plan2);
+context.syncRunLiveOutput(run, card, pane, evs2, "已完成日志排查，正在修复代码。", plan2, usage2);
 assert.strictEqual(pane.children.filter(c => c.className.includes("run-live-output")).length, 1);
 assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 1/2");
-assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("is-done"));
-assert.strictEqual(bubble.querySelector(".live-activity").hidden, true);
+assert.ok(bubble.querySelector(".live-usage").innerHTML.includes("324k"));
+const traceHtml2 = bubble.querySelector(".live-trace").innerHTML;
+assert.ok(traceHtml2.includes("1 项失败") && traceHtml2.includes("permission denied"));
 assert.strictEqual(bubble.querySelector(".live-text").hidden, false);
 assert.ok(bubble.querySelector(".live-text").innerHTML.includes("已完成日志排查"));
 
-// 3. 过程卡片内 plan 与 tool(含 summary) 均渲染友好预览
-const planEventHtml = context.renderRunEvent(run, { id: 4, kind: "plan", content: JSON.stringify(plan2) }, null);
-assert.ok(planEventHtml.includes("步骤 1/2 · 进行中：修复并验证"));
-assert.ok(planEventHtml.includes('class="rp"'));
-const toolEventHtml = context.renderRunEvent(run, evs1[1], null);
-assert.ok(toolEventHtml.includes("执行命令：git status"));
+// 3. 普通文本型工具(Claude/Codex/pi)按 FIFO 配对并识别退出码
+const plainPaired = context.pairRunTraceItems([
+  { id: 10, kind: "tool", content: 'Bash {"command":"pytest -q"}\n' },
+  { id: 11, kind: "tool_result", content: "1 failed\n" },
+  { id: 12, kind: "status", content: "命令结束 exit=1 status=failed\n" },
+]);
+assert.strictEqual(plainPaired.length, 1);
+assert.strictEqual(plainPaired[0].name, "Bash");
+assert.strictEqual(plainPaired[0].inputText, "pytest -q");
+assert.strictEqual(plainPaired[0].outputText, "1 failed");
+assert.strictEqual(plainPaired[0].state, "error");
 
 // 4. 运行结束 -> 移除动态气泡
 card.runStatus = "done";
-context.syncRunLiveOutput({ ...run, status: "done" }, card, pane, evs2, "done", plan2);
+context.syncRunLiveOutput({ ...run, status: "done" }, card, pane, evs2, "done", plan2, usage2);
 assert.strictEqual(pane.querySelector('.run-live-output[data-run-id="42"]'), null);
 console.log("LIVE_BUBBLE_OK");
 """

@@ -353,8 +353,12 @@ class _AcpClient:
                 # 回复会与主代理及并行子代理的流式分片逐字交错,只当过程事件展示
                 kind = "agent_thought_chunk"
             if kind == "usage_update":
-                # 只记最新状态,回合结束时随本轮用量一起上报;不进唤醒缓冲
+                # 记下最新状态供回合结束汇总,回合进行中也实时发一条 usage/v1 供气泡展示上下文占比
                 self.context_usage = update
+                if self._turn_active:
+                    live_usage = _turn_usage([], update, None)
+                    if live_usage:
+                        self.emit("usage", json.dumps(live_usage, ensure_ascii=False))
                 return
             # 消息/思考块的 content 是 {type,text};tool_call 类更新的 content 按
             # ACP 约定是内容块列表,不能当 dict 用
