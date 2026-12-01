@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 from collections import deque
@@ -12,7 +13,8 @@ from ..core.models import Backend, ExecutionConfig, RunResult
 from . import adapters
 from .base import RuntimeCapabilities, RuntimeExecutionInfo, RuntimeProvider, RuntimeUsageSnapshot
 from .clis.antigravity import EFFORT_LEVELS, discover_models, embedded_effort
-from .native import OutputAssembler, build_usage, emit_json, safe_emit, usage_section
+from .native import (OutputAssembler, build_plan, build_usage, emit_json,
+                     safe_emit, usage_section)
 from .usage import probe_antigravity_usage
 
 _USAGE_FIELDS = {
@@ -20,6 +22,74 @@ _USAGE_FIELDS = {
     "reasoning": "thinking_tokens", "cache_read": "cache_read_tokens",
     "total": "total_tokens",
 }
+_BG_WAIT_RE = re.compile(r"waiting\b.*?\bfor\s+(\d+)\s+background task", re.IGNORECASE)
+
+
+def _clip(text: object, limit: int = 80) -> str:
+    line = " ".join(str(text or "").strip().splitlines()[:1]).strip()
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def _short_path(path: object) -> str:
+    raw = str(path or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parts = [p for p in raw.replace("\\", "/").split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) > 2 else raw
+
+
+def _format_tool_summary(tool_name: str, params: dict) -> str:
+    """把 Antigravity 工具参数压缩成一句可读进度摘要,避免前端硬编码工具私有字段。"""
+    if not tool_name or not isinstance(params, dict):
+        return ""
+    if tool_name == "run_command":
+        summary = _clip(params.get("toolSummary"), 72)
+        if summary:
+            return f"执行命令：{summary}"
+        cmd = _clip(params.get("CommandLine"), 72)
+        return f"执行命令：{cmd}" if cmd else "执行命令"
+    if tool_name in ("read_file", "view_file"):
+        target = _short_path(params.get("Path") or params.get("AbsolutePath"))
+        return f"读取文件：{target}" if target else "读取文件"
+    if tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content", "sed_file"):
+        target = _short_path(params.get("Path") or params.get("TargetFile"))
+        return f"编辑文件：{target}" if target else "编辑文件"
+    if tool_name in ("write_file", "write_to_file"):
+        target = _short_path(params.get("Path") or params.get("TargetFile"))
+        return f"写入文件：{target}" if target else "写入文件"
+    if tool_name == "grep_search":
+        q = _clip(params.get("Query"), 60)
+        return f"搜索代码：{q}" if q else "搜索代码"
+    if tool_name == "find_by_name":
+        pat = _clip(params.get("Pattern"), 60)
+        return f"查找文件：{pat}" if pat else "查找文件"
+    if tool_name == "search_web":
+        q = _clip(params.get("query"), 60)
+        return f"网页搜索：{q}" if q else "网页搜索"
+    if tool_name == "read_url_content":
+        u = _clip(params.get("Url") or params.get("url"), 70)
+        return f"读取网页：{u}" if u else "读取网页"
+    if tool_name == "list_dir":
+        target = _short_path(params.get("DirectoryPath") or params.get("Path"))
+        return f"查看目录：{target}" if target else "查看目录"
+    if tool_name == "invoke_subagent":
+        role = _clip(params.get("Role") or params.get("TypeName"), 60)
+        return f"调用子 Agent：{role}" if role else "调用子 Agent"
+    if tool_name == "run_workflow":
+        desc = _clip(params.get("Description"), 64)
+        return f"执行工作流：{desc}" if desc else "执行工作流"
+    if tool_name == "schedule":
+        dur = params.get("DurationSeconds")
+        cron = params.get("CronExpression")
+        when = f" ({dur}s)" if dur else (f" ({cron})" if cron else "")
+        prompt = _clip(params.get("Prompt"), 56)
+        return f"定时任务{when}：{prompt}" if prompt else f"定时任务{when}"
+    if tool_name == "manage_task":
+        action = str(params.get("Action") or "").strip()
+        tid = _clip(params.get("TaskId"), 40)
+        suffix = f" ({action})" if action else ""
+        return f"检查后台任务{suffix}" + (f"：{tid}" if tid else "")
+    return ""
 
 
 class _Turn:
@@ -31,6 +101,7 @@ class _Turn:
         self.error = ""
         self.step_usage: dict[int, dict] = {}
         self.tools: set[int] = set()
+        self.plan_steps: set[int] = set()
 
     def handle(self, message: dict) -> None:
         event = message.get("event")
@@ -61,18 +132,43 @@ class _Turn:
                 info = payload.get("tool_info")
                 if not isinstance(info, dict):
                     info = {}
-                if isinstance(index, int) and index not in self.tools:
-                    self.tools.add(index)
-                    emit_json(self.config.emit, "tool", {
-                        "name": payload.get("tool_name") or info.get("name"),
-                        "input": info.get("parameters", {}),
-                    })
-                if payload.get("state") in ("DONE", "ERROR"):
-                    emit_json(self.config.emit, "tool_result", {
-                        "name": payload.get("tool_name") or info.get("name"),
-                        "output": info.get("output", ""),
-                        **({"error": info["error"]} if "error" in info else {}),
-                    })
+                tool_name = str(payload.get("tool_name") or info.get("name") or "")
+                params = info.get("parameters")
+                if not isinstance(params, dict):
+                    params = {}
+                state = payload.get("state")
+                if tool_name == "update_steps":
+                    plan = build_plan(params.get("steps"))
+                    if plan and (not isinstance(index, int) or index not in self.plan_steps):
+                        if isinstance(index, int):
+                            self.plan_steps.add(index)
+                        emit_json(self.config.emit, "plan", plan)
+                    if state == "ERROR":
+                        emit_json(self.config.emit, "tool_result", {
+                            "name": tool_name,
+                            "output": info.get("output", ""),
+                            **({"error": info["error"]} if "error" in info else {}),
+                        })
+                    elif state == "DONE" and not plan and (not isinstance(index, int) or index not in self.plan_steps):
+                        emit_json(self.config.emit, "tool", {"name": tool_name, "input": params})
+                        emit_json(self.config.emit, "tool_result", {
+                            "name": tool_name, "output": info.get("output", ""),
+                        })
+                else:
+                    if isinstance(index, int) and index not in self.tools:
+                        self.tools.add(index)
+                        summary = _format_tool_summary(tool_name, params)
+                        emit_json(self.config.emit, "tool", {
+                            "name": tool_name or None,
+                            "input": params,
+                            **({"summary": summary} if summary else {}),
+                        })
+                    if state in ("DONE", "ERROR"):
+                        emit_json(self.config.emit, "tool_result", {
+                            "name": tool_name or None,
+                            "output": info.get("output", ""),
+                            **({"error": info["error"]} if "error" in info else {}),
+                        })
             if payload.get("state") == "DONE" and isinstance(index, int):
                 self.step_usage[index] = usage_section(payload.get("usage"), _USAGE_FIELDS)
         elif event == "result":
@@ -213,6 +309,10 @@ class AntigravityRuntimeProvider(RuntimeProvider):
                 progress.tick()
                 errors.append(line.rstrip())
                 safe_emit(config.emit, "stderr", line)
+                bg_match = _BG_WAIT_RE.search(line)
+                if bg_match:
+                    safe_emit(config.emit, "status",
+                              f"等待后台任务完成（{bg_match.group(1)} 个后台任务）\n")
 
         def guarded(read):
             def run():

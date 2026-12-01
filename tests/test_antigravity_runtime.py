@@ -61,6 +61,15 @@ emit("step_update", {"step_index": 1, "step_type": "tool", "state": "ACTIVE", "t
 emit("step_update", {"step_index": 1, "step_type": "tool", "state": "DONE", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "echo ok"}, "output": "ok"}})
 if scenario == "tool_error":
     emit("step_update", {"step_index": 3, "step_type": "tool", "state": "ERROR", "tool_name": "run_command", "tool_info": {"error": {"type": "TOOL_ERROR", "message": "sandbox unavailable"}}})
+if scenario == "progress":
+    s1 = [{"status": "in_progress", "title": "Inspect logs"}, {"status": "pending", "title": "Patch code"}]
+    s2 = [{"status": "done", "title": "Inspect logs"}, {"status": "in_progress", "title": "Patch code"}]
+    emit("step_update", {"step_index": 10, "step_type": "tool", "state": "ACTIVE", "tool_name": "update_steps", "tool_info": {"name": "update_steps", "parameters": {"steps": s1}}})
+    emit("step_update", {"step_index": 10, "step_type": "tool", "state": "DONE", "tool_name": "update_steps", "tool_info": {"name": "update_steps", "parameters": {"steps": s1}, "output": "OK"}})
+    emit("step_update", {"step_index": 11, "step_type": "tool", "state": "ACTIVE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/src/main.py"}}})
+    emit("step_update", {"step_index": 11, "step_type": "tool", "state": "DONE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/src/main.py"}, "output": "10 lines"}})
+    emit("step_update", {"step_index": 12, "step_type": "tool", "state": "ACTIVE", "tool_name": "update_steps", "tool_info": {"name": "update_steps", "parameters": {"steps": s2}}})
+    print("root agent idle; waiting up to 2562047h0m0s for 2 background task(s)", file=sys.stderr, flush=True)
 emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "answer "})
 emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "DONE", "text_delta": "complete", "usage": {"input_tokens": 10, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 5, "total_tokens": 12}})
 result = {"conversation_id": sid, "status": "SUCCESS", "response": "answer complete", "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}, "duration_seconds": 0.25}
@@ -316,3 +325,28 @@ def test_model_discovery_failure_returns_empty(runtime, monkeypatch, failure):
 
     monkeypatch.setattr(subprocess, "run", fail)
     assert discover_models(config.backend) == ([], {})
+
+
+def test_update_steps_and_tool_progress_emitted_as_plan_and_summary(runtime):
+    """update_steps 归一为 plan/v1(同 step 去重),普通工具带可读 summary,后台等待出状态提示。"""
+    provider, config, _, events = runtime
+    config.env["SCENARIO"] = "progress"
+    assert provider.start(config).success
+
+    plans = [json.loads(text) for kind, text in events if kind == "plan"]
+    assert len(plans) == 2
+    assert plans[0] == {
+        "schema": "plan/v1",
+        "steps": [
+            {"title": "Inspect logs", "status": "in_progress"},
+            {"title": "Patch code", "status": "pending"},
+        ],
+    }
+    assert plans[1]["steps"][0]["status"] == "done"
+    assert plans[1]["steps"][1]["status"] == "in_progress"
+
+    tools = [json.loads(text) for kind, text in events if kind == "tool"]
+    assert all(t.get("name") != "update_steps" for t in tools)
+    read_tool = next(t for t in tools if t.get("name") == "read_file")
+    assert read_tool["summary"] == "读取文件：src/main.py"
+    assert any(kind == "status" and "等待后台任务完成（2 个后台任务）" in text for kind, text in events)

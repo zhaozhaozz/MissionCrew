@@ -16,7 +16,7 @@ from ..core.models import Backend, ExecutionConfig, RunResult
 from . import adapters
 from .base import (RuntimeCapabilities, RuntimeExecutionInfo, RuntimeInstance,
                    RuntimeProvider, RuntimeUsageSnapshot)
-from .native import (OutputAssembler, RuntimeProtocolError, build_usage, emit_json,
+from .native import (OutputAssembler, RuntimeProtocolError, build_plan, build_usage, emit_json,
                      safe_emit, usage_section)
 from .usage import parse_claude_rate_limit, probe_claude_usage
 
@@ -881,7 +881,8 @@ class _ClaudeSession:
                     safe_emit(emit, "thinking", str(block.get("thinking") or ""))
                 elif block_type == "tool_use":
                     tool_id = str(block.get("id") or "")
-                    if tool_id and str(block.get("name") or "") in ("Agent", "Task"):
+                    tool_name = str(block.get("name") or "")
+                    if tool_id and tool_name in ("Agent", "Task"):
                         tool_input = block.get("input") or {}
                         if not isinstance(tool_input, dict):
                             tool_input = {}
@@ -890,6 +891,12 @@ class _ClaudeSession:
                                                "Claude backend Agent"),
                             "agent_type": str(tool_input.get("subagent_type") or ""),
                         }
+                    elif tool_name == "TodoWrite":
+                        tool_input = block.get("input") or {}
+                        if isinstance(tool_input, dict):
+                            plan = build_plan(tool_input.get("todos"))
+                            if plan:
+                                emit_json(emit, "plan", plan)
                     detail = json.dumps(block.get("input") or {}, ensure_ascii=False)
                     safe_emit(emit, "tool",
                               f"{block.get('name', '?')} {detail[:800]}\n")

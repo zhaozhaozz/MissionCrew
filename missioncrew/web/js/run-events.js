@@ -163,9 +163,186 @@ function renderLiveInteraction(run, { event, payload }) {
     `<span class="re-k">${esc(RUN_EVENT_META[event.kind].label)}</span>${body}</div>`;
 }
 
-function liveStateLabel(asks) {
-  if (!asks.length) return "运行中";
-  return asks.some(a => a.event.kind === "user_input_request") ? "等待用户回答" : "等待用户决定";
+function liveStateLabel(asks, plan = null) {
+  if (asks.length)
+    return asks.some(a => a.event.kind === "user_input_request") ? "等待用户回答" : "等待用户决定";
+  if (plan?.steps?.length) {
+    const st = planStats(plan);
+    return `运行中 · 步骤 ${st.done}/${st.total}`;
+  }
+  return "运行中";
+}
+
+/* ---- 执行步骤 / 计划事件 (plan/v1) ----
+   各 Runtime(Antigravity update_steps、Codex turn/plan/updated、Claude TodoWrite)
+   在源头归一成 plan/v1;此处同时兼容重启前已落库的旧步骤数组与 update_steps 载荷,
+   既用于过程卡片内的折叠项,也用于运行中动态气泡(.run-live-output)的实时进度清单。 */
+const PLAN_SCHEMA = "plan/v1";
+const PLAN_STATUS_NORMALIZE = {
+  pending: "pending", todo: "pending", not_started: "pending", queued: "pending",
+  in_progress: "in_progress", inprogress: "in_progress", "in-progress": "in_progress",
+  running: "in_progress", active: "in_progress", working: "in_progress",
+  done: "done", completed: "done", complete: "done", finished: "done", success: "done",
+  skipped: "skipped", cancelled: "skipped", canceled: "skipped", ignored: "skipped",
+  failed: "failed", error: "failed",
+};
+const PLAN_STATUS_META = {
+  done:        { icon: "✓", label: "已完成", cls: "done" },
+  in_progress: { icon: "●", label: "进行中", cls: "in-progress" },
+  pending:     { icon: "○", label: "待执行", cls: "pending" },
+  skipped:     { icon: "⊘", label: "已跳过", cls: "skipped" },
+  failed:      { icon: "✕", label: "失败",   cls: "failed" },
+};
+
+function parsePlanPayload(raw) {
+  if (!raw) return null;
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+    try { parsed = JSON.parse(trimmed); } catch (_) { return null; }
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  let items = null;
+  let explanation = "";
+  if (Array.isArray(parsed)) {
+    items = parsed;
+  } else if (parsed.schema === PLAN_SCHEMA && Array.isArray(parsed.steps)) {
+    items = parsed.steps;
+    explanation = String(parsed.explanation || "").trim();
+  } else if (parsed.name === "update_steps" && Array.isArray(parsed.input?.steps)) {
+    items = parsed.input.steps;
+  } else if (Array.isArray(parsed.plan)) {
+    items = parsed.plan;
+    explanation = String(parsed.explanation || "").trim();
+  }
+  if (!items || !items.length) return null;
+  const steps = [];
+  for (const item of items) {
+    if (typeof item === "string" && item.trim()) {
+      steps.push({ title: item.trim(), status: "pending" });
+    } else if (item && typeof item === "object") {
+      const title = String(item.title || item.step || item.content || item.activeForm || "").trim();
+      if (!title) continue;
+      const key = String(item.status || "pending").trim().toLowerCase();
+      steps.push({ title, status: PLAN_STATUS_NORMALIZE[key] || "pending" });
+    }
+  }
+  if (!steps.length) return null;
+  return explanation ? { schema: PLAN_SCHEMA, steps, explanation } : { schema: PLAN_SCHEMA, steps };
+}
+
+function planStats(plan) {
+  const steps = plan?.steps || [];
+  const total = steps.length;
+  const done = steps.filter(s => s.status === "done" || s.status === "skipped").length;
+  const current = steps.find(s => s.status === "in_progress") || null;
+  const failed = steps.find(s => s.status === "failed") || null;
+  const percent = total ? Math.round(done / total * 100) : 0;
+  return { total, done, current, failed, percent };
+}
+
+function planPreviewText(plan) {
+  const { total, done, current, failed } = planStats(plan);
+  if (failed) return `步骤 ${done}/${total} · 失败：${failed.title}`;
+  if (current) return `步骤 ${done}/${total} · 进行中：${current.title}`;
+  if (total && done === total) return `步骤 ${done}/${total} · 已全部完成`;
+  return `步骤 ${done}/${total}`;
+}
+
+function renderPlanPayload(plan) {
+  const { total, done, percent } = planStats(plan);
+  const noteHtml = plan.explanation ? `<div class="rp-note">${esc(plan.explanation)}</div>` : "";
+  const itemsHtml = plan.steps.map(step => {
+    const meta = PLAN_STATUS_META[step.status] || PLAN_STATUS_META.pending;
+    return `<li class="rp-step is-${meta.cls}">` +
+      `<span class="rp-mark" title="${esc(meta.label)}" aria-hidden="true">${meta.icon}</span>` +
+      `<span class="rp-text">${esc(step.title)}</span></li>`;
+  }).join("");
+  return `<div class="rp">` +
+    `<div class="rp-head"><span class="rp-title">执行步骤</span>` +
+    `<span class="rp-count">${done}/${total}</span>` +
+    `<div class="rp-bar" role="progressbar" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100">` +
+    `<i style="width:${percent}%"></i></div></div>` +
+    `${noteHtml}<ol class="rp-list">${itemsHtml}</ol></div>`;
+}
+
+function extractLivePlan(events, livePlan) {
+  const fromApi = parsePlanPayload(livePlan);
+  if (fromApi) return fromApi;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind === "plan" || ev.kind === "tool") {
+      const parsed = parsePlanPayload(ev.content);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function summarizeToolEvent(event) {
+  const payload = parseStructuredRunEvent(event);
+  if (payload && typeof payload === "object") {
+    if (typeof payload.summary === "string" && payload.summary.trim()) return payload.summary.trim();
+    const name = String(payload.name || "").trim();
+    if (name) return `调用工具：${name}`;
+  }
+  const line = String(event.content || "").trim().split(/\r?\n/, 1)[0].trim();
+  if (!line) return "";
+  return line.length > 96 ? line.slice(0, 95) + "…" : line;
+}
+
+function extractLiveActivity(events) {
+  // 1. 仍在运行的后台 Agent / 后台任务优先提示
+  const agentStates = new Map();
+  for (const ev of events) {
+    if (ev.kind !== "backend_agent") continue;
+    const payload = parseStructuredRunEvent(ev);
+    if (!payload) continue;
+    const key = payload.task_id || payload.tool_use_id || payload.description || String(ev.id);
+    agentStates.set(key, payload);
+  }
+  const activeAgents = [...agentStates.values()]
+    .filter(p => ["running", "progress", "waiting"].includes(p.status || "running"));
+  if (activeAgents.length) {
+    const latest = activeAgents[activeAgents.length - 1];
+    const desc = latest.description || latest.agent_type || "后台任务";
+    return { kind: "agent", label: "后台任务", text: desc };
+  }
+  // 2. 末尾的实时活动:尚未返回的 tool、等待后台任务提示、或正在输出的 thinking
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.kind === "usage" || ev.kind === "input" || ev.kind === "command"
+        || ev.kind === "plan" || ev.kind === "text") continue;
+    if (ev.kind === "tool_result") return null;   // 最近的工具已结束,不再显示旧工具名
+    if (ev.kind === "tool") {
+      if (parsePlanPayload(ev.content)) continue; // update_steps 已由 .live-plan 展示
+      const text = summarizeToolEvent(ev);
+      return text ? { kind: "tool", label: "正在执行", text } : null;
+    }
+    if (ev.kind === "status" || ev.kind === "stderr") {
+      const raw = String(ev.content || "").trim();
+      if (!raw) continue;
+      if (raw.includes("等待后台任务")) {
+        const line = raw.split(/\r?\n/).filter(Boolean).pop() || raw;
+        return { kind: "wait", label: "等待中", text: line };
+      }
+      const bgMatch = raw.match(/waiting\b.*?\bfor\s+(\d+)\s+background task/i);
+      if (bgMatch) {
+        return { kind: "wait", label: "等待中", text: `等待后台任务完成（${bgMatch[1]} 个后台任务）` };
+      }
+      return null;
+    }
+    if (ev.kind === "thinking") {
+      const lines = String(ev.content || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const last = (lines[lines.length - 1] || "").replace(/^#+\s*|\*\*/g, "").trim();
+      if (!last) return null;
+      return { kind: "thinking", label: "思考中",
+               text: last.length > 96 ? last.slice(0, 95) + "…" : last };
+    }
+    return null;
+  }
+  return null;
 }
 
 /* ---- 用量事件 ----
@@ -333,6 +510,21 @@ function renderRunEvent(run, event, openEventId) {
       content = renderBackendAgent(payload);
       preview = `${payload.description || payload.agent_type || "Claude backend Agent"} · ${label || ""}`;
     }
+  } else if (event.kind === "plan") {
+    const plan = parsePlanPayload(event.content);
+    if (plan) {
+      content = renderPlanPayload(plan);
+      preview = planPreviewText(plan);
+    }
+  } else if (event.kind === "tool") {
+    const plan = parsePlanPayload(event.content);
+    if (plan) {
+      content = renderPlanPayload(plan);
+      preview = planPreviewText(plan);
+    } else {
+      const payload = parseStructuredRunEvent(event);
+      if (payload?.summary) preview = String(payload.summary);
+    }
   }
   const open = String(event.id) === openEventId ? " open" : "";
   return `<details class="re re-fold ${meta.cls}" data-event-id="${event.id}"${open}>` +
@@ -397,24 +589,24 @@ function tickRunElapsed() {
 // 运行结束后卡片切为固定耗时、实时框移除,平时无匹配元素,每秒一次的扫描开销可忽略
 setInterval(tickRunElapsed, 1000);
 
-/* 运行期间的实时输出:把 text 过程事件聚合成一个跟随更新的输出框,
-   一轮运行只有一个(消息之间是 Runtime 拼好的 Markdown 横线),不随
-   每次输出新建气泡;运行结束后移除,由正式发布的 Agent 消息接替展示。
-   Agent 中途向用户提问(或等权限决定)时,待处理的请求也显示在这个框里,
-   没有正文时同样建框,读者不用展开过程卡片就能看到并作答。 */
-function syncRunLiveOutput(run, card, pane, events, liveOutput) {
+/* 运行期间的实时动态气泡:把 text 过程输出、plan/v1 执行步骤清单(如 Antigravity
+   update_steps)、当前工具/后台等待活动与待处理提问聚合成一个跟随更新的气泡,
+   一轮运行只有一个;运行结束后移除,由正式发布的 Agent 消息接替展示。 */
+function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null) {
   const existing = pane.querySelector(`.run-live-output[data-run-id="${run.id}"]`);
   // 以 card 上同步记录的最新状态为准:事件请求在途时运行可能已经结束,
   // 晚到的回调不能按调用时捕获的旧状态把刚移除的实时框重新建回来
   const live = ["queued", "running", "waiting_user"]
     .includes(card.runStatus || run.status);
-  // 优先用接口全量拼接的 live_output:过程事件窗口只保留最近 N 行,
-  // 长运行里最早的输出段会被挤出窗口,按事件拼接会丢开头
+  // 优先用接口全量拼接的 live_output / live_plan:过程事件窗口只保留最近 N 行,
+  // 长运行里最早的输出段或步骤清单会被挤出窗口
   const text = !live ? ""
     : liveOutput != null ? String(liveOutput)
     : events.filter(e => e.kind === "text").map(e => e.content).join("");
   const asks = live ? pendingInteractions(events) : [];
-  if (!text.trim() && !asks.length) { existing?.remove(); return; }
+  const plan = live ? extractLivePlan(events, livePlan) : null;
+  const activity = live ? extractLiveActivity(events) : null;
+  if (!text.trim() && !asks.length && !plan && !activity) { existing?.remove(); return; }
   let bubble = existing;
   if (!bubble) {
     const color = roleColor[run.role_id] || "#888";
@@ -424,18 +616,47 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput) {
     bubble.innerHTML = `<span class="avatar" style="background:${esc(color)}">${esc((run.role_id[0] || "?").toUpperCase())}</span>
       <div class="msg-main">
         <div class="head"><span class="author" style="color:${esc(color)}">@${esc(run.role_id)}</span>
-          <span class="via"><span class="rc-live-state">运行中</span> · 已用 ${runElapsedHtml(run)} · 过程输出实时更新</span></div>
-        <div class="body markdown-body"><div class="live-text markdown-body"></div><div class="live-ask"></div></div>
+          <span class="via"><span class="rc-live-state">运行中</span> · 已用 ${runElapsedHtml(run)} · 过程实时更新</span></div>
+        <div class="body markdown-body"><div class="live-plan" hidden></div><div class="live-activity" hidden></div><div class="live-text markdown-body" hidden></div><div class="live-ask"></div></div>
       </div>`;
     // 多个 Agent 并行时各自的输出框以角色色左描边区分归属
     bubble.querySelector(".body").style.borderLeftColor = color;
     card.el.after(bubble);
   }
-  bubble.querySelector(".rc-live-state").textContent = liveStateLabel(asks);
-  // 不限高、整体随消息流展开;贴底跟随由外层消息面板统一处理
+  bubble.querySelector(".rc-live-state").textContent = liveStateLabel(asks, plan);
+  // 步骤清单只在内容变化时更新,避免轮询抖动
+  const planEl = bubble.querySelector(".live-plan");
+  if (planEl) {
+    const planKey = plan ? JSON.stringify(plan) : "";
+    planEl.hidden = !plan;
+    if (planEl.dataset.planKey !== planKey) {
+      planEl.dataset.planKey = planKey;
+      planEl.innerHTML = plan ? renderPlanPayload(plan) : "";
+    }
+  }
+  // 当前正在执行的过程活动(工具调用 / 后台任务等待 / 思考摘要)
+  const actEl = bubble.querySelector(".live-activity");
+  if (actEl) {
+    const actKey = activity ? `${activity.kind}:${activity.label}:${activity.text}` : "";
+    actEl.hidden = !activity;
+    if (actEl.dataset.activityKey !== actKey) {
+      actEl.dataset.activityKey = actKey;
+      actEl.innerHTML = activity
+        ? `<span class="la-dot ${esc(activity.kind)}" aria-hidden="true"></span>` +
+          `<span class="la-tag">${esc(activity.label)}</span>` +
+          `<span class="la-text">${esc(activity.text)}</span>`
+        : "";
+    }
+  }
+  // 不限高、整体随消息流展开;正文未变化时不重建 DOM,保留用户的划选状态
   const textEl = bubble.querySelector(".live-text");
-  textEl.hidden = !text.trim();
-  textEl.innerHTML = text.trim() ? fmtBody(text, true) : "";
+  const hasText = Boolean(text.trim());
+  textEl.hidden = !hasText;
+  if (textEl.dataset.textLen !== String(text.length) || textEl.dataset.textTail !== text.slice(-64)) {
+    textEl.dataset.textLen = String(text.length);
+    textEl.dataset.textTail = text.slice(-64);
+    textEl.innerHTML = hasText ? fmtBody(text, true) : "";
+  }
   syncMessageCopyButton(bubble, text);
   // 提问表单只在待处理请求集合变化时重建:轮询刷新不能清掉用户已选/已填的回答
   const askEl = bubble.querySelector(".live-ask");
@@ -479,7 +700,7 @@ async function renderRunEvents(run, card, pane = document.getElementById("msgs")
         }
       });
     });
-    syncRunLiveOutput(run, card, pane, events, d.live_output);
+    syncRunLiveOutput(run, card, pane, events, d.live_output, d.live_plan);
     // 内外滚动都只在原本贴底时跟随,不打断正在回看历史的读者
     if (innerNear) body.scrollTop = body.scrollHeight;
     if (outerNear) pane.scrollTop = pane.scrollHeight;

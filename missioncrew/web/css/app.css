@@ -381,10 +381,62 @@
   .run-live-output .via::after { content: "●"; color: var(--accent); font-size: 8px;
                                  margin-left: 6px; animation: blink 1.2s infinite; }
   .run-card .rc-elapsed, .run-live-output .rc-elapsed { font-variant-numeric: tabular-nums; }
-  /* 实时框里的待处理提问/权限请求:正文之后另起一块,沿用过程卡片的交互样式 */
-  .run-live-output .live-text:not([hidden]) + .live-ask:not(:empty) { margin-top: 10px; }
+  /* 实时框里的步骤清单、当前活动与待处理提问/权限请求 */
+  .run-live-output .live-plan:not([hidden]) {
+    padding: 8px 10px; border-radius: 8px; background: var(--bg-soft);
+    border: 1px solid var(--line);
+  }
+  .run-live-output .live-activity:not([hidden]) {
+    display: flex; align-items: center; gap: 7px; padding: 5px 9px;
+    border-radius: 7px; background: var(--bg-soft); border: 1px solid var(--line);
+    font-size: 12px; color: var(--text-2); line-height: 1.45;
+  }
+  .run-live-output .live-plan:not([hidden]) ~ .live-activity:not([hidden]),
+  .run-live-output .live-plan:not([hidden]) ~ .live-text:not([hidden]),
+  .run-live-output .live-activity:not([hidden]) ~ .live-text:not([hidden]),
+  .run-live-output .live-plan:not([hidden]) ~ .live-ask:not(:empty),
+  .run-live-output .live-activity:not([hidden]) ~ .live-ask:not(:empty),
+  .run-live-output .live-text:not([hidden]) ~ .live-ask:not(:empty) { margin-top: 10px; }
+  .la-dot { flex: none; width: 7px; height: 7px; border-radius: 50%;
+            background: var(--accent); animation: blink 1.2s infinite; }
+  .la-dot.wait { background: var(--warn); }
+  .la-dot.thinking { background: var(--muted); }
+  .la-tag { flex: none; font-size: 11px; font-weight: 600; color: var(--accent);
+            padding: 0 5px; border-radius: 4px; background: var(--accent-soft); }
+  .la-dot.wait + .la-tag { color: var(--warn); background: var(--warn-soft); }
+  .la-dot.thinking + .la-tag { color: var(--muted); background: var(--card); border: 1px solid var(--line); }
+  .la-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+             font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
   .run-live-output .live-ask .re-interaction + .re-interaction { margin-top: 8px; }
   .run-live-output .live-ask .re-k { margin-bottom: 4px; }
+  /* 执行步骤清单(plan/v1):用于动态实时气泡与过程卡片内的计划事件 */
+  .rp { white-space: normal; display: flex; flex-direction: column; gap: 6px;
+        font-size: 12.5px; color: var(--text); }
+  .rp-head { display: flex; align-items: center; gap: 8px; }
+  .rp-title { font-weight: 600; font-size: 12px; color: var(--text-2); }
+  .rp-count { font-size: 11.5px; font-weight: 600; color: var(--accent);
+              font-variant-numeric: tabular-nums; }
+  .rp-bar { flex: 1 1 80px; max-width: 180px; height: 5px; border-radius: 999px;
+            background: var(--line); overflow: hidden; }
+  .rp-bar i { display: block; height: 100%; background: var(--ok); border-radius: inherit;
+              transition: width .25s ease; }
+  .rp-note { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .markdown-body .rp-list, .rp-list { list-style: none; margin: 0; padding: 0;
+                                       display: flex; flex-direction: column; gap: 3px; }
+  .rp-step { display: flex; align-items: flex-start; gap: 7px; padding: 3px 6px;
+             border-radius: 6px; line-height: 1.45; }
+  .rp-mark { flex: none; width: 14px; text-align: center; font-size: 12px; line-height: 1.45; }
+  .rp-text { min-width: 0; word-break: break-word; }
+  .rp-step.is-done { color: var(--muted); }
+  .rp-step.is-done .rp-mark { color: var(--ok); font-weight: 700; }
+  .rp-step.is-in-progress { background: var(--accent-soft); color: var(--text); font-weight: 600; }
+  .rp-step.is-in-progress .rp-mark { color: var(--accent); animation: blink 1.2s infinite; }
+  .rp-step.is-pending { color: var(--text-2); }
+  .rp-step.is-pending .rp-mark { color: var(--muted); }
+  .rp-step.is-skipped { color: var(--muted); }
+  .rp-step.is-skipped .rp-text { text-decoration: line-through; }
+  .rp-step.is-failed { background: var(--bad-soft); color: var(--bad); }
+  .rp-step.is-failed .rp-mark { color: var(--bad); font-weight: 700; }
   .re { margin-top: 8px; white-space: pre-wrap; word-break: break-word;
         line-height: 1.55; }
   .re .re-k, .live-ask .re-k { display: inline-block; font-size: 10.5px; color: var(--muted);

@@ -2588,12 +2588,73 @@ class Store:
                         entry.run_id, entry.kind, entry.text, entry.created_at)
             self._conn.commit()
 
+    @classmethod
+    def _is_structured_event(cls, kind: str, content: str) -> bool:
+        if kind in cls.RUN_EVENT_STRUCTURED_KINDS:
+            return True
+        stripped = content.strip()
+        if kind == "plan" and stripped.startswith(("{", "[")):
+            return True
+        if kind == "tool" and stripped.startswith("{") and stripped.endswith("}"):
+            return True
+        return False
+
+    @staticmethod
+    def _normalize_stored_plan(content: str) -> Optional[dict]:
+        """解析落库的 plan/v1、旧版步骤数组或兼容期 update_steps 工具载荷。"""
+        stripped = str(content or "").strip()
+        if not stripped.startswith(("{", "[")):
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return None
+        explanation = ""
+        raw_steps = None
+        if isinstance(parsed, dict):
+            if parsed.get("schema") == "plan/v1" and isinstance(parsed.get("steps"), list):
+                raw_steps = parsed["steps"]
+                explanation = str(parsed.get("explanation") or "").strip()
+            elif parsed.get("name") == "update_steps" and isinstance(parsed.get("input"), dict):
+                raw_steps = parsed["input"].get("steps")
+            elif isinstance(parsed.get("plan"), list):
+                raw_steps = parsed["plan"]
+                explanation = str(parsed.get("explanation") or "").strip()
+        elif isinstance(parsed, list):
+            raw_steps = parsed
+        if not isinstance(raw_steps, list):
+            return None
+        status_map = {
+            "pending": "pending", "todo": "pending", "not_started": "pending", "queued": "pending",
+            "in_progress": "in_progress", "inprogress": "in_progress", "in-progress": "in_progress",
+            "running": "in_progress", "active": "in_progress", "working": "in_progress",
+            "done": "done", "completed": "done", "complete": "done", "finished": "done", "success": "done",
+            "skipped": "skipped", "cancelled": "skipped", "canceled": "skipped", "ignored": "skipped",
+            "failed": "failed", "error": "failed",
+        }
+        steps: list[dict[str, str]] = []
+        for item in raw_steps:
+            if isinstance(item, str) and item.strip():
+                steps.append({"title": item.strip(), "status": "pending"})
+            elif isinstance(item, dict):
+                title = str(item.get("title") or item.get("step") or item.get("content")
+                            or item.get("activeForm") or "").strip()
+                if title:
+                    raw_st = str(item.get("status") or "pending").strip().lower()
+                    steps.append({"title": title, "status": status_map.get(raw_st, "pending")})
+        if not steps:
+            return None
+        result: dict = {"schema": "plan/v1", "steps": steps}
+        if explanation:
+            result["explanation"] = explanation
+        return result
+
     def _write_run_event(self, run_id: int, kind: str, text: str,
                          created_at: float) -> None:
         """写一条逻辑事件,不提交;调用方持锁并负责 commit。"""
         text = self.redact_credentials(text)
-        # JSON 事件必须保持一行一个对象；相邻权限/用量事件不能字符串拼接。
-        if kind in self.RUN_EVENT_STRUCTURED_KINDS:
+        # JSON 事件必须保持一行一个对象；相邻权限/用量/结构化步骤事件不能字符串拼接。
+        if self._is_structured_event(kind, text):
             self._conn.execute(
                 "INSERT INTO run_events(run_id, kind, content, created_at) "
                 "VALUES(?,?,?,?)", (run_id, kind, text, created_at))
@@ -2601,9 +2662,10 @@ class Store:
         remaining = text
         while remaining:
             last = self._conn.execute(
-                "SELECT id, kind, LENGTH(content) AS n FROM run_events "
+                "SELECT id, kind, content, LENGTH(content) AS n FROM run_events "
                 "WHERE run_id=? ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
-            if last and last["kind"] == kind and last["n"] < self.RUN_EVENT_MAX:
+            if (last and last["kind"] == kind and last["n"] < self.RUN_EVENT_MAX
+                    and not self._is_structured_event(kind, str(last["content"]))):
                 capacity = self.RUN_EVENT_MAX - last["n"]
                 chunk, remaining = remaining[:capacity], remaining[capacity:]
                 if not self._append_redacted_across_boundary(int(last["id"]), chunk):
@@ -2669,7 +2731,8 @@ class Store:
             event = dict(row)
             previous = events[-1] if events else None
             if (previous and previous["kind"] == event["kind"]
-                    and event["kind"] not in self.RUN_EVENT_STRUCTURED_KINDS):
+                    and not self._is_structured_event(event["kind"], str(event["content"]))
+                    and not self._is_structured_event(previous["kind"], str(previous["content"]))):
                 # RUN_EVENT_MAX 只是物理存储边界，不应在任意字符处制造新的
                 # 用户可见日志。保留最新行 id，让前端仍能识别实时更新。
                 previous["content"] += event["content"]
@@ -2689,6 +2752,25 @@ class Store:
             "SELECT content FROM run_events WHERE run_id=? AND kind='text' "
             "ORDER BY id", (run_id,))
         return "".join(str(row["content"]) for row in rows)
+
+    def run_live_plan(self, run_id: int) -> Optional[dict]:
+        """返回本轮运行最新的结构化步骤清单(plan/v1),不受最近 N 行窗口限制。"""
+        self._flush_run_events()
+        rows = self._query(
+            "SELECT content FROM run_events WHERE run_id=? AND kind='plan' "
+            "ORDER BY id DESC LIMIT 10", (run_id,))
+        for row in rows:
+            plan = self._normalize_stored_plan(str(row["content"]))
+            if plan:
+                return plan
+        # 兼容重启前已在运行的旧 Antigravity 轮次(update_steps 记在 tool 里)
+        legacy = self._query(
+            "SELECT content FROM run_events WHERE run_id=? AND kind='tool' "
+            "AND content LIKE '%\"update_steps\"%' ORDER BY id DESC LIMIT 1",
+            (run_id,))
+        if legacy:
+            return self._normalize_stored_plan(str(legacy[0]["content"]))
+        return None
 
     def rewrite_run_events(self, run_id: int, transform: Callable[[str], str],
                            kinds: set[str]) -> int:

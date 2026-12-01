@@ -138,6 +138,50 @@ def build_usage(raw: object, *, turn: Optional[dict] = None, total: Optional[dic
     return payload
 
 
+# ---- 过程事件 ``plan`` 的统一结构 ----
+# 各 Runtime 的步骤清单 / 待办进度字段名与状态词不一致(Antigravity update_steps
+# 用 title/done,Codex turn/plan/updated 用 step/completed/inProgress,Claude
+# TodoWrite 用 content/completed)。工具知识留在各 provider:调用 build_plan()
+# 归一成 plan/v1 发出,前端只按这一结构排版。
+PLAN_SCHEMA = "plan/v1"
+_PLAN_STATUS_MAP = {
+    "pending": "pending", "todo": "pending", "not_started": "pending", "queued": "pending",
+    "in_progress": "in_progress", "inprogress": "in_progress", "in-progress": "in_progress",
+    "running": "in_progress", "active": "in_progress", "working": "in_progress",
+    "done": "done", "completed": "done", "complete": "done", "finished": "done", "success": "done",
+    "skipped": "skipped", "cancelled": "skipped", "canceled": "skipped", "ignored": "skipped",
+    "failed": "failed", "error": "failed",
+}
+
+
+def build_plan(items: object, *, explanation: object = None) -> dict:
+    """将步骤/待办列表归一为 ``plan/v1``;无有效步骤时返回空 dict(调用方不 emit)。"""
+    if not isinstance(items, list):
+        return {}
+    steps: list[dict[str, str]] = []
+    for item in items:
+        if isinstance(item, str):
+            title = item.strip()
+            status = "pending"
+        elif isinstance(item, dict):
+            title = str(
+                item.get("title") or item.get("step") or item.get("content")
+                or item.get("activeForm") or ""
+            ).strip()
+            raw_status = str(item.get("status") or "pending").strip().lower()
+            status = _PLAN_STATUS_MAP.get(raw_status, "pending")
+        else:
+            continue
+        if title:
+            steps.append({"title": title, "status": status})
+    if not steps:
+        return {}
+    payload: dict = {"schema": PLAN_SCHEMA, "steps": steps}
+    if isinstance(explanation, str) and explanation.strip():
+        payload["explanation"] = explanation.strip()
+    return payload
+
+
 @dataclass
 class _PendingResponse:
     ready: threading.Event = field(default_factory=threading.Event)

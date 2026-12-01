@@ -15,7 +15,7 @@ from .base import (RuntimeCapabilities, RuntimeExecutionInfo, RuntimeInstance,
                    RuntimeProvider, RuntimeUsageMetric, RuntimeUsageSnapshot,
                    RuntimeUsageWindow)
 from .native import (JsonLineProcess, OutputAssembler, RuntimeProtocolError,
-                     build_usage, emit_json, safe_emit, usage_section)
+                     build_plan, build_usage, emit_json, safe_emit, usage_section)
 
 
 def _unique_paths(paths: list[str]) -> list[str]:
@@ -411,10 +411,16 @@ class _CodexSession:
         if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
             safe_emit(emit, "thinking", str(params.get("delta") or ""))
             return
-        if method in ("item/plan/delta", "turn/plan/updated"):
-            safe_emit(emit, "plan", str(params.get("delta") or
-                                         json.dumps(params.get("plan") or params,
-                                                    ensure_ascii=False)))
+        if method == "item/plan/delta":
+            safe_emit(emit, "plan", str(params.get("delta") or ""))
+            return
+        if method == "turn/plan/updated":
+            plan = build_plan(params.get("plan"), explanation=params.get("explanation"))
+            if plan:
+                emit_json(emit, "plan", plan)
+            else:
+                safe_emit(emit, "plan", json.dumps(params.get("plan") or params,
+                                                   ensure_ascii=False))
             return
         if method == "item/started":
             self._emit_item(emit, params.get("item") or {}, completed=False)

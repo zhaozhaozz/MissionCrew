@@ -81,6 +81,47 @@ def test_run_live_output_survives_event_window(store):
     assert store.run_live_output(14) == "开头段落。结尾段落。"
 
 
+def test_run_live_plan_survives_event_window_and_preserves_structured_rows(store):
+    """相邻 plan/v1 与 JSON tool 事件不拼接;窗口滚动后 run_live_plan 仍返回最新步骤清单。"""
+    p1 = json.dumps({"schema": "plan/v1", "steps": [
+        {"title": "Step 1", "status": "in_progress"},
+        {"title": "Step 2", "status": "pending"},
+    ]}, ensure_ascii=False)
+    p2 = json.dumps({"schema": "plan/v1", "steps": [
+        {"title": "Step 1", "status": "done"},
+        {"title": "Step 2", "status": "in_progress"},
+    ]}, ensure_ascii=False)
+    store.append_run_event(20, "plan", p1)
+    store.append_run_event(20, "plan", p2)
+    store.append_run_event(20, "tool", json.dumps({"name": "read_file", "summary": "读取文件：a.py"}))
+    store.append_run_event(20, "tool", json.dumps({"name": "read_file", "summary": "读取文件：b.py"}))
+    initial = store.run_events(20)
+    assert [e["kind"] for e in initial] == ["plan", "plan", "tool", "tool"]
+
+    for i in range(230):
+        store.append_run_event(20, "thinking", f"t{i}")
+        store.append_run_event(20, "tool_result", f"ok {i}\n")
+    assert all(e["kind"] != "plan" for e in store.run_events(20))
+    live_plan = store.run_live_plan(20)
+    assert live_plan == {
+        "schema": "plan/v1",
+        "steps": [
+            {"title": "Step 1", "status": "done"},
+            {"title": "Step 2", "status": "in_progress"},
+        ],
+    }
+
+    # 兼容重启前记在 tool 里的旧 update_steps
+    store.append_run_event(21, "tool", json.dumps({
+        "name": "update_steps",
+        "input": {"steps": [{"status": "done", "title": "旧任务步骤"}]},
+    }, ensure_ascii=False))
+    assert store.run_live_plan(21) == {
+        "schema": "plan/v1",
+        "steps": [{"title": "旧任务步骤", "status": "done"}],
+    }
+
+
 def test_duplicate_reply_output_is_removed_exactly(store):
     store.append_run_event(10, "thinking", "先思考\n")
     store.append_run_event(10, "text", "最终回复")
@@ -516,3 +557,152 @@ def test_chat_ui_shows_execution_combo_and_folds_long_replies(seeded):
     assert ".mention.legal-mention" in css and "cursor: default" in css
     assert ".re-backend-agent" in css and ".rba-status.completed" in css
     assert '<span class="via">agent</span>' not in js
+
+
+def test_chat_ui_live_bubble_renders_plan_checklist_and_activity(seeded):
+    """动态气泡在仅有 update_steps/plan 或正在执行工具时即出现并实时更新，结束后移除。"""
+    client = TestClient(create_app())
+    run_js = client.get("/assets/js/run-events.js").text
+    css = client.get("/assets/css/app.css").text
+    assert 'const PLAN_SCHEMA = "plan/v1"' in run_js
+    assert ".run-live-output .live-plan:not([hidden])" in css
+    assert ".run-live-output .live-activity:not([hidden])" in css
+    assert ".rp-step.is-in-progress" in css
+
+    node = shutil.which("node")
+    assert node
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.children = [];
+    this.parentNode = null;
+    this._innerHTML = "";
+    this.textContent = "";
+  }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(val) {
+    this._innerHTML = String(val);
+    if (this.className.includes("run-live-output")) {
+      this._parts = {
+        ".body": new FakeEl("div"),
+        ".rc-live-state": new FakeEl("span"),
+        ".live-plan": new FakeEl("div"),
+        ".live-activity": new FakeEl("div"),
+        ".live-text": new FakeEl("div"),
+        ".live-ask": new FakeEl("div"),
+      };
+    }
+  }
+  after(node) { node.parentNode = this.parentNode; this.parentNode.children.push(node); }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+    this.parentNode = null;
+  }
+  querySelector(sel) {
+    if (this._parts && this._parts[sel]) return this._parts[sel];
+    const m = sel.match(/^\.run-live-output\[data-run-id="(\d+)"\]$/);
+    if (m) return this.children.find(c => String(c.dataset.runId) === m[1]) || null;
+    return null;
+  }
+}
+
+const pane = new FakeEl("div");
+const cardEl = new FakeEl("details");
+cardEl.parentNode = pane;
+pane.children.push(cardEl);
+const card = { el: cardEl, runStatus: "running" };
+const copiedArgs = [];
+
+const context = {
+  roleColor: { agy: "#4f5dd5" },
+  esc: s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])),
+  fmtBody: s => `<p>${s}</p>`,
+  syncMessageCopyButton: (_, text) => copiedArgs.push(text),
+  setInterval: () => 0,
+  document: {
+    createElement: tag => new FakeEl(tag),
+    querySelectorAll: () => [],
+  },
+  Date,
+  Map,
+  Set,
+  JSON,
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+const run = { id: 42, role_id: "agy", status: "running", created_at: Math.floor(Date.now() / 1000) - 5 };
+
+// 1. 尚无 text，仅有 update_steps(plan/v1) + 正在执行的工具 -> 立即建动态气泡
+const plan1 = {
+  schema: "plan/v1",
+  steps: [
+    { title: "检查远端日志", status: "in_progress" },
+    { title: "修复并验证", status: "pending" },
+  ],
+};
+const evs1 = [
+  { id: 1, kind: "plan", content: JSON.stringify(plan1) },
+  { id: 2, kind: "tool", content: JSON.stringify({ name: "run_command", summary: "执行命令：git status" }) },
+];
+context.syncRunLiveOutput(run, card, pane, evs1, "", plan1);
+const bubble = pane.querySelector('.run-live-output[data-run-id="42"]');
+assert.ok(bubble);
+assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 0/2");
+assert.strictEqual(bubble.querySelector(".live-plan").hidden, false);
+assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("检查远端日志"));
+assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("is-in-progress"));
+assert.strictEqual(bubble.querySelector(".live-activity").hidden, false);
+assert.ok(bubble.querySelector(".live-activity").innerHTML.includes("执行命令：git status"));
+assert.strictEqual(bubble.querySelector(".live-text").hidden, true);
+
+// 2. 步骤推进且工具结束 + 出现正文 -> 同一个气泡原地动态更新
+const plan2 = {
+  schema: "plan/v1",
+  steps: [
+    { title: "检查远端日志", status: "done" },
+    { title: "修复并验证", status: "in_progress" },
+  ],
+};
+const evs2 = [
+  ...evs1,
+  { id: 3, kind: "tool_result", content: JSON.stringify({ name: "run_command", output: "clean" }) },
+  { id: 4, kind: "plan", content: JSON.stringify(plan2) },
+  { id: 5, kind: "text", content: "已完成日志排查，正在修复代码。" },
+];
+context.syncRunLiveOutput(run, card, pane, evs2, "已完成日志排查，正在修复代码。", plan2);
+assert.strictEqual(pane.children.filter(c => c.className.includes("run-live-output")).length, 1);
+assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 1/2");
+assert.ok(bubble.querySelector(".live-plan").innerHTML.includes("is-done"));
+assert.strictEqual(bubble.querySelector(".live-activity").hidden, true);
+assert.strictEqual(bubble.querySelector(".live-text").hidden, false);
+assert.ok(bubble.querySelector(".live-text").innerHTML.includes("已完成日志排查"));
+
+// 3. 过程卡片内 plan 与 tool(含 summary) 均渲染友好预览
+const planEventHtml = context.renderRunEvent(run, { id: 4, kind: "plan", content: JSON.stringify(plan2) }, null);
+assert.ok(planEventHtml.includes("步骤 1/2 · 进行中：修复并验证"));
+assert.ok(planEventHtml.includes('class="rp"'));
+const toolEventHtml = context.renderRunEvent(run, evs1[1], null);
+assert.ok(toolEventHtml.includes("执行命令：git status"));
+
+// 4. 运行结束 -> 移除动态气泡
+card.runStatus = "done";
+context.syncRunLiveOutput({ ...run, status: "done" }, card, pane, evs2, "done", plan2);
+assert.strictEqual(pane.querySelector('.run-live-output[data-run-id="42"]'), null);
+console.log("LIVE_BUBBLE_OK");
+"""
+    js_path = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js" / "run-events.js"
+    proc = subprocess.run([node, "-e", script, str(js_path)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "LIVE_BUBBLE_OK" in proc.stdout
+
