@@ -267,6 +267,20 @@ def test_output_assembler_finalize_preserves_intermediate_segments():
     extra.finish_message()
     assert extra.finalize("最终结论。") == f"正在处理。{MESSAGE_DIVIDER}最终结论。"
 
+    # 真实 Antigravity 形态:result.response 把所有 step 用单个换行拼在一起,且末段自带 Markdown ---
+    agy_like = OutputAssembler()
+    agy_like.append("第一阶段进度。\n")
+    agy_like.finish_message()
+    agy_like.append("第二阶段进度。\n")
+    agy_like.finish_message()
+    final_report = "### 结论\n\n---\n\n### 详情"
+    agy_like.append(final_report)
+    agy_like.finish_message()
+    expected = f"第一阶段进度。\n{MESSAGE_DIVIDER}第二阶段进度。\n{MESSAGE_DIVIDER}{final_report}"
+    assert agy_like.finalize(f"第一阶段进度。\n第二阶段进度。\n{final_report}") == expected
+    # 真实 Claude 形态:result.result 只含末段,且末段自带 Markdown ---
+    assert agy_like.finalize(final_report) == expected
+
 
 def test_claude_streamed_intermediate_and_nonstreamed_final_both_preserved(tmp_path):
     """Claude 流式中间文字 + 工具调用 + 最终回复(含 result 仅含末段)全部保留并横线分隔。"""

@@ -30,6 +30,7 @@ class OutputAssembler:
 
     def __init__(self) -> None:
         self._parts: list[str] = []
+        self._segments: list[list[str]] = []  # 每条完整消息的原始分片(不含平台插入的横线)
         self._held = ""              # 当前消息出现实际内容前扣住的空白前缀
         self._message_open = False   # 当前消息已写出过非空白内容
         self._pending_divider = False
@@ -43,15 +44,18 @@ class OutputAssembler:
             return ""
         if self._message_open:
             self._parts.append(text)
+            self._segments[-1].append(text)
             return text
         self._held += text
         if not self._held.strip():
             return ""
-        emitted = (MESSAGE_DIVIDER if self._pending_divider else "") + self._held
+        raw_chunk = self._held
+        emitted = (MESSAGE_DIVIDER if self._pending_divider else "") + raw_chunk
         self._pending_divider = False
         self._held = ""
         self._message_open = True
         self._parts.append(emitted)
+        self._segments.append([raw_chunk])
         return emitted
 
     def finish_message(self) -> None:
@@ -64,9 +68,11 @@ class OutputAssembler:
     def finalize(self, fallback: str = "") -> str:
         """返回本轮完整聚合文本。
 
-        优先保留运行期间已经流式输出到实时气泡的全部段落(横线分隔);若协议
-        末尾的 result/response 字段携带了未曾流式输出过的补遗正文,在末尾补
-        横线拼入,确保最终结果不会丢失过程中出现过的任何文字。
+        优先保留运行期间已经流式输出到实时气泡的全部段落(横线分隔)。各
+        Runtime 的 result/response 形态不同(Claude 只含末段,Antigravity 会把
+        所有 agent_response 按换行拼在一起,且正文自身可能含 Markdown ``---``),
+        因此基于原始段落而非按 ``---`` 反拆比对:已被覆盖则直接返回,仅当
+        确实包含未流式输出过的补遗正文时再以横线拼在末尾。
         """
         tail = fallback.strip()
         assembled = self.text.strip()
@@ -74,8 +80,18 @@ class OutputAssembler:
             return tail
         if not tail:
             return assembled
-        last_segment = assembled.rsplit(MESSAGE_DIVIDER, 1)[-1].strip()
-        if tail == assembled or tail == last_segment or assembled.endswith(tail):
+        segments = ["".join(seg) for seg in self._segments]
+        last_segment = segments[-1].strip() if segments else ""
+        raw_concat = "".join(segments).strip()
+        if tail in (assembled, last_segment, raw_concat) or assembled.endswith(tail):
+            return assembled
+        # 容忍协议在段落拼接处的换行/空白差异(如 agy result.response 用单个 \n 拼接各步)
+        compact_tail = "".join(tail.split())
+        compact_raw = "".join(raw_concat.split())
+        compact_last = "".join(last_segment.split())
+        if (compact_tail
+                and (compact_tail in (compact_raw, compact_last)
+                     or compact_raw.endswith(compact_tail))):
             return assembled
         self.finish_message()
         self.append(tail)

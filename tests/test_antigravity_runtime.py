@@ -71,12 +71,13 @@ if scenario == "progress":
     emit("step_update", {"step_index": 12, "step_type": "tool", "state": "ACTIVE", "tool_name": "update_steps", "tool_info": {"name": "update_steps", "parameters": {"steps": s2}}})
     print("root agent idle; waiting up to 2562047h0m0s for 2 background task(s)", file=sys.stderr, flush=True)
 if scenario == "multi_response":
-    emit("step_update", {"step_index": 0, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "先检查一下配置。"})
+    # 真实 agy 形态:result.response 把多步 agent_response 按换行拼成整段,且末段可能自带 Markdown ---
+    emit("step_update", {"step_index": 0, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "先检查一下配置。\n"})
     emit("step_update", {"step_index": 0, "step_type": "agent_response", "state": "DONE"})
     emit("step_update", {"step_index": 1, "step_type": "tool", "state": "DONE", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "/cfg.py"}, "output": "ok"}})
-    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "已修复完成。"})
+    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "### 结论\n\n---\n\n已修复完成。"})
     emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "DONE"})
-    emit("result", {"conversation_id": sid, "status": "SUCCESS", "response": "已修复完成。"})
+    emit("result", {"conversation_id": sid, "status": "SUCCESS", "response": "先检查一下配置。\n### 结论\n\n---\n\n已修复完成。"})
     raise SystemExit(0)
 if scenario != "empty":
     emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "answer "})
@@ -192,12 +193,12 @@ def test_slow_event_consumer_still_reads_final_result(runtime, monkeypatch):
 
 
 def test_antigravity_preserves_intermediate_agent_responses_with_divider(runtime):
-    """Antigravity 中途输出的多段 agent_response 与最终 response 一并保留并以横线分隔。"""
+    """Antigravity 多步 agent_response 与完整拼接的 result.response 不重复拼接,且以横线分隔。"""
     provider, config, _, events = runtime
     config.env["SCENARIO"] = "multi_response"
     result = provider.start(config)
     assert result.success
-    assert result.output == "先检查一下配置。\n\n---\n\n已修复完成。"
+    assert result.output == "先检查一下配置。\n\n\n---\n\n### 结论\n\n---\n\n已修复完成。"
     assert "".join(text for kind, text in events if kind == "text") == result.output
 
 
