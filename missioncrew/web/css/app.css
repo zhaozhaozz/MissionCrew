@@ -347,21 +347,25 @@
                                                         background: var(--line); flex: 1; }
   .context-boundary span { white-space: nowrap; }
   @keyframes blink { 50% { opacity: .2; } }
-  /* 运行过程卡片:内联在触发消息下方,可折叠;过程流按事件类型着色 */
+  /* 运行过程卡片(Harness 风格):内联在触发消息下方,可折叠;实时展示配对工具输入输出与全量滚动历史 */
   .run-card { margin: -8px 0 16px 40px; max-width: 840px; font-size: 12.5px;
-              border: 1px dashed var(--line); border-radius: 10px;
+              border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
               background: var(--bg-soft); animation: fadeUp .18s ease; }
-  .run-card > summary { cursor: pointer; padding: 6px 12px; color: var(--muted);
-                        user-select: none; display: flex; align-items: center; gap: 8px; }
+  .run-card > summary { cursor: pointer; padding: 7px 12px; color: var(--muted);
+                        user-select: none; display: flex; align-items: center; gap: 7px;
+                        min-width: 0; }
+  .run-card > summary:hover { background: color-mix(in srgb, var(--card) 55%, transparent); }
   .run-card > summary::-webkit-details-marker { display: none; }
-  .run-card > summary::before { content: "▸"; font-size: 10px; transition: transform .15s; }
+  .run-card > summary::before { content: "▸"; font-size: 10px; flex: none; transition: transform .15s; }
   .run-card[open] > summary::before { transform: rotate(90deg); }
-  .rc-dot { font-size: 9px; }
+  .rc-dot { font-size: 9px; flex: none; }
   .rc-dot.live { color: var(--accent); animation: blink 1.2s infinite; }
   .rc-dot.done { color: var(--ok); }
   .rc-dot.failed { color: var(--bad); }
   .rc-dot.stopped { color: var(--warn); }
   .rc-dot.merged { color: var(--muted); }
+  .rc-trace-meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                   white-space: nowrap; color: var(--muted); font-size: 11.5px; }
   .rc-jump { flex: none; border: 0; padding: 0; background: none; cursor: pointer;
              font: inherit; color: var(--accent); }
   .rc-jump:hover { text-decoration: underline; }
@@ -373,9 +377,12 @@
              padding: 1px 10px; border-radius: 999px; cursor: pointer;
              transition: border-color .15s, background .15s; }
   .rc-stop:hover { border-color: var(--bad); background: var(--bad-soft); }
-  .rc-events { max-height: 320px; overflow-y: auto; padding: 2px 12px 10px;
-               border-top: 1px dashed var(--line); }
-  /* 运行中的实时动态气泡(Harness 风格):上下文/用量条 + 可折叠步骤 + 可折叠工具配对时间线 + 正文 */
+  .rc-events { max-height: 420px; overflow-y: auto; padding: 8px 10px 10px;
+               border-top: 1px solid var(--line); background: var(--card);
+               display: flex; flex-direction: column; gap: 6px; }
+  .rc-usage { flex: none; }
+  .rc-trace-list { max-height: none; overflow: visible; }
+  /* 运行中的实时动态气泡:展示实时上下文/用量、可折叠步骤清单、流式正文与待处理提问 */
   .run-live-output { margin-top: -6px; }
   .run-live-output .body { border: 1px solid var(--line-strong); border-left: 3px solid var(--accent);
                            background: var(--card); box-shadow: var(--shadow-sm); }
@@ -384,14 +391,10 @@
   .run-card .rc-elapsed, .run-live-output .rc-elapsed { font-variant-numeric: tabular-nums; }
   /* 气泡内各区块纵向间距 */
   .run-live-output .live-usage:not([hidden]) ~ .live-plan:not([hidden]),
-  .run-live-output .live-usage:not([hidden]) ~ .live-trace:not([hidden]),
   .run-live-output .live-usage:not([hidden]) ~ .live-text:not([hidden]),
   .run-live-output .live-usage:not([hidden]) ~ .live-ask:not(:empty),
-  .run-live-output .live-plan:not([hidden]) ~ .live-trace:not([hidden]),
   .run-live-output .live-plan:not([hidden]) ~ .live-text:not([hidden]),
   .run-live-output .live-plan:not([hidden]) ~ .live-ask:not(:empty),
-  .run-live-output .live-trace:not([hidden]) ~ .live-text:not([hidden]),
-  .run-live-output .live-trace:not([hidden]) ~ .live-ask:not(:empty),
   .run-live-output .live-text:not([hidden]) ~ .live-ask:not(:empty) { margin-top: 9px; }
 
   /* 1. 实时上下文窗口 & 用量条 */
@@ -440,6 +443,12 @@
   .lt-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
   .lt-item { border: 1px solid var(--line); border-radius: 7px; background: var(--card-2);
              overflow: hidden; font-size: 12px; }
+  .lt-meta { background: var(--bg-soft); }
+  .lt-meta .lt-title { color: var(--muted); font-weight: 400; }
+  .lt-plan .lt-mark { color: var(--accent); }
+  .lt-usage .lt-mark { color: var(--muted); }
+  .lt-interaction { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+  .lt-interaction .lt-mark { color: var(--accent); }
   .lt-tool.is-running { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .lt-tool.is-error { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
   .lt-sum { display: flex; align-items: center; gap: 7px; padding: 6px 9px;
@@ -486,6 +495,14 @@
                    white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
   .lt-agent { padding: 7px 9px; border-left: 2px solid var(--accent); background: var(--card); }
   .lt-status { display: flex; align-items: center; gap: 7px; padding: 6px 9px; background: var(--card); }
+  .lt-more, .rc-more { display: flex; justify-content: center; padding: 4px 0 6px;
+                       font-size: 11.5px; color: var(--muted); }
+  .lt-more.loading, .rc-more.loading { font-style: italic; }
+  .lt-more-btn { border: 1px dashed var(--line-strong); border-radius: 999px;
+                 background: var(--bg-soft); color: var(--muted); font-size: 11.5px;
+                 padding: 3px 12px; cursor: pointer; transition: all .15s; }
+  .lt-more-btn:hover { border-color: var(--accent); color: var(--accent);
+                       background: var(--accent-soft); }
 
   .la-dot { flex: none; width: 7px; height: 7px; border-radius: 50%;
             background: var(--accent); animation: blink 1.2s infinite; }

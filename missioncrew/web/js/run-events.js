@@ -43,6 +43,7 @@ function runSummary(run) {
     <b style="color:${roleColor[run.role_id] || "var(--muted)"}">@${esc(run.role_id)}</b>
     <span class="muted">${combo} · ${st}${secs}${
       run.merged_count ? ` · 合并处理 ${run.merged_count + 1} 条消息` : ""}</span>
+    <span class="rc-trace-meta"></span>
     ${run.error ? `<span class="rc-err">${esc(run.error).slice(0, 120)}</span>` : ""}
     ${live ? `<button class="rc-stop" data-run-id="${run.id}" title="停止本次运行并终止其 Runtime 进程(原生会话保留)"
       onclick="stopChatRun(event, this.dataset.runId)">停止</button>` : ""}`;
@@ -357,9 +358,9 @@ function parsePlainToolLine(line) {
   return { name, arg: rest, inputText: rest };
 }
 
-/* 把扁平过程事件流按时间配对为结构化时间线:
+/* 把原始 run_events 按时间配对为 Harness 结构化过程列表(直接替换原 run-card 展示):
    每次工具调用(tool)与对应的返回(tool_result)合并成同一张卡片,
-   同时归并 thinking / file_change / backend_agent / 后台等待状态。 */
+   同时呈现思考、步骤清单、文件变更、后台 Agent、权限交互、用量与调试元信息。 */
 function pairRunTraceItems(events) {
   const items = [];
   const pendingByCallId = new Map();
@@ -367,6 +368,7 @@ function pairRunTraceItems(events) {
   const pendingQueue = [];
   const agentItems = new Map();
   let lastMatchedTool = null;
+  let latestUsageItem = null;
 
   const enqueueTool = item => {
     items.push(item);
@@ -412,8 +414,23 @@ function pairRunTraceItems(events) {
       continue;
     }
 
+    if (ev.kind === "plan") {
+      const plan = parsePlanPayload(ev.content);
+      if (plan) {
+        items.push({ type: "plan", key: `plan:${ev.id}`, plan, preview: planPreviewText(plan) });
+      } else if (String(ev.content || "").trim()) {
+        items.push({ type: "meta", key: `plan:${ev.id}`, kind: "plan",
+                     label: "计划", preview: firstLineClip(ev.content, 82), text: String(ev.content) });
+      }
+      continue;
+    }
+
     if (ev.kind === "tool") {
-      if (parsePlanPayload(ev.content)) continue;   // update_steps 由 .live-plan 独立展示
+      const plan = parsePlanPayload(ev.content);
+      if (plan) {
+        items.push({ type: "plan", key: `plan:${ev.id}`, plan, preview: planPreviewText(plan) });
+        continue;
+      }
       const payload = parseStructuredRunEvent(ev);
       if (payload && typeof payload === "object") {
         const name = String(payload.name || "tool").trim();
@@ -544,6 +561,29 @@ function pairRunTraceItems(events) {
       continue;
     }
 
+    if (ev.kind === "permission_request" || ev.kind === "user_input_request") {
+      const payload = parseStructuredRunEvent(ev);
+      if (payload) {
+        items.push({ type: "interaction", key: `int:${ev.id}`, event: ev, payload });
+      }
+      continue;
+    }
+
+    if (ev.kind === "usage") {
+      // 回合中可能每步上报一次 usage:只保留最新一份用量卡片在过程里,避免刷屏
+      const payload = parseStructuredRunEvent(ev);
+      if (payload) {
+        if (latestUsageItem) {
+          latestUsageItem.payload = payload;
+          latestUsageItem.event = ev;
+        } else {
+          latestUsageItem = { type: "usage", key: "usage:latest", event: ev, payload };
+          items.push(latestUsageItem);
+        }
+      }
+      continue;
+    }
+
     if (ev.kind === "status" || ev.kind === "stderr") {
       const raw = String(ev.content || "").trim();
       if (!raw) continue;
@@ -569,7 +609,27 @@ function pairRunTraceItems(events) {
         const prev = items[items.length - 1];
         if (prev?.type === "status" && prev.text === line) continue;
         items.push({ type: "status", key: `st:${ev.id}`, tone: "wait", label: "等待中", text: line });
+        continue;
       }
+      items.push({
+        type: "meta", key: `meta:${ev.id}`, kind: ev.kind,
+        label: ev.kind === "stderr" ? "日志" : "状态",
+        preview: firstLineClip(raw, 88), text: raw,
+      });
+      continue;
+    }
+
+    if (ev.kind === "command" || ev.kind === "input" || ev.kind === "stdout" || ev.kind === "text") {
+      const raw = String(ev.content || "").trim();
+      if (!raw) continue;
+      const meta = RUN_EVENT_META[ev.kind] || { label: ev.kind, cls: "re-status" };
+      const preview = ev.kind === "input"
+        ? `${String(ev.content || "").length.toLocaleString()} 字符 · 完整输入`
+        : firstLineClip(raw, 88);
+      items.push({
+        type: "meta", key: `meta:${ev.id}`, kind: ev.kind,
+        label: meta.label, preview, text: String(ev.content || ""),
+      });
     }
   }
   return items;
@@ -638,7 +698,7 @@ function renderLivePlanBox(plan, isOpen) {
   `</details>`;
 }
 
-function renderTraceItemHtml(item, openItems) {
+function renderTraceItemHtml(item, openItems, run = null) {
   const isOpen = openItems?.has(item.key) ? " open" : "";
   if (item.type === "tool") {
     const st = item.state || "done";
@@ -677,6 +737,13 @@ function renderTraceItemHtml(item, openItems) {
       `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
       `<div class="lt-body"><div class="lt-think-text">${esc(clipTraceText(item.text, 5000))}</div></div></details>`;
   }
+  if (item.type === "plan") {
+    return `<details class="lt-item lt-plan" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">☑</span>` +
+      `<span class="lt-kind">步骤</span><span class="lt-title">${esc(item.preview)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body">${renderPlanPayload(item.plan)}</div></details>`;
+  }
   if (item.type === "file") {
     return `<details class="lt-item lt-file" data-trace-key="${esc(item.key)}"${isOpen}>` +
       `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">✎</span>` +
@@ -688,45 +755,129 @@ function renderTraceItemHtml(item, openItems) {
     const status = item.payload.status || "running";
     return `<div class="lt-item lt-agent is-${esc(status)}">${renderBackendAgent(item.payload)}</div>`;
   }
+  if (item.type === "interaction" && run) {
+    const pending = (item.payload.status || "pending") === "pending";
+    const label = RUN_EVENT_META[item.event.kind]?.label || "交互";
+    const statusText = pending
+      ? (item.event.kind === "user_input_request" ? "等待用户回答" : "等待用户决定")
+      : `已处理 · ${item.payload.status || ""}`;
+    const body = item.event.kind === "permission_request"
+      ? renderPermissionRequest(run, item.event, item.payload)
+      : renderUserInputRequest(run, item.event, item.payload, "card");
+    return `<details class="lt-item lt-interaction" data-trace-key="${esc(item.key)}"${pending || isOpen ? " open" : ""}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">!</span>` +
+      `<span class="lt-kind">${esc(label)}</span><span class="lt-title">${esc(statusText)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body"><div class="re-interaction">${body}</div></div></details>`;
+  }
+  if (item.type === "usage") {
+    const friendly = renderUsagePayload(item.payload);
+    const preview = friendly ? friendly.preview : "Token 用量";
+    const body = friendly ? friendly.html : `<pre class="lt-code">${esc(JSON.stringify(item.payload, null, 2))}</pre>`;
+    return `<details class="lt-item lt-usage" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-mark" aria-hidden="true">◎</span>` +
+      `<span class="lt-kind">用量</span><span class="lt-title">${esc(preview)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body">${body}</div></details>`;
+  }
+  if (item.type === "meta") {
+    return `<details class="lt-item lt-meta is-${esc(item.kind || "status")}" data-trace-key="${esc(item.key)}"${isOpen}>` +
+      `<summary class="lt-sum"><span class="lt-kind">${esc(item.label)}</span>` +
+      `<span class="lt-title">${esc(item.preview)}</span>` +
+      `<span class="lt-toggle" aria-hidden="true"></span></summary>` +
+      `<div class="lt-body"><pre class="lt-code">${esc(clipTraceText(item.text, 12000))}</pre></div></details>`;
+  }
   return `<div class="lt-item lt-status is-${esc(item.tone || "info")}">` +
     `<span class="la-dot ${esc(item.tone || "")}" aria-hidden="true"></span>` +
     `<span class="la-tag">${esc(item.label || "状态")}</span>` +
     `<span class="la-text">${esc(item.text)}</span></div>`;
 }
 
-function renderLiveTraceBox(items, isOpen, openItems) {
+function summarizeRunCardTrace(items) {
   const toolItems = items.filter(i => i.type === "tool");
   const runningTool = [...toolItems].reverse().find(i => i.state === "running");
-  const activeAgent = [...items].reverse().find(
-    i => i.type === "agent" && ["running", "progress", "waiting"].includes(i.payload.status || "running"));
-  const last = items[items.length - 1];
-  const isActive = Boolean(runningTool || activeAgent || last?.type === "status" || last?.type === "thinking");
-
-  const stats = [];
-  if (toolItems.length) stats.push(`${toolItems.length} 次工具调用`);
-  const thinkCount = items.filter(i => i.type === "thinking").length;
-  if (thinkCount) stats.push(`${thinkCount} 段思考`);
   const errCount = toolItems.filter(i => i.state === "error").length;
-  if (errCount) stats.push(`${errCount} 项失败`);
+  const parts = [];
+  if (toolItems.length) parts.push(`${toolItems.length} 次工具`);
+  if (errCount) parts.push(`${errCount} 失败`);
+  if (runningTool) parts.push(`正在：${runningTool.title}`);
+  return parts.length ? ` · ${parts.join(" · ")}` : "";
+}
 
-  let liveHint = "";
-  if (runningTool) liveHint = `正在执行：${runningTool.title}`;
-  else if (activeAgent) liveHint = `后台任务：${activeAgent.payload.description || activeAgent.payload.agent_type || "运行中"}`;
-  else if (last?.type === "status") liveHint = last.text;
-  else if (last?.type === "thinking") liveHint = `思考中：${last.preview}`;
-  else if (last?.type === "tool") liveHint = `最近完成：${last.title}`;
+/* ---- 过程事件分页合并与向上滚动加载 ----
+   数据库全量保存所有 run_events;前端首屏拉最新 200 行,向上滚到顶时按 before_id
+   动态拉取更早页面并原地锚定滚动位置;后续实时轮询增量拼接尾部,不冲掉已加载的历史。 */
+const RUN_EVENTS_PAGE_SIZE = 200;
+const RUN_EVENT_STRUCTURED_KINDS = new Set([
+  "permission_request", "user_input_request", "usage", "backend_agent",
+]);
 
-  const bodyHtml = items.map(item => renderTraceItemHtml(item, openItems)).join("");
-  return `<details class="live-block live-trace-box${isActive ? " is-active" : ""}"${isOpen ? " open" : ""}>` +
-    `<summary class="lb-sum">` +
-      `<span class="lb-caret" aria-hidden="true"></span>` +
-      `<span class="lt-pulse${isActive ? " active" : ""}" aria-hidden="true"></span>` +
-      `<span class="lb-title">执行过程</span>` +
-      (stats.length ? `<span class="lb-stats">${esc(stats.join(" · "))}</span>` : "") +
-      (liveHint ? `<span class="lb-hint">${esc(liveHint)}</span>` : "") +
-    `</summary>` +
-    `<div class="lb-body lt-list">${bodyHtml}</div>` +
-  `</details>`;
+function isStructuredRunEvent(kind, content) {
+  if (RUN_EVENT_STRUCTURED_KINDS.has(kind)) return true;
+  const trimmed = String(content || "").trim();
+  if (kind === "plan" && (trimmed.startsWith("{") || trimmed.startsWith("["))) return true;
+  if (kind === "tool" && trimmed.startsWith("{") && trimmed.endsWith("}")) return true;
+  return false;
+}
+
+function concatRunEventPages(older, newer) {
+  const left = (older || []).map(e => ({ ...e }));
+  const right = (newer || []).map(e => ({ ...e }));
+  if (!left.length) return right;
+  if (!right.length) return left;
+  const tail = left[left.length - 1];
+  const head = right[0];
+  if (tail.kind === head.kind
+      && !isStructuredRunEvent(tail.kind, tail.content)
+      && !isStructuredRunEvent(head.kind, head.content)) {
+    // 跨分页边界被拆开的 8000 字符大文本段,拼回一条完整逻辑事件
+    tail.content = String(tail.content || "") + String(head.content || "");
+    tail.id = head.id;
+    return [...left, ...right.slice(1)];
+  }
+  return [...left, ...right];
+}
+
+function mergeLatestRunEventPage(card, page) {
+  const incoming = Array.isArray(page?.events) ? page.events : [];
+  const pageOldest = page?.oldest_id != null ? Number(page.oldest_id) : null;
+  const totalRows = page?.total_rows != null ? Number(page.total_rows) : (card.totalRows || 0);
+  const existing = card.events || [];
+  const existingOldest = card.oldestId != null ? Number(card.oldestId) : null;
+
+  if (!existing.length || existingOldest === null || pageOldest === null || pageOldest <= existingOldest) {
+    return {
+      events: incoming,
+      oldestId: pageOldest,
+      hasMore: Boolean(page?.has_more),
+      totalRows,
+    };
+  }
+  // 用户已向上加载了更早历史(existingOldest < pageOldest):若首尾连续则保留旧前缀并拼接最新页
+  const latestExistingId = Number(existing[existing.length - 1]?.id || 0);
+  if (pageOldest > latestExistingId + 1) {
+    return {
+      events: incoming,
+      oldestId: pageOldest,
+      hasMore: Boolean(page?.has_more),
+      totalRows,
+    };
+  }
+  const olderPrefix = existing.filter(ev => Number(ev.id) < pageOldest);
+  const straddling = existing.find(
+    ev => Number(ev.first_id ?? ev.id) < pageOldest && Number(ev.id) >= pageOldest);
+  const tailEvents = incoming.slice();
+  if (straddling && tailEvents.length && straddling.kind === tailEvents[0].kind
+      && Number(straddling.id) === Number(tailEvents[0].id)
+      && String(straddling.content || "").length > String(tailEvents[0].content || "").length) {
+    tailEvents[0] = { ...straddling };
+  }
+  return {
+    events: concatRunEventPages(olderPrefix, tailEvents),
+    oldestId: existingOldest,
+    hasMore: Boolean(card.hasMore),
+    totalRows,
+  };
 }
 
 /* ---- 用量事件 ----
@@ -973,9 +1124,9 @@ function tickRunElapsed() {
 // 运行结束后卡片切为固定耗时、实时框移除,平时无匹配元素,每秒一次的扫描开销可忽略
 setInterval(tickRunElapsed, 1000);
 
-/* 运行期间的实时动态气泡(Harness 风格):把上下文/用量条、可折叠执行步骤清单、
-   可折叠执行过程(思考 + 工具输入/输出配对卡片)、实时 Markdown 正文与待处理提问
-   聚合成一个跟随更新的气泡;运行结束后移除,由正式发布的 Agent 消息接替展示。 */
+/* 运行期间的实时动态气泡:只放面向人的实时输出(上下文/用量条、可折叠 update_steps
+   执行步骤清单、实时 Markdown 正文与待处理提问);工具调用/思考等执行过程统一留在上方
+   .run-card 中以 Harness 配对形式实时更新,不再重复展示第二套执行过程。 */
 function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null, liveUsage = null) {
   const existing = pane.querySelector(`.run-live-output[data-run-id="${run.id}"]`);
   // 以 card 上同步记录的最新状态为准:事件请求在途时运行可能已经结束,
@@ -989,12 +1140,9 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
   const asks = live ? pendingInteractions(events) : [];
   const plan = live ? extractLivePlan(events, livePlan) : null;
   const usage = live ? extractLiveUsage(events, liveUsage) : null;
-  const traceItems = live ? pairRunTraceItems(events) : [];
-  if (!text.trim() && !asks.length && !plan && !usage && !traceItems.length) { existing?.remove(); return; }
+  if (!text.trim() && !asks.length && !plan && !usage) { existing?.remove(); return; }
 
-  card.openTraceItems ||= new Set();
   if (card.livePlanOpen === undefined) card.livePlanOpen = true;
-  if (card.liveTraceOpen === undefined) card.liveTraceOpen = !text.trim();
 
   let bubble = existing;
   if (!bubble) {
@@ -1006,15 +1154,12 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
       <div class="msg-main">
         <div class="head"><span class="author" style="color:${esc(color)}">@${esc(run.role_id)}</span>
           <span class="via"><span class="rc-live-state">运行中</span> · 已用 ${runElapsedHtml(run)}</span></div>
-        <div class="body markdown-body"><div class="live-usage" hidden></div><div class="live-plan" hidden></div><div class="live-trace" hidden></div><div class="live-text markdown-body" hidden></div><div class="live-ask"></div></div>
+        <div class="body markdown-body"><div class="live-usage" hidden></div><div class="live-plan" hidden></div><div class="live-text markdown-body" hidden></div><div class="live-ask"></div></div>
       </div>`;
     // 多个 Agent 并行时各自的输出框以角色色左描边区分归属
     bubble.querySelector(".body").style.borderLeftColor = color;
     card.el.after(bubble);
   }
-  // 实时气泡就位后默认收起上方原始事件日志卡(若用户未手动展开),避免上下重复刷屏
-  if (live && !card.userToggled) card.el.open = false;
-
   bubble.querySelector(".rc-live-state").textContent = liveStateLabel(asks, plan);
 
   // 1. 实时上下文窗口 & Token 用量条
@@ -1041,47 +1186,7 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
     }
   }
 
-  // 3. 可折叠执行过程(思考 + 工具输入/输出配对卡片):保留折叠态与滚动位置
-  const traceEl = bubble.querySelector(".live-trace");
-  if (traceEl) {
-    const traceKey = traceItems.length
-      ? JSON.stringify(traceItems.map(i => [
-          i.key, i.state || "", i.title || i.preview || "",
-          (i.outputText || "").length, (i.errorText || "").length,
-          i.payload?.status || "", i.text?.length || 0,
-        ]))
-      : "";
-    traceEl.hidden = !traceItems.length;
-    if (traceEl.dataset.traceKey !== traceKey) {
-      const prevList = traceEl.querySelector(".lt-list");
-      const stickBottom = !prevList
-        || prevList.scrollHeight - prevList.scrollTop - prevList.clientHeight < 36;
-      const prevScrollTop = prevList ? prevList.scrollTop : 0;
-      traceEl.dataset.traceKey = traceKey;
-      traceEl.innerHTML = traceItems.length
-        ? renderLiveTraceBox(traceItems, card.liveTraceOpen, card.openTraceItems) : "";
-      const outer = traceEl.querySelector(".live-trace-box");
-      if (outer) {
-        outer.addEventListener("toggle", () => {
-          card.liveTraceOpen = outer.open;
-          if (outer.open) {
-            const list = outer.querySelector(".lt-list");
-            if (list) list.scrollTop = list.scrollHeight;
-          }
-        });
-      }
-      traceEl.querySelectorAll("details.lt-item[data-trace-key]").forEach(el => {
-        el.addEventListener("toggle", () => {
-          if (el.open) card.openTraceItems.add(el.dataset.traceKey);
-          else card.openTraceItems.delete(el.dataset.traceKey);
-        });
-      });
-      const nextList = traceEl.querySelector(".lt-list");
-      if (nextList) nextList.scrollTop = stickBottom ? nextList.scrollHeight : prevScrollTop;
-    }
-  }
-
-  // 4. 实时 Markdown 正文:正文未变化时不重建 DOM,保留用户的划选状态
+  // 3. 实时 Markdown 正文:正文未变化时不重建 DOM,保留用户的划选状态
   const textEl = bubble.querySelector(".live-text");
   const hasText = Boolean(text.trim());
   textEl.hidden = !hasText;
@@ -1092,7 +1197,7 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
   }
   syncMessageCopyButton(bubble, text);
 
-  // 5. 提问表单只在待处理请求集合变化时重建:轮询刷新不能清掉用户已选/已填的回答
+  // 4. 提问表单只在待处理请求集合变化时重建:轮询刷新不能清掉用户已选/已填的回答
   const askEl = bubble.querySelector(".live-ask");
   const askKey = asks.map(a => a.payload.request_id).join(",");
   if (askEl.dataset.askKey !== askKey) {
@@ -1101,42 +1206,107 @@ function syncRunLiveOutput(run, card, pane, events, liveOutput, livePlan = null,
   }
 }
 
+/* 将原 .run-card 的事件体直接渲染为 Harness 实时过程视图:
+   工具输入/输出配对成卡片 + 思考/文件/步骤/后台任务 + 上滑加载全量历史 + 上下文用量条。 */
+function paintRunCardBody(run, card, events, liveUsage = null) {
+  card.openTraceItems ||= new Set();
+  const body = card.el.querySelector(".rc-events");
+  const items = pairRunTraceItems(events);
+  const usage = extractLiveUsage(events, liveUsage);
+  const usageHtml = usage ? `<div class="rc-usage">${renderLiveUsageBar(usage)}</div>` : "";
+  const moreHtml = card.loadingEarlier
+    ? `<div class="rc-more loading">正在加载更早记录…</div>`
+    : card.hasMore
+      ? `<div class="rc-more"><button type="button" class="lt-more-btn" onclick="loadEarlierRunEvents(${Number(run.id)})">↑ 上滑或点击加载更早记录${card.totalRows ? `（共 ${card.totalRows} 条事件）` : ""}</button></div>`
+      : "";
+  const listHtml = items.length
+    ? `<div class="lt-list rc-trace-list">${items.map(item => renderTraceItemHtml(item, card.openTraceItems, run)).join("")}</div>`
+    : `<div class="re re-status">(暂无过程输出)</div>`;
+  body.innerHTML = usageHtml + moreHtml + listHtml;
+  card.latestEventId = events.length ? String(events[events.length - 1].id) : "";
+
+  card.traceMetaText = summarizeRunCardTrace(items);
+  const metaEl = card.el.querySelector(".rc-trace-meta");
+  if (metaEl) metaEl.textContent = card.traceMetaText;
+
+  if (!body.dataset.scrollBound) {
+    body.dataset.scrollBound = "1";
+    body.addEventListener("scroll", () => {
+      if (body.scrollTop < 48 && card.hasMore && !card.loadingEarlier) {
+        void loadEarlierRunEvents(run.id);
+      }
+    });
+  }
+  body.querySelectorAll("details.lt-item[data-trace-key]").forEach(el => {
+    el.addEventListener("toggle", () => {
+      if (el.open) card.openTraceItems.add(el.dataset.traceKey);
+      else card.openTraceItems.delete(el.dataset.traceKey);
+    });
+  });
+}
+
+async function loadEarlierRunEvents(runId) {
+  const id = Number(runId);
+  const card = runCards.get(id)
+    || (typeof findConfigChatRunCard === "function" ? findConfigChatRunCard(id) : null);
+  if (!card || card.loadingEarlier || !card.hasMore || card.oldestId == null) return false;
+  const run = card.run || { id, role_id: "", status: card.runStatus || "done" };
+  card.loadingEarlier = true;
+  const body = card.el.querySelector(".rc-events");
+  const rcBtn = body?.querySelector(".rc-more");
+  if (rcBtn) { rcBtn.className = "rc-more loading"; rcBtn.textContent = "正在加载更早记录…"; }
+  try {
+    const r = await fetch(`/api/chat/runs/${id}/events?limit=${RUN_EVENTS_PAGE_SIZE}&before_id=${encodeURIComponent(card.oldestId)}`);
+    if (!r.ok) return false;
+    const older = await r.json();
+    const olderEvents = Array.isArray(older.events) ? older.events : [];
+    const rcPrevHeight = body ? body.scrollHeight : 0;
+    const rcPrevTop = body ? body.scrollTop : 0;
+    card.events = concatRunEventPages(olderEvents, card.events || []);
+    if (older.oldest_id != null) card.oldestId = Number(older.oldest_id);
+    card.hasMore = Boolean(older.has_more);
+    if (older.total_rows != null) card.totalRows = Number(older.total_rows);
+    card.loadingEarlier = false;
+    paintRunCardBody(run, card, card.events, card.liveUsage);
+    if (body) body.scrollTop = rcPrevTop + (body.scrollHeight - rcPrevHeight);
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    if (card.loadingEarlier) {
+      card.loadingEarlier = false;
+      paintRunCardBody(run, card, card.events || [], card.liveUsage);
+    }
+  }
+}
+
 async function renderRunEvents(run, card, pane = document.getElementById("msgs")) {
   // 静默拉取(不弹 toast,服务重启间隙下轮重试);成功才返回 true,
   // 调用方据此提交 card.key,失败时下轮按 key 未变化重试
   try {
-    const r = await fetch(`/api/chat/runs/${run.id}/events`);
+    const r = await fetch(`/api/chat/runs/${run.id}/events?limit=${RUN_EVENTS_PAGE_SIZE}`);
     if (!r.ok) return false;
     const d = await r.json();
+    card.run = run;
+    card.pane = pane;
+    card.liveOutput = d.live_output;
+    card.livePlan = d.live_plan;
+    card.liveUsage = d.live_usage;
+    const merged = mergeLatestRunEventPage(card, d);
+    card.events = merged.events;
+    card.oldestId = merged.oldestId;
+    card.hasMore = merged.hasMore;
+    card.totalRows = merged.totalRows;
+
     const outerNear = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 120;
     const body = card.el.querySelector(".rc-events");
     const innerNear = !body.childElementCount ||
       body.scrollHeight - body.scrollTop - body.clientHeight < 40;
-    const events = d.events;
-    const latestEventId = events.length ? String(events[events.length - 1].id) : "";
-    const newItem = latestEventId && latestEventId !== card.latestEventId;
-    const openEventId = newItem ? latestEventId
-      : card.openEventId === undefined ? latestEventId : card.openEventId;
-    body.innerHTML = events.map(e => renderRunEvent(run, e, openEventId)).join("")
-      || `<div class="re re-status">(暂无过程输出)</div>`;
-    card.latestEventId = latestEventId;
-    card.openEventId = openEventId;
-    body.querySelectorAll(".re-fold").forEach(details => {
-      details.addEventListener("toggle", () => {
-        const eventId = details.dataset.eventId;
-        if (details.open) {
-          body.querySelectorAll(".re-fold[open]").forEach(other => {
-            if (other !== details) other.open = false;
-          });
-          card.openEventId = eventId;
-        } else if (card.openEventId === eventId) {
-          card.openEventId = null;
-        }
-      });
-    });
-    syncRunLiveOutput(run, card, pane, events, d.live_output, d.live_plan, d.live_usage);
+    const prevRcTop = body.scrollTop;
+    paintRunCardBody(run, card, card.events, d.live_usage);
+    syncRunLiveOutput(run, card, pane, card.events, d.live_output, d.live_plan, d.live_usage);
     // 内外滚动都只在原本贴底时跟随,不打断正在回看历史的读者
-    if (innerNear) body.scrollTop = body.scrollHeight;
+    body.scrollTop = innerNear ? body.scrollHeight : prevRcTop;
     if (outerNear) pane.scrollTop = pane.scrollHeight;
     return true;
   } catch (_) { return false; }
@@ -1185,6 +1355,8 @@ function syncRuns(runs, surface = null) {
       run.effort || ""}:${run.finished_at || ""}:${run.merged_count || 0}:${run.error || ""}`;
     if (card.summaryKey !== summaryKey) {
       card.el.querySelector("summary").innerHTML = runSummary(run);
+      const meta = card.el.querySelector(".rc-trace-meta");
+      if (meta && card.traceMetaText) meta.textContent = card.traceMetaText;
       if (!card.userToggled) card.el.open = live;   // 运行中自动展开,结束自动收起
       card.summaryKey = summaryKey;
     }

@@ -36,9 +36,9 @@ class PendingRunEvent:
 
 class RunEventBuffer:
     def __init__(self, drain: Callable[[], None],
-                 mergeable: Callable[[str], bool], interval: float = 0.25):
+                 mergeable: Callable[[str, str], bool], interval: float = 0.25):
         """``drain`` 由 Store 提供:持数据库锁调用 ``take()`` 并写入,保证批次之间
-        不会乱序;``mergeable`` 判断某类事件能否与相邻同类事件拼接。"""
+        不会乱序;``mergeable`` 判断某条事件能否与相邻同类事件拼接。"""
         self._drain = drain
         self._mergeable = mergeable
         self._interval = interval
@@ -47,10 +47,18 @@ class RunEventBuffer:
         self._tail: dict[int, PendingRunEvent] = {}   # run_id -> 该运行最后一条待写事件
         self._flusher: Optional[threading.Thread] = None
 
+    def _can_merge(self, kind: str, text: str) -> bool:
+        try:
+            return bool(self._mergeable(kind, text))
+        except TypeError:
+            return bool(self._mergeable(kind))
+
     def add(self, run_id: int, kind: str, text: str) -> None:
         with self._lock:
             last = self._tail.get(run_id)
-            if last is not None and last.kind == kind and self._mergeable(kind):
+            if (last is not None and last.kind == kind
+                    and self._can_merge(kind, text)
+                    and self._can_merge(kind, last.parts[0] if last.parts else "")):
                 last.parts.append(text)
             else:
                 entry = PendingRunEvent(run_id, kind, time.time(), [text])

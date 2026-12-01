@@ -160,8 +160,8 @@ def test_live_output_box_shows_pending_questions(seeded):
     css = client.get("/assets/css/app.css").text
     assert "function pendingInteractions(events)" in js
     assert "function renderLiveInteraction(run, { event, payload })" in js
-    # 没有正文只有提问/步骤/用量/过程也要建框;表单只在请求集合变化时重建,轮询不清掉已填回答
-    assert "if (!text.trim() && !asks.length && !plan && !usage && !traceItems.length) { existing?.remove(); return; }" in js
+    # 没有正文只有提问/步骤/用量也要建框;表单只在请求集合变化时重建,轮询不清掉已填回答
+    assert "if (!text.trim() && !asks.length && !plan && !usage) { existing?.remove(); return; }" in js
     assert 'class="live-text markdown-body"' in js and 'class="live-ask"' in js
     assert "askEl.dataset.askKey !== askKey" in js
     # 同一提问在过程卡片与实时框各有一份表单,单选/多选的 name 按渲染面命名空间

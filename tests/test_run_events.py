@@ -133,6 +133,218 @@ def test_run_live_plan_survives_event_window_and_preserves_structured_rows(store
     assert store.run_live_usage(22)["context_window"] == 200000
 
 
+def test_run_events_pagination_api_full_history(seeded):
+    """数据库全量保存过程事件，/api/chat/runs/{id}/events 支持 before_id 游标完整向前翻页。"""
+    trigger = seeded.add_message("general", "human", "human", "go", [])
+    run_id = seeded.add_chat_run("general", "dev", trigger, trigger, 0)
+    for i in range(125):
+        seeded.append_run_event(run_id, "tool", json.dumps(
+            {"call_id": str(i), "name": "run_command", "summary": f"step {i}"}))
+        seeded.append_run_event(run_id, "tool_result", json.dumps(
+            {"call_id": str(i), "name": "run_command", "output": f"out {i}"}))
+
+    client = TestClient(create_app())
+    collected = []
+    before_id = None
+    pages = 0
+    while True:
+        params = {"limit": 100}
+        if before_id is not None:
+            params["before_id"] = before_id
+        d = client.get(f"/api/chat/runs/{run_id}/events", params=params).json()
+        pages += 1
+        assert d["total_rows"] == 250
+        if before_id is None:
+            assert "live_output" in d and "live_plan" in d and "live_usage" in d
+        else:
+            assert "live_output" not in d
+        collected = d["events"] + collected
+        if not d["has_more"]:
+            break
+        before_id = d["oldest_id"]
+        assert before_id is not None
+
+    assert pages == 3
+    assert len(collected) == 250
+    assert [e["id"] for e in collected] == sorted(e["id"] for e in collected)
+    assert json.loads(collected[0]["content"])["call_id"] == "0"
+    assert json.loads(collected[-1]["content"])["output"] == "out 124"
+
+
+def test_chat_ui_upward_scroll_loads_earlier_events_and_keeps_history_on_poll(seeded):
+    """前端向上滚动按 before_id 动态加载更早过程并锚定滚动位置，后续轮询不冲掉已加载历史。"""
+    node = shutil.which("node")
+    assert node
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.open = true;
+    this.scrollHeight = 400;
+    this.scrollTop = 300;
+    this.clientHeight = 100;
+    this.children = [];
+    this.parentNode = null;
+    this._innerHTML = "";
+    this.textContent = "";
+    this.listeners = {};
+  }
+  get childElementCount() { return this._innerHTML ? 1 : 0; }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(val) {
+    this._innerHTML = String(val);
+    if (this._isRcEvents) {
+      this.scrollHeight = 200 + this._innerHTML.length;
+      this.clientHeight = 100;
+    } else if (this.className.includes("run-live-output")) {
+      this._parts = {
+        ".body": new FakeEl("div"),
+        ".rc-live-state": new FakeEl("span"),
+        ".live-usage": new FakeEl("div"),
+        ".live-plan": new FakeEl("div"),
+        ".live-text": new FakeEl("div"),
+        ".live-ask": new FakeEl("div"),
+      };
+    }
+  }
+  after(node) { node.parentNode = this.parentNode; this.parentNode.children.push(node); }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+    this.parentNode = null;
+  }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  querySelectorAll() { return []; }
+  querySelector(sel) {
+    if (sel === ".rc-events") return this._rcEvents;
+    if (sel === ".rc-trace-meta") return this._rcTraceMeta || null;
+    if (this._parts && this._parts[sel]) return this._parts[sel];
+    const m = sel.match(/^\.run-live-output\[data-run-id="(\d+)"\]$/);
+    if (m) return this.children.find(c => String(c.dataset.runId) === m[1]) || null;
+    return null;
+  }
+}
+
+const pane = new FakeEl("div");
+const cardEl = new FakeEl("details");
+cardEl._rcEvents = new FakeEl("div");
+cardEl._rcEvents._isRcEvents = true;
+cardEl._rcTraceMeta = new FakeEl("span");
+cardEl.parentNode = pane;
+pane.children.push(cardEl);
+const card = { el: cardEl, runStatus: "running", userToggled: false };
+const fetchCalls = [];
+
+const page1 = {
+  events: [
+    // 工具 10 的返回在最新页,调用输入在更早一页
+    { id: 201, first_id: 201, kind: "tool_result", content: JSON.stringify({ call_id: "10", name: "read_file", output: "early-output" }) },
+    { id: 202, first_id: 202, kind: "tool", content: JSON.stringify({ call_id: "11", name: "run_command", summary: "执行命令：pytest" }) },
+  ],
+  has_more: true, oldest_id: 201, total_rows: 202,
+  live_output: "", live_plan: null, live_usage: null,
+};
+const olderPage = {
+  events: [
+    { id: 199, first_id: 199, kind: "thinking", content: "先读取配置" },
+    { id: 200, first_id: 200, kind: "tool", content: JSON.stringify({ call_id: "10", name: "read_file", summary: "读取文件：cfg.py", input: { Path: "/cfg.py" } }) },
+  ],
+  has_more: false, oldest_id: 199, total_rows: 202,
+};
+const page2Poll = {
+  events: [
+    ...page1.events,
+    { id: 203, first_id: 203, kind: "tool_result", content: JSON.stringify({ call_id: "11", name: "run_command", output: "all green" }) },
+  ],
+  has_more: true, oldest_id: 201, total_rows: 203,
+  live_output: "测试通过", live_plan: null, live_usage: null,
+};
+
+let pollIndex = 0;
+const context = {
+  roleColor: { agy: "#4f5dd5" },
+  esc: s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])),
+  fmtBody: s => `<p>${s}</p>`,
+  syncMessageCopyButton: () => {},
+  setInterval: () => 0,
+  fetch: async url => {
+    fetchCalls.push(url);
+    if (url.includes("before_id=201")) return { ok: true, json: async () => olderPage };
+    const body = pollIndex++ === 0 ? page1 : page2Poll;
+    return { ok: true, json: async () => body };
+  },
+  document: {
+    createElement: tag => new FakeEl(tag),
+    getElementById: () => pane,
+    querySelectorAll: () => [],
+  },
+  Date, Map, Set, JSON, encodeURIComponent,
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+context._card = card;
+vm.runInContext("runCards.set(77, _card);", context);
+
+const run = { id: 77, role_id: "agy", status: "running", created_at: Math.floor(Date.now() / 1000) - 5 };
+
+(async () => {
+  // 1. 首屏拉取最新一页 -> 原 run-card (.rc-events) 显示“加载更早”按钮,不再在实时气泡里重复建第二套执行过程
+  assert.strictEqual(await context.renderRunEvents(run, card, pane), true);
+  assert.strictEqual(card.hasMore, true);
+  assert.strictEqual(card.oldestId, 201);
+  assert.ok(cardEl._rcEvents.innerHTML.includes("上滑或点击加载更早记录"));
+  assert.strictEqual(pane.querySelector('.run-live-output[data-run-id="77"]'), null);
+
+  // 2. 向上加载更早页 -> 跨页把 tool(200) 和 tool_result(201) 重新配对成同一张卡片,清除 hasMore 并锚定滚动位置
+  cardEl._rcEvents.scrollTop = 10;
+  const beforeH = cardEl._rcEvents.scrollHeight;
+  assert.strictEqual(await context.loadEarlierRunEvents(77), true);
+  assert.ok(fetchCalls.some(u => u.includes("before_id=201")));
+  assert.strictEqual(card.hasMore, false);
+  assert.strictEqual(card.oldestId, 199);
+  assert.strictEqual(card.events.length, 4);
+  assert.strictEqual(cardEl._rcEvents.scrollTop, 10 + (cardEl._rcEvents.scrollHeight - beforeH));
+  const traceHtml = cardEl._rcEvents.innerHTML;
+  assert.ok(traceHtml.includes("读取文件：cfg.py") && traceHtml.includes("early-output"));
+  assert.ok(!traceHtml.includes("上滑或点击加载更早记录"));
+  assert.ok(cardEl._rcTraceMeta.textContent.includes("2 次工具"));
+
+  // 3. 后续实时轮询来了新事件 203 -> 保留之前翻出来的 199/200 历史,不丢不重;实时气泡只放正文
+  assert.strictEqual(await context.renderRunEvents(run, card, pane), true);
+  assert.deepStrictEqual(Array.from(card.events, e => e.id), [199, 200, 201, 202, 203]);
+  assert.strictEqual(card.hasMore, false);
+  assert.ok(cardEl._rcEvents.innerHTML.includes("all green"));
+  assert.ok(cardEl._rcEvents.innerHTML.includes("读取文件：cfg.py"));
+  const bubble = pane.querySelector('.run-live-output[data-run-id="77"]');
+  assert.ok(bubble && bubble.querySelector(".live-text").innerHTML.includes("测试通过"));
+  assert.ok(!bubble.innerHTML.includes('class="live-trace"'));
+
+  // 4. 跨页被拆开的 8000 字符纯文本段合并回一条逻辑事件
+  const stitched = context.concatRunEventPages(
+    [{ id: 10, first_id: 10, kind: "thinking", content: "前半段" }],
+    [{ id: 11, first_id: 11, kind: "thinking", content: "后半段" }]
+  );
+  assert.strictEqual(stitched.length, 1);
+  assert.strictEqual(stitched[0].content, "前半段后半段");
+  assert.strictEqual(stitched[0].id, 11);
+
+  console.log("PAGINATION_UI_OK");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    js_path = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js" / "run-events.js"
+    proc = subprocess.run([node, "-e", script, str(js_path)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "PAGINATION_UI_OK" in proc.stdout
+
+
 def test_duplicate_reply_output_is_removed_exactly(store):
     store.append_run_event(10, "thinking", "先思考\n")
     store.append_run_event(10, "text", "最终回复")
@@ -542,7 +754,7 @@ def test_chat_ui_shows_execution_combo_and_folds_long_replies(seeded):
     assert "MESSAGE_FOLD_AT" in js and "toggleMessageBody" in js
     assert "renderRunEvent" in run_js and "latestEventId" in run_js
     assert "backend_agent" in run_js and "renderBackendAgent" in run_js
-    assert 'body.querySelectorAll(".re-fold[open]")' in run_js
+    assert 'details.lt-item[data-trace-key]' in run_js
     assert (".re-fold { border:" in css
             and "padding: 0 8px 8px;\n             white-space: normal;" in css)
     assert 'flex: none; white-space: nowrap;' in css
@@ -571,7 +783,7 @@ def test_chat_ui_shows_execution_combo_and_folds_long_replies(seeded):
 
 
 def test_chat_ui_live_bubble_renders_plan_checklist_and_activity(seeded):
-    """Harness 风格实时气泡:可折叠步骤/执行过程、工具输入输出精确配对、上下文窗口与用量条。"""
+    """原 run-card 升级为 Harness 工具配对过程视图，实时气泡只展示上下文用量、步骤清单与正文(无重复过程)。"""
     client = TestClient(create_app())
     run_js = client.get("/assets/js/run-events.js").text
     css = client.get("/assets/css/app.css").text
@@ -579,6 +791,7 @@ def test_chat_ui_live_bubble_renders_plan_checklist_and_activity(seeded):
     assert ".lu-bar" in css and ".live-block" in css
     assert ".lt-tool.is-running" in css and ".lt-io.is-err .lt-code" in css
     assert ".rp-step.is-in-progress" in css
+    assert 'class="live-trace"' not in run_js
 
     node = shutil.which("node")
     assert node
@@ -612,7 +825,6 @@ class FakeEl {
         ".rc-live-state": new FakeEl("span"),
         ".live-usage": new FakeEl("div"),
         ".live-plan": new FakeEl("div"),
-        ".live-trace": new FakeEl("div"),
         ".live-text": new FakeEl("div"),
         ".live-ask": new FakeEl("div"),
       };
@@ -627,6 +839,8 @@ class FakeEl {
   addEventListener() {}
   querySelectorAll() { return []; }
   querySelector(sel) {
+    if (sel === ".rc-events") return this._rcEvents;
+    if (sel === ".rc-trace-meta") return this._rcMeta;
     if (this._parts && this._parts[sel]) return this._parts[sel];
     const m = sel.match(/^\.run-live-output\[data-run-id="(\d+)"\]$/);
     if (m) return this.children.find(c => String(c.dataset.runId) === m[1]) || null;
@@ -636,6 +850,8 @@ class FakeEl {
 
 const pane = new FakeEl("div");
 const cardEl = new FakeEl("details");
+cardEl._rcEvents = new FakeEl("div");
+cardEl._rcMeta = new FakeEl("span");
 cardEl.parentNode = pane;
 pane.children.push(cardEl);
 const card = { el: cardEl, runStatus: "running", userToggled: false };
@@ -661,7 +877,7 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
 
 const run = { id: 42, role_id: "agy", status: "running", created_at: Math.floor(Date.now() / 1000) - 5 };
 
-// 1. 尚无正文，仅有 plan + 并行工具调用(乱序返回通过 call_id 精确配对) + 实时上下文/用量
+// 1. run-card 直接渲染 Harness 工具输入/输出配对与上下文用量；实时气泡展示用量与步骤清单(不重复工具列表)
 const plan1 = {
   schema: "plan/v1",
   steps: [
@@ -683,31 +899,29 @@ const evs1 = [
   // 11 先于 10 完成 -> 精确配对到 read_file，run_command 仍保持执行中
   { id: 4, kind: "tool_result", content: JSON.stringify({ call_id: "11", name: "read_file", output: "120 lines" }) },
 ];
+context.paintRunCardBody(run, card, evs1, usage1);
 context.syncRunLiveOutput(run, card, pane, evs1, "", plan1, usage1);
 const bubble = pane.querySelector('.run-live-output[data-run-id="42"]');
 assert.ok(bubble);
-// 动态气泡出现后默认收起上方原始日志卡片(未手动切换时)
-assert.strictEqual(cardEl.open, false);
+// 不强行折叠 run-card，且气泡内无重复的 live-trace
+assert.strictEqual(cardEl.open, true);
 assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 0/2");
 
-// 上下文窗口与用量条
+// run-card 内直接展示配对工具输入/输出与上下文条
+const rcHtml = cardEl._rcEvents.innerHTML;
+assert.ok(rcHtml.includes("128k / 200k") && rcHtml.includes("64%"));
+assert.ok(rcHtml.includes("120 lines") && rcHtml.includes("git status"));
+assert.ok(rcHtml.includes("先并行检查日志与仓库状态"));
+assert.ok(cardEl._rcMeta.textContent.includes("2 次工具") && cardEl._rcMeta.textContent.includes("执行命令：git status"));
+
+// 实时气泡展示上下文窗口、用量条与可折叠步骤清单
 const usageHtml = bubble.querySelector(".live-usage").innerHTML;
 assert.strictEqual(bubble.querySelector(".live-usage").hidden, false);
 assert.ok(usageHtml.includes("128k / 200k") && usageHtml.includes("64%"));
 assert.ok(usageHtml.includes("3,500") && usageHtml.includes("$0.04"));
-
-// 步骤清单可折叠块
 const planHtml = bubble.querySelector(".live-plan").innerHTML;
 assert.strictEqual(bubble.querySelector(".live-plan").hidden, false);
 assert.ok(planHtml.includes("live-plan-box") && planHtml.includes("检查远端日志"));
-
-// 可折叠执行过程: 工具输入/输出配对正确
-const traceHtml = bubble.querySelector(".live-trace").innerHTML;
-assert.strictEqual(bubble.querySelector(".live-trace").hidden, false);
-assert.ok(traceHtml.includes("live-trace-box") && traceHtml.includes("2 次工具调用"));
-assert.ok(traceHtml.includes("正在执行：执行命令：git status"));
-assert.ok(traceHtml.includes("120 lines") && traceHtml.includes("git status"));
-assert.ok(traceHtml.includes("先并行检查日志与仓库状态"));
 assert.strictEqual(bubble.querySelector(".live-text").hidden, true);
 
 // 2. 10 报错结束 + 步骤推进 + 出现正文 + 仅有 context_used 无 context_window 的用量
@@ -728,12 +942,13 @@ const evs2 = [
   { id: 5, kind: "tool_result", content: JSON.stringify({ call_id: "10", name: "run_command", error: { message: "permission denied" } }) },
   { id: 6, kind: "text", content: "已完成日志排查，正在修复代码。" },
 ];
+context.paintRunCardBody(run, card, evs2, usage2);
 context.syncRunLiveOutput(run, card, pane, evs2, "已完成日志排查，正在修复代码。", plan2, usage2);
 assert.strictEqual(pane.children.filter(c => c.className.includes("run-live-output")).length, 1);
 assert.strictEqual(bubble.querySelector(".rc-live-state").textContent, "运行中 · 步骤 1/2");
 assert.ok(bubble.querySelector(".live-usage").innerHTML.includes("324k"));
-const traceHtml2 = bubble.querySelector(".live-trace").innerHTML;
-assert.ok(traceHtml2.includes("1 项失败") && traceHtml2.includes("permission denied"));
+assert.ok(cardEl._rcEvents.innerHTML.includes("permission denied"));
+assert.ok(cardEl._rcMeta.textContent.includes("1 失败"));
 assert.strictEqual(bubble.querySelector(".live-text").hidden, false);
 assert.ok(bubble.querySelector(".live-text").innerHTML.includes("已完成日志排查"));
 

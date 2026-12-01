@@ -240,7 +240,7 @@ class Store:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._run_event_buffer = RunEventBuffer(
             self._flush_run_events,
-            mergeable=lambda kind: kind not in self.RUN_EVENT_STRUCTURED_KINDS)
+            mergeable=lambda kind, text="": not self._is_structured_event(kind, text))
         _LIVE_STORES.add(self)
         self._conn.executescript(_SCHEMA)
         # 旧阶段式受控资源表从未接入执行链,已由 credentials 取代
@@ -2721,25 +2721,50 @@ class Store:
             self._conn.commit()
             return cursor.rowcount == 1
 
-    def run_events(self, run_id: int, limit: int = 200) -> list[dict]:
+    def run_events_page(self, run_id: int, *, limit: int = 200,
+                        before_id: Optional[int] = None) -> dict:
+        """按游标分页读取运行过程事件(数据库全量保存,前端按需向上滚动加载)。"""
         self._flush_run_events()
-        rows = self._query(
-            "SELECT id, kind, content, created_at FROM run_events "
-            "WHERE run_id=? ORDER BY id DESC LIMIT ?", (run_id, limit))
+        page_size = max(1, min(int(limit or 200), 500))
+        if before_id is not None:
+            rows = self._query(
+                "SELECT id, kind, content, created_at FROM run_events "
+                "WHERE run_id=? AND id<? ORDER BY id DESC LIMIT ?",
+                (run_id, int(before_id), page_size + 1))
+        else:
+            rows = self._query(
+                "SELECT id, kind, content, created_at FROM run_events "
+                "WHERE run_id=? ORDER BY id DESC LIMIT ?",
+                (run_id, page_size + 1))
+        has_more = len(rows) > page_size
+        page_rows = rows[:page_size]
+        oldest_id = int(page_rows[-1]["id"]) if page_rows else None
+        total_row = self._query(
+            "SELECT COUNT(*) AS n FROM run_events WHERE run_id=?", (run_id,))
+        total_rows = int(total_row[0]["n"]) if total_row else 0
         events: list[dict] = []
-        for row in reversed(rows):
+        for row in reversed(page_rows):
             event = dict(row)
+            event["first_id"] = int(event["id"])
             previous = events[-1] if events else None
             if (previous and previous["kind"] == event["kind"]
                     and not self._is_structured_event(event["kind"], str(event["content"]))
                     and not self._is_structured_event(previous["kind"], str(previous["content"]))):
                 # RUN_EVENT_MAX 只是物理存储边界，不应在任意字符处制造新的
-                # 用户可见日志。保留最新行 id，让前端仍能识别实时更新。
+                # 用户可见日志。保留最新行 id 与起始 first_id，跨页拼接不丢不重。
                 previous["content"] += event["content"]
                 previous["id"] = event["id"]
             else:
                 events.append(event)
-        return events
+        return {
+            "events": events,
+            "has_more": has_more,
+            "oldest_id": oldest_id,
+            "total_rows": total_rows,
+        }
+
+    def run_events(self, run_id: int, limit: int = 200) -> list[dict]:
+        return self.run_events_page(run_id, limit=limit)["events"]
 
     def run_live_output(self, run_id: int) -> str:
         """运行迄今的全部 text 输出按序拼接。

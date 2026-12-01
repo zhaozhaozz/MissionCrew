@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
 
@@ -256,12 +257,18 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         return {"now": now, "completions": completions}
 
     @app.get("/api/chat/runs/{run_id}/events")
-    def run_events(run_id: int):
-        # live_output / live_plan / live_usage 不受最近 N 行事件窗口限制,供实时动态气泡使用
-        return {"events": store.run_events(run_id),
-                "live_output": store.run_live_output(run_id),
-                "live_plan": store.run_live_plan(run_id),
-                "live_usage": store.run_live_usage(run_id)}
+    def run_events(run_id: int, limit: int = 200, before_id: Optional[int] = None):
+        # 数据库全量保存,前端首屏拉最新一页并向上滚动按 before_id 动态加载更早历史;
+        # live_output / live_plan / live_usage 单独直查全量/最新快照,不受分页窗口限制
+        page = store.run_events_page(run_id, limit=limit, before_id=before_id)
+        if before_id is not None:
+            return page
+        return {
+            **page,
+            "live_output": store.run_live_output(run_id),
+            "live_plan": store.run_live_plan(run_id),
+            "live_usage": store.run_live_usage(run_id),
+        }
 
     @app.post("/api/chat/runs/{run_id}/interactions/{request_id}")
     def respond_runtime_interaction(run_id: int, request_id: str,
