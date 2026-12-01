@@ -347,41 +347,50 @@
                                                         background: var(--line); flex: 1; }
   .context-boundary span { white-space: nowrap; }
   @keyframes blink { 50% { opacity: .2; } }
-  /* 运行过程卡片(Harness 风格):内联在触发消息下方,可折叠;实时展示配对工具输入输出与全量滚动历史 */
-  .run-card { margin: -8px 0 16px 40px; max-width: 840px; font-size: 12.5px;
-              border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
-              background: var(--bg-soft); animation: fadeUp .18s ease; }
-  .run-card > summary { cursor: pointer; padding: 7px 12px; color: var(--muted);
-                        user-select: none; display: flex; align-items: center; gap: 7px;
-                        min-width: 0; }
-  .run-card > summary:hover { background: color-mix(in srgb, var(--card) 55%, transparent); }
+  /* 运行过程时间线(无外框极简 Harness 风格):内联在触发消息下方,可折叠;实时展示配对工具输入输出与全量滚动历史 */
+  .run-card { margin: -6px 0 12px 40px; max-width: 840px; font-size: 12.5px;
+              border: 0; border-radius: 0; background: transparent;
+              animation: fadeUp .18s ease; }
+  .run-card > summary { cursor: pointer; padding: 3px 6px; margin-left: -6px;
+                        border-radius: 6px; color: var(--muted); user-select: none;
+                        list-style: none; display: flex; align-items: center; gap: 6px;
+                        min-width: 0; line-height: 1.45; transition: color .15s, background .15s; }
+  .run-card > summary:hover { color: var(--text-2); background: var(--bg-soft); }
   .run-card > summary::-webkit-details-marker { display: none; }
   .run-card > summary::before { content: "▸"; font-size: 10px; flex: none; transition: transform .15s; }
   .run-card[open] > summary::before { transform: rotate(90deg); }
+  .run-card > summary > b { flex: none; white-space: nowrap; }
+  .run-card > summary > .muted { flex: 0 1 auto; min-width: 0; overflow: hidden;
+                                 text-overflow: ellipsis; white-space: nowrap; }
   .rc-dot { font-size: 9px; flex: none; }
   .rc-dot.live { color: var(--accent); animation: blink 1.2s infinite; }
   .rc-dot.done { color: var(--ok); }
   .rc-dot.failed { color: var(--bad); }
   .rc-dot.stopped { color: var(--warn); }
   .rc-dot.merged { color: var(--muted); }
-  .rc-trace-meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  .rc-trace-meta { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis;
                    white-space: nowrap; color: var(--muted); font-size: 11.5px; }
+  .rc-trace-meta:empty { display: none; }
   .rc-jump { flex: none; border: 0; padding: 0; background: none; cursor: pointer;
              font: inherit; color: var(--accent); }
   .rc-jump:hover { text-decoration: underline; }
   .run-card.rc-flash { animation: rcFlash 1.6s ease; }
-  @keyframes rcFlash { 0%, 60% { border-color: var(--accent); background: var(--accent-soft); } }
+  @keyframes rcFlash { 0%, 60% { background: var(--accent-soft); border-radius: 8px; } }
   .rc-err { color: var(--bad); font-size: 12px; }
   .rc-stop { margin-left: auto; flex: none; border: 1px solid var(--line);
              background: var(--card); color: var(--bad); font-size: 11px;
              padding: 1px 10px; border-radius: 999px; cursor: pointer;
              transition: border-color .15s, background .15s; }
   .rc-stop:hover { border-color: var(--bad); background: var(--bad-soft); }
-  .rc-events { max-height: 420px; overflow-y: auto; padding: 8px 10px 10px;
-               border-top: 1px solid var(--line); background: var(--card);
-               display: flex; flex-direction: column; gap: 6px; }
-  .rc-usage { flex: none; }
-  .rc-trace-list { max-height: none; overflow: visible; }
+  /* 过程列表用常规块级流 + 左侧细引导线,禁止 flex-column 挤压导致各行重叠 */
+  .rc-events { display: block; max-height: 440px; overflow-y: auto;
+               margin: 3px 0 2px 5px; padding: 2px 0 4px 13px;
+               border-left: 1.5px solid var(--line); background: transparent;
+               scrollbar-width: thin; }
+  .rc-usage { margin-bottom: 5px; }
+  .rc-usage .lu-bar { padding: 2px 2px; border: 0; border-radius: 0;
+                      background: transparent; gap: 4px 10px; }
+  .rc-usage .lu-pill { padding: 0; border: 0; background: transparent; }
   /* 运行中的实时动态气泡:展示实时上下文/用量、可折叠步骤清单、流式正文与待处理提问 */
   .run-live-output { margin-top: -6px; }
   .run-live-output .body { border: 1px solid var(--line-strong); border-left: 3px solid var(--accent);
@@ -418,10 +427,9 @@
   .lu-pill em { font-style: normal; color: var(--muted); }
   .lu-pill.lu-cost { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); }
 
-  /* 2. 可折叠 Harness 区块(执行步骤 / 执行过程) */
+  /* 2. 可折叠 Harness 区块(执行步骤清单) */
   .live-block { border: 1px solid var(--line); border-radius: 9px; background: var(--bg-soft);
                 overflow: hidden; }
-  .live-block.live-trace-box.is-active { border-color: color-mix(in srgb, var(--accent) 36%, var(--line)); }
   .lb-sum { display: flex; align-items: center; gap: 7px; padding: 7px 10px;
             cursor: pointer; user-select: none; list-style: none; font-size: 12.5px;
             line-height: 1.4; }
@@ -437,72 +445,73 @@
              font-size: 11.5px; color: var(--muted); }
   .lb-body { padding: 8px 10px; border-top: 1px solid var(--line); background: var(--card); }
 
-  /* 3. 执行过程时间线与配对工具输入/输出卡片 */
+  /* 3. 执行过程时间线与配对工具输入/输出(无外框极简行样式,块级流防重叠) */
   .lt-pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
   .lt-pulse.active { background: var(--accent); animation: blink 1.2s infinite; }
-  .lt-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
-  .lt-item { border: 1px solid var(--line); border-radius: 7px; background: var(--card-2);
-             overflow: hidden; font-size: 12px; }
-  .lt-meta { background: var(--bg-soft); }
+  .lt-list, .rc-trace-list { display: block; }
+  .lt-item { display: block; border: 0; border-radius: 6px; background: transparent;
+             font-size: 12px; line-height: 1.45; }
+  .lt-item + .lt-item { margin-top: 2px; }
   .lt-meta .lt-title { color: var(--muted); font-weight: 400; }
   .lt-plan .lt-mark { color: var(--accent); }
   .lt-usage .lt-mark { color: var(--muted); }
-  .lt-interaction { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+  .lt-interaction > .lt-sum { background: color-mix(in srgb, var(--accent-soft) 55%, transparent); }
   .lt-interaction .lt-mark { color: var(--accent); }
-  .lt-tool.is-running { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
-  .lt-tool.is-error { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
-  .lt-sum { display: flex; align-items: center; gap: 7px; padding: 6px 9px;
-            cursor: pointer; user-select: none; list-style: none; line-height: 1.4; }
+  .lt-tool.is-running > .lt-sum .lt-title { color: var(--text); }
+  .lt-tool.is-error > .lt-sum .lt-title { color: var(--bad); }
+  .lt-sum { display: flex; align-items: center; gap: 7px; padding: 3px 6px;
+            border-radius: 6px; cursor: pointer; user-select: none; list-style: none;
+            line-height: 1.45; min-height: 24px; transition: background .12s; }
   .lt-sum::-webkit-details-marker { display: none; }
-  .lt-sum:hover { background: color-mix(in srgb, var(--accent-soft) 50%, transparent); }
+  .lt-sum:hover { background: var(--bg-soft); }
   .lt-mark { flex: none; width: 15px; text-align: center; font-size: 12px; font-weight: 700; }
   .lt-tool.is-done .lt-mark { color: var(--ok); }
   .lt-tool.is-running .lt-mark { color: var(--accent); animation: blink 1.2s infinite; }
   .lt-tool.is-error .lt-mark { color: var(--bad); }
-  .lt-kind { flex: none; font-size: 10.5px; font-weight: 600; color: var(--muted);
-             padding: 0 5px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); }
+  .lt-kind { flex: none; font-size: 11px; font-weight: 500; color: var(--muted); }
   .lt-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-              color: var(--text); font-weight: 500; }
-  .lt-thinking .lt-title { color: var(--text-2); font-style: italic; font-weight: 400; }
+              color: var(--text-2); font-weight: 450; }
+  .lt-tool .lt-title { color: var(--text); font-weight: 500; }
+  .lt-thinking .lt-title { color: var(--muted); font-style: italic; font-weight: 400; }
   .markdown-body .lt-tool-name, .lt-tool-name {
-    flex: none; padding: 0 5px; border-radius: 4px; background: var(--bg-soft);
-    border: 1px solid var(--line); color: var(--muted); font-size: 10.5px; line-height: 1.5;
+    flex: none; padding: 0; border: 0; background: transparent;
+    color: var(--muted); font-size: 11px; line-height: 1.4; opacity: .82;
   }
   .lt-state { flex: none; padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; }
   .lt-state.running { background: var(--accent-soft); color: var(--accent); }
   .lt-state.error { background: var(--bad-soft); color: var(--bad); }
   .lt-toggle { flex: none; width: 0; height: 0; margin-left: 2px; border-style: solid;
                border-width: 3.5px 0 3.5px 5px; border-color: transparent transparent transparent var(--muted);
-               transition: transform .15s ease; }
+               opacity: .55; transition: transform .15s ease, opacity .15s ease; }
+  .lt-sum:hover .lt-toggle, details.lt-item[open] > .lt-sum .lt-toggle { opacity: 1; }
   details.lt-item[open] > .lt-sum .lt-toggle { transform: rotate(90deg); }
-  .lt-body { padding: 8px 9px; border-top: 1px solid var(--line); background: var(--card);
-             display: flex; flex-direction: column; gap: 8px; }
-  .lt-io { display: flex; flex-direction: column; gap: 4px; }
+  .lt-body { margin: 2px 0 8px 13px; padding: 4px 0 2px 12px;
+             border-left: 1.5px solid var(--line); background: transparent;
+             display: flex; flex-direction: column; gap: 7px; }
+  .lt-io { display: flex; flex-direction: column; gap: 3px; }
   .lt-io-head { font-size: 10.5px; font-weight: 600; color: var(--muted); letter-spacing: .02em; }
   .lt-io.is-err .lt-io-head { color: var(--bad); }
   .markdown-body .lt-code, .lt-code {
-    margin: 0; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line);
-    background: var(--bg); color: var(--text-2);
+    margin: 0; padding: 7px 10px; border-radius: 6px; border: 0;
+    background: var(--bg-soft); color: var(--text-2);
     font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
     max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word;
   }
   .markdown-body .lt-io.is-err .lt-code, .lt-io.is-err .lt-code {
-    border-color: color-mix(in srgb, var(--bad) 36%, var(--line));
     background: var(--bad-soft); color: var(--bad);
   }
   .lt-waiting { font-size: 11.5px; color: var(--muted); font-style: italic; padding: 2px 2px; }
   .lt-think-text { font-size: 12px; line-height: 1.55; color: var(--text-2);
                    white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
-  .lt-agent { padding: 7px 9px; border-left: 2px solid var(--accent); background: var(--card); }
-  .lt-status { display: flex; align-items: center; gap: 7px; padding: 6px 9px; background: var(--card); }
-  .lt-more, .rc-more { display: flex; justify-content: center; padding: 4px 0 6px;
+  .lt-agent { padding: 4px 8px; margin: 2px 0; border-left: 2px solid var(--accent); background: transparent; }
+  .lt-status { display: flex; align-items: center; gap: 7px; padding: 3px 6px; background: transparent; }
+  .lt-more, .rc-more { display: flex; justify-content: flex-start; padding: 2px 0 6px;
                        font-size: 11.5px; color: var(--muted); }
-  .lt-more.loading, .rc-more.loading { font-style: italic; }
-  .lt-more-btn { border: 1px dashed var(--line-strong); border-radius: 999px;
-                 background: var(--bg-soft); color: var(--muted); font-size: 11.5px;
-                 padding: 3px 12px; cursor: pointer; transition: all .15s; }
-  .lt-more-btn:hover { border-color: var(--accent); color: var(--accent);
-                       background: var(--accent-soft); }
+  .lt-more.loading, .rc-more.loading { font-style: italic; padding-left: 6px; }
+  .lt-more-btn { border: 0; border-radius: 6px; background: transparent;
+                 color: var(--muted); font-size: 11.5px; padding: 2px 6px;
+                 cursor: pointer; transition: color .15s, background .15s; }
+  .lt-more-btn:hover { color: var(--accent); background: var(--accent-soft); }
 
   .la-dot { flex: none; width: 7px; height: 7px; border-radius: 50%;
             background: var(--accent); animation: blink 1.2s infinite; }

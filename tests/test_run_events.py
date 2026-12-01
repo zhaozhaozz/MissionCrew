@@ -792,6 +792,10 @@ def test_chat_ui_live_bubble_renders_plan_checklist_and_activity(seeded):
     assert ".lt-tool.is-running" in css and ".lt-io.is-err .lt-code" in css
     assert ".rp-step.is-in-progress" in css
     assert 'class="live-trace"' not in run_js
+    # 无外框极简时间线 + 常规块级流(防 flex-column 挤压重叠)
+    assert ".rc-events { display: block;" in css
+    assert ".lt-list, .rc-trace-list { display: block; }" in css
+    assert "border: 0; border-radius: 0; background: transparent;" in css
 
     node = shutil.which("node")
     assert node
