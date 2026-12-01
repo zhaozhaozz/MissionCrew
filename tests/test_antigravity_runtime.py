@@ -70,8 +70,17 @@ if scenario == "progress":
     emit("step_update", {"step_index": 11, "step_type": "tool", "state": "DONE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/src/main.py"}, "output": "10 lines"}})
     emit("step_update", {"step_index": 12, "step_type": "tool", "state": "ACTIVE", "tool_name": "update_steps", "tool_info": {"name": "update_steps", "parameters": {"steps": s2}}})
     print("root agent idle; waiting up to 2562047h0m0s for 2 background task(s)", file=sys.stderr, flush=True)
-emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "answer "})
-emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "DONE", "text_delta": "complete", "usage": {"input_tokens": 10, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 5, "total_tokens": 12}})
+if scenario == "multi_response":
+    emit("step_update", {"step_index": 0, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "先检查一下配置。"})
+    emit("step_update", {"step_index": 0, "step_type": "agent_response", "state": "DONE"})
+    emit("step_update", {"step_index": 1, "step_type": "tool", "state": "DONE", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "/cfg.py"}, "output": "ok"}})
+    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "已修复完成。"})
+    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "DONE"})
+    emit("result", {"conversation_id": sid, "status": "SUCCESS", "response": "已修复完成。"})
+    raise SystemExit(0)
+if scenario != "empty":
+    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "ACTIVE", "text_delta": "answer "})
+    emit("step_update", {"step_index": 2, "step_type": "agent_response", "state": "DONE", "text_delta": "complete", "usage": {"input_tokens": 10, "output_tokens": 2, "thinking_tokens": 1, "cache_read_tokens": 5, "total_tokens": 12}})
 result = {"conversation_id": sid, "status": "SUCCESS", "response": "answer complete", "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}, "duration_seconds": 0.25}
 if scenario == "stale_error":
     # 续接会话时 result 原样带回上一轮失败的状态与文案,本轮其实已正常完成
@@ -176,8 +185,20 @@ def test_slow_event_consumer_still_reads_final_result(runtime, monkeypatch):
                         lambda readers, progress, idle=5.0: original(readers, progress, idle=0.3))
     config.emit = lambda kind, text: (time.sleep(0.003), events.append((kind, text)))
     result = provider.start(config)
-    assert result.success and result.output == "flood complete"
+    assert result.success
+    assert result.output.startswith("0 1 2 ")
+    assert result.output.endswith("\n\n---\n\nflood complete")
     assert sum(1 for kind, _ in events if kind == "text") == 400
+
+
+def test_antigravity_preserves_intermediate_agent_responses_with_divider(runtime):
+    """Antigravity 中途输出的多段 agent_response 与最终 response 一并保留并以横线分隔。"""
+    provider, config, _, events = runtime
+    config.env["SCENARIO"] = "multi_response"
+    result = provider.start(config)
+    assert result.success
+    assert result.output == "先检查一下配置。\n\n---\n\n已修复完成。"
+    assert "".join(text for kind, text in events if kind == "text") == result.output
 
 
 def test_missing_result_names_the_signal_not_the_stderr_notice(runtime):

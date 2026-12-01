@@ -103,6 +103,7 @@ class _Turn:
         self.last_context_used: float = 0
         self.tools: set[int] = set()
         self.plan_steps: set[int] = set()
+        self.last_response_step: int | None = None
 
     def _turn_usage_totals(self) -> dict:
         turn: dict = {}
@@ -131,12 +132,16 @@ class _Turn:
         if event == "step_update":
             index = payload.get("step_index")
             if payload.get("step_type") == "agent_response":
+                if isinstance(index, int) and index != self.last_response_step:
+                    self.output.finish_message()
+                    self.last_response_step = index
                 delta = payload.get("text_delta")
                 if isinstance(delta, str):
                     safe_emit(self.config.emit, "text", self.output.append(delta))
                 if payload.get("state") == "DONE":
                     self.output.finish_message()
             elif payload.get("step_type") == "tool":
+                self.output.finish_message()
                 info = payload.get("tool_info")
                 if not isinstance(info, dict):
                     info = {}
@@ -369,8 +374,9 @@ class AntigravityRuntimeProvider(RuntimeProvider):
             except OSError:
                 pass
         result = turn.result or {}
-        output = result.get("response")
-        output = output.strip() if isinstance(output, str) else turn.output.text.strip()
+        raw_response = result.get("response")
+        output = turn.output.finalize(
+            raw_response if isinstance(raw_response, str) else "")
         failure = failure or turn.error
         # result.status/error 是会话存储状态:续接的会话会原样带回上一轮失败留下
         # 的 ERROR 与文案,本轮成功也不清除(agy 1.2.4 实测)。本轮成败只看 CLI 的

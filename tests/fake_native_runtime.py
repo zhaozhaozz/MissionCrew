@@ -349,8 +349,8 @@ def run_claude() -> None:
                       "num_turns": turn_number, "total_cost_usd": 0,
                       "duration_ms": 1, "duration_api_ms": 1})
             elif "TWO_MESSAGES" in prompt or "BLANK_MESSAGES" in prompt:
-                # 多条完整 assistant 消息 + 空 result:驱动输出兜底聚合路径;
-                # BLANK_MESSAGES 中间夹一条纯空白消息,验证不产生空横线段
+                # 真实 Claude CLI 形态:多条 assistant 消息 + result 只携带最后一条;
+                # 验证保留全部中间输出并用横线分隔,空白消息不产生空横线段
                 texts = (("先说明进度。", "  \n\t", "最终结论。")
                          if "BLANK_MESSAGES" in prompt
                          else ("先说明进度。", "最终结论。"))
@@ -359,7 +359,36 @@ def run_claude() -> None:
                         "role": "assistant",
                         "content": [{"type": "text", "text": text}]}})
                 send({"type": "result", "subtype": "success", "is_error": False,
-                      "session_id": session_id, "result": "",
+                      "session_id": session_id, "result": "最终结论。",
+                      "num_turns": turn_number, "total_cost_usd": 0,
+                      "duration_ms": 1, "duration_api_ms": 1})
+            elif "STREAM_THEN_TOOL_THEN_FINAL" in prompt:
+                # 第 1 段走 stream_event 流式 delta,随后工具调用,第 2 段走非流式
+                # assistant 文本块 + result 只含末段:验证流式标记正确复位且全段保留
+                send({"type": "stream_event", "event": {"type": "message_start"}})
+                send({"type": "stream_event", "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "先检查代码。"},
+                }})
+                send({"type": "assistant", "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "先检查代码。"},
+                        {"type": "tool_use", "id": "t-mid", "name": "Read",
+                         "input": {"file_path": "a.py"}},
+                    ],
+                }})
+                send({"type": "user", "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t-mid",
+                                 "content": "ok"}],
+                }})
+                send({"type": "assistant", "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "已修复完成。"}],
+                }})
+                send({"type": "result", "subtype": "success", "is_error": False,
+                      "session_id": session_id, "result": "已修复完成。",
                       "num_turns": turn_number, "total_cost_usd": 0,
                       "duration_ms": 1, "duration_api_ms": 1})
             else:

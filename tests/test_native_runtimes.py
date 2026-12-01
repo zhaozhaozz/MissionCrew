@@ -247,6 +247,62 @@ def test_output_assembler_keeps_leading_whitespace_of_real_message():
     assert assembler.text == f"进度{MESSAGE_DIVIDER}\n结论。"
 
 
+def test_output_assembler_finalize_preserves_intermediate_segments():
+    """finalize 保留已流式输出的全部段落;result 仅含末段时不丢失前文,含补遗时横线拼接。"""
+    from missioncrew.runtime.native import MESSAGE_DIVIDER, OutputAssembler
+
+    empty = OutputAssembler()
+    assert empty.finalize("仅 result 文本") == "仅 result 文本"
+
+    multi = OutputAssembler()
+    multi.append("先看下代码。")
+    multi.finish_message()
+    multi.append("已经改好了。")
+    multi.finish_message()
+    assert multi.finalize("已经改好了。") == f"先看下代码。{MESSAGE_DIVIDER}已经改好了。"
+    assert multi.finalize("") == f"先看下代码。{MESSAGE_DIVIDER}已经改好了。"
+
+    extra = OutputAssembler()
+    extra.append("正在处理。")
+    extra.finish_message()
+    assert extra.finalize("最终结论。") == f"正在处理。{MESSAGE_DIVIDER}最终结论。"
+
+
+def test_claude_streamed_intermediate_and_nonstreamed_final_both_preserved(tmp_path):
+    """Claude 流式中间文字 + 工具调用 + 最终回复(含 result 仅含末段)全部保留并横线分隔。"""
+    provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    events: list[tuple[str, str]] = []
+    try:
+        result = provider.start(
+            _config(tmp_path, "claude_code", "STREAM_THEN_TOOL_THEN_FINAL", {}, events))
+        assert result.success
+        assert result.output == "先检查代码。\n\n---\n\n已修复完成。"
+        streamed = "".join(text for kind, text in events if kind == "text")
+        assert streamed == result.output
+    finally:
+        provider.shutdown()
+
+
+def test_codex_resets_delta_flag_for_subsequent_nonstreamed_message(tmp_path):
+    """Codex 先流式输出再非流式完成第二条 agentMessage 时两段均保留并以横线分隔。"""
+    from missioncrew.runtime.codex import _CodexSession
+    events: list[tuple[str, str]] = []
+    cfg = _config(tmp_path, "codex", "MIXED", {}, events)
+    session = _CodexSession(
+        backend_id="codex", command=["codex"], workdir=str(tmp_path),
+        session_key="k", persistent=False)
+    session._active_config = cfg
+    session._notification("item/agentMessage/delta", {
+        "itemId": "m-1", "delta": "先看日志。"})
+    session._notification("item/completed", {
+        "item": {"id": "m-1", "type": "agentMessage", "text": "先看日志。"}})
+    session._notification("item/completed", {
+        "item": {"id": "m-2", "type": "agentMessage", "text": "修复完成。"}})
+    expected = "先看日志。\n\n---\n\n修复完成。"
+    assert session._assembler.text.strip() == expected
+    assert "".join(text for kind, text in events if kind == "text") == expected
+
+
 @pytest.mark.parametrize("adapter,provider_cls", [
     ("claude_code", ClaudeRuntimeProvider),
     ("codex", CodexRuntimeProvider),
@@ -383,7 +439,12 @@ def test_claude_waits_for_background_agent_and_keeps_turn_policy_alive(
             interact=lambda *_: pytest.fail("auto 审批不应等待用户")))
 
         assert result.success
-        assert result.output == "claude final after background"
+        assert result.output == (
+            "phase result\n\n---\n\n"
+            "phase result after task update\n\n---\n\n"
+            "claude final after background"
+        )
+        assert "".join(text for kind, text in events if kind == "text").strip() == result.output
         lifecycle = [json.loads(text) for kind, text in events
                      if kind == "backend_agent"]
         statuses = [event["status"] for event in lifecycle]

@@ -196,6 +196,12 @@ def _task_fields(value: Any) -> tuple[str, str]:
     return task_id, fields.get("status", "").lower()
 
 
+def _new_assembler():
+    """延迟导入 OutputAssembler,避免 acp <-> adapters <-> native 初始化环。"""
+    from .native import OutputAssembler
+    return OutputAssembler()
+
+
 class _AcpClient:
     def __init__(self, cmd: list[str], cwd: str, env: dict,
                  timeout: Optional[float],
@@ -212,6 +218,7 @@ class _AcpClient:
         )
         self.deadline = time.time() + timeout if timeout is not None else None
         self.chunks: list[str] = []          # agent_message_chunk 文本
+        self._assembler = _new_assembler()   # 工具调用间隙插横线分隔,保持气泡与终态一致
         # session/new|load 自报的推理力度配置项 id(ACP category=thought_level,
         # kimi 为 "thinking");空 = 该 Runtime 不经会话配置项切换档位
         self.thought_level_option = ""
@@ -250,6 +257,7 @@ class _AcpClient:
         self._terminal_seq = 0
         self._wake_lock = threading.Lock()
         self._wake_chunks: list[str] = []
+        self._wake_assembler = _new_assembler()
         self._wake_events: list[tuple[str, str]] = []
         self._wake_tasks: list[dict] = []
         self._wake_last_at = 0.0
@@ -283,6 +291,7 @@ class _AcpClient:
         self._dispatch_wake()   # 尚未交付的自发汇报先于新 turn 交付,避免混流
         self.deadline = time.time() + timeout if timeout is not None else None
         self.chunks = []
+        self._assembler = _new_assembler()
         self.context_usage = {}
         self._raw_emit = emit or (lambda kind, text: None)
         with self._detached_lock:
@@ -293,6 +302,12 @@ class _AcpClient:
     def end_turn(self) -> None:
         """turn 收尾:此后到达的 session/update 视为 Runtime 自发行为。"""
         self._turn_active = False
+
+    def finish_message(self) -> None:
+        """结束当前输出段落,下一段有实际内容时补 Markdown 横线分隔。"""
+        assembler = getattr(self, "_assembler", None)
+        if assembler is not None:
+            assembler.finish_message()
 
     # ---- 读循环:响应 / agent 请求 / 通知 ----
     def _read_loop(self) -> None:
@@ -373,12 +388,19 @@ class _AcpClient:
                 return
             if kind == "agent_message_chunk":
                 if content.get("type") == "text":
-                    self.chunks.append(content.get("text", ""))
-                    self.emit("text", content.get("text", ""))
+                    raw_text = content.get("text", "")
+                    assembler = getattr(self, "_assembler", None)
+                    emitted = (assembler.append(raw_text)
+                               if assembler is not None else raw_text)
+                    if emitted:
+                        self.chunks.append(emitted)
+                        self.emit("text", emitted)
             elif kind == "agent_thought_chunk":
                 if content.get("type") == "text":
                     self.emit("thinking", content.get("text", ""))
             elif kind in ("tool_call", "tool_call_update"):
+                if kind == "tool_call" and not from_subagent:
+                    self.finish_message()
                 self._record_tool_update(update)
                 label = update.get("title") or update.get("toolCallId") or ""
                 status = update.get("status") or ""
@@ -408,7 +430,14 @@ class _AcpClient:
             self._begin_wake_run()
         with self._wake_lock:
             if kind == "agent_message_chunk":
-                self._wake_chunks.append(text)
+                emitted = self._wake_assembler.append(text)
+                if not emitted:
+                    self._touch_wake_locked()
+                    return
+                event = ("text", emitted)
+                self._wake_chunks.append(emitted)
+            elif kind == "tool_call" and not from_subagent:
+                self._wake_assembler.finish_message()
             call_id = str(update.get("toolCallId") or "")
             if call_id and kind in ("tool_call", "tool_call_update"):
                 if update.get("status") in ("completed", "failed"):
@@ -575,6 +604,7 @@ class _AcpClient:
             events = list(self._wake_events)
             tasks = list(self._wake_tasks)
             self._wake_chunks.clear()
+            self._wake_assembler = _new_assembler()
             self._wake_events.clear()
             self._wake_run_id = 0
             self._wake_emit = None
@@ -1259,8 +1289,7 @@ def _prompt_turn(client: _AcpClient, session_id: str, prompt: str,
             f"ACP 返回了阶段性回复，继续等待后台任务: {task_ids}"
             f" ({attempt}/{_DETACHED_FOLLOWUP_LIMIT})\n",
         )
-        if client.chunks and not client.chunks[-1].endswith(("\n", " ")):
-            client.chunks.append("\n\n")
+        client.finish_message()
         continuation = (
             "MissionCrew ACP detached-work continuation. The previous ACP turn "
             f"reported these background task IDs as still active: {task_ids}. "

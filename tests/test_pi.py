@@ -326,3 +326,27 @@ def test_startup_relocates_stale_pi_binary_path(store):
         binary_path="/old-root/.missioncrew/pi/vendor/node_modules/.bin/pi"))
     create_app()
     assert store.get_backend("pi").binary_path == str(vendored)
+
+
+def test_pi_resets_delta_flag_and_separates_multi_message_turn(tmp_path):
+    """pi 同一轮内先流式输出、调工具、再非流式输出时两段文字都保留且以横线分隔。"""
+    events: list[tuple[str, str]] = []
+    cfg = _config(tmp_path, "MULTI", {}, events)
+    session = pi_mod._PiSession(
+        backend_id="pi", prefix=["pi"], workdir=str(tmp_path),
+        session_key="k", persistent=False)
+    session._active_config = cfg
+    session._handle_event({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "delta": "先查一下。"},
+    })
+    session._handle_event({"type": "message_end", "message": {"role": "assistant", "content": []}})
+    session._handle_event({"type": "tool_execution_start", "toolName": "bash", "args": {"cmd": "ls"}})
+    session._handle_event({"type": "tool_execution_end", "result": "ok"})
+    session._handle_event({
+        "type": "message_end",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "全部搞定。"}]},
+    })
+    expected = "先查一下。\n\n---\n\n全部搞定。"
+    assert session._assembler.text.strip() == expected
+    assert "".join(text for kind, text in events if kind == "text") == expected

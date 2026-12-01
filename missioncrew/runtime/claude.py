@@ -466,9 +466,8 @@ class _ClaudeSession:
                         pass
                     return RunResult(False, f"执行超时({config.timeout}s)")
                 result = self._result
-                output = str(result.get("result") or "").strip()
-                if not output:
-                    output = self._run_sink.assembler.text.strip()
+                output = self._run_sink.assembler.finalize(
+                    str(result.get("result") or ""))
                 success = not bool(result.get("is_error")) and str(
                     result.get("subtype") or "success") == "success"
                 if result.get("session_id"):
@@ -701,8 +700,8 @@ class _ClaudeSession:
                 if result.get("session_id"):
                     self.session_id = str(result["session_id"])
                 self.last_activity = time.time()
-                output = (str(result.get("result") or "").strip()
-                          or sink.assembler.text.strip())
+                output = sink.assembler.finalize(
+                    str(result.get("result") or ""))
                 success = (not bool(result.get("is_error"))
                            and str(result.get("subtype") or "success") == "success")
                 # 已落成运行的 turn 无论有无输出都要交给平台收尾(关闭运行、
@@ -874,7 +873,12 @@ class _ClaudeSession:
             if sink is None:
                 return
             event = message.get("event") or {}
-            if event.get("type") != "content_block_delta":
+            event_type = event.get("type")
+            if event_type == "message_start":
+                sink.saw_partial_text = False
+                sink.saw_partial_thinking = False
+                return
+            if event_type != "content_block_delta":
                 return
             delta = event.get("delta") or {}
             self._note_turn_activity()
@@ -889,12 +893,18 @@ class _ClaudeSession:
             if sink is None:
                 return
             self._note_turn_activity()
+            saw_text_block = False
+            saw_thinking_block = False
             for block in (message.get("message") or {}).get("content") or []:
                 block_type = block.get("type")
-                if block_type == "text" and not sink.saw_partial_text:
-                    self._append_output_text(sink, str(block.get("text") or ""))
-                elif block_type == "thinking" and not sink.saw_partial_thinking:
-                    safe_emit(emit, "thinking", str(block.get("thinking") or ""))
+                if block_type == "text":
+                    saw_text_block = True
+                    if not sink.saw_partial_text:
+                        self._append_output_text(sink, str(block.get("text") or ""))
+                elif block_type == "thinking":
+                    saw_thinking_block = True
+                    if not sink.saw_partial_thinking:
+                        safe_emit(emit, "thinking", str(block.get("thinking") or ""))
                 elif block_type == "tool_use":
                     tool_id = str(block.get("id") or "")
                     tool_name = str(block.get("name") or "")
@@ -931,10 +941,18 @@ class _ClaudeSession:
                 if live_usage:
                     emit_json(emit, "usage", live_usage)
             # 一条 assistant 消息结束(流式与整块两条路径都会收到该事件):
-            # 补换行,后续消息不与它拼在同一行
+            # 预约下一条前的横线分隔,并复位流式去重标记以免吞掉后续非流式块
             self._finish_output_line(sink)
+            if saw_text_block:
+                sink.saw_partial_text = False
+            if saw_thinking_block:
+                sink.saw_partial_thinking = False
             return
         if message_type == "user":
+            if sink is not None:
+                self._finish_output_line(sink)
+                sink.saw_partial_text = False
+                sink.saw_partial_thinking = False
             self._note_turn_activity()
             self._consume_in_turn_wakes()
             for block in (message.get("message") or {}).get("content") or []:
@@ -1047,6 +1065,10 @@ class _ClaudeSession:
             success = (not bool(message.get("is_error"))
                        and str(message.get("subtype") or "success") == "success")
             if success and self._pending_native_agents:
+                if sink is not None:
+                    self._finish_output_line(sink)
+                    sink.saw_partial_text = False
+                    sink.saw_partial_thinking = False
                 self._provisional_result_count += 1
                 emit_json(self._emit(), "backend_agent", {
                     "runtime": "claude",

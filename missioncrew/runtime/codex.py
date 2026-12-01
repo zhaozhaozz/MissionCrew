@@ -481,10 +481,14 @@ class _CodexSession:
         item_type = str(item.get("type") or "")
         if item_type == "agentMessage":
             text = str(item.get("text") or "")
-            if completed and text and not self._saw_text_delta:
-                self._append_output(emit, text)
-            if completed:
+            if not completed:
+                self._saw_text_delta = False
+            else:
+                if text and not self._saw_text_delta:
+                    self._append_output(emit, text)
                 self._finish_message_line()
+                self._saw_text_delta = False
+                self._message_item_id = ""
         elif item_type == "commandExecution":
             if completed:
                 safe_emit(emit, "status", f"命令结束 exit={item.get('exitCode')} status={item.get('status')}\n")

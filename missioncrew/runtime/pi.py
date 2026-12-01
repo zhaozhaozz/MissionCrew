@@ -491,6 +491,8 @@ class _PiSession:
         elif kind == "message_end":
             self._handle_message_end(emit, event.get("message") or {})
         elif kind == "tool_execution_start":
+            with self._state_lock:
+                self._assembler.finish_message()
             name = str(event.get("toolName") or "tool")
             args = json.dumps(event.get("args"), ensure_ascii=False,
                               default=str)[:800]
@@ -555,9 +557,10 @@ class _PiSession:
             emit_json(emit, "usage", live_usage)
         if fallback_text:
             self._append_output_text(emit, fallback_text)
-        # 一条 assistant 消息结束:空白消息丢弃,有内容才在下一条前插横线
+        # 一条 assistant 消息结束:空白消息丢弃,有内容才在下一条前插横线,并复位流式标记
         with self._state_lock:
             self._assembler.finish_message()
+            self._saw_text_delta = False
 
     def _append_output_text(self, emit, text: str) -> None:
         """输出正文统一入口:消息之间补 Markdown 横线,过程与结论可区分。"""

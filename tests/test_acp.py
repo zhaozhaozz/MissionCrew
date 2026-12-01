@@ -1244,3 +1244,29 @@ def test_usage_update_outside_turn_is_recorded_not_woken(tmp_path):
         assert client.context_usage == {}
     finally:
         client.close()
+
+
+def test_acp_separates_intermediate_text_across_tool_calls_with_divider(tmp_path):
+    """ACP 主代理在工具调用前后输出的多段文字应自动补 Markdown 横线分隔,气泡与终态一致。"""
+    client = acp._AcpClient(["cat"], str(tmp_path), {}, timeout=5)
+    client._write = lambda obj: None
+    events = []
+    try:
+        client.begin_turn(5, lambda kind, text: events.append((kind, text)))
+        client._handle({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "先读取配置。"}}}})
+        client._handle({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "tc-1",
+                "title": "Read cfg.py", "status": "in_progress"}}})
+        client._handle({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "已完成修改。"}}}})
+        expected = "先读取配置。\n\n---\n\n已完成修改。"
+        assert "".join(client.chunks) == expected
+        assert "".join(t for k, t in events if k == "text") == expected
+    finally:
+        client.close()

@@ -492,6 +492,18 @@ def test_cli_adapter_survives_raising_emit(tmp_path):
     assert result.success and "最终回复" in result.output
 
 
+def test_cli_adapter_stream_json_preserves_intermediate_messages_with_divider(tmp_path):
+    """CliAdapter stream-json 保留工具调用前的中间文字,以横线分隔并入最终结果。"""
+    events, emit = _collect()
+    backend = Backend(id="c", name="c", adapter="claude_code")
+    result = adapters.CliAdapter(
+        "claude_code", [sys.executable, FAKE_STREAM, "stream-multi", "stream-json"],
+    ).run(_cfg(tmp_path, backend, emit))
+    assert result.success
+    assert result.output == "先检查依赖。\n\n---\n\n全部完成。"
+    assert "".join(text for kind, text in events if kind == "text") == result.output
+
+
 def test_stream_json_without_result_falls_back_to_text_blocks(tmp_path):
     """异常中断没等到 result 事件:回复退回已解析文本块,不发原始 JSONL。"""
     events, emit = _collect()
@@ -535,7 +547,7 @@ def test_opencode_tool_denial_without_final_text_is_failure(tmp_path):
 
 
 def test_opencode_uses_text_after_last_tool_as_final_reply(tmp_path):
-    """工具失败后若 Agent 已降级并正常 stop，只回传工具之后的最终答复。"""
+    """工具失败后若 Agent 已降级并正常 stop，过程中已输出的文字与最终答复以横线连接一并保留。"""
     events, emit = _collect()
     backend = Backend(id="oc", name="OpenCode", adapter="opencode")
     cfg = _cfg(tmp_path, backend, emit)
@@ -546,8 +558,8 @@ def test_opencode_uses_text_after_last_tool_as_final_reply(tmp_path):
     ).run(cfg)
 
     assert result.success
-    assert result.output == "已跳过无权限目录，核心任务完成。"
-    assert "我先开始检查" not in result.output
+    assert result.output == "我先开始检查。\n\n---\n\n已跳过无权限目录，核心任务完成。"
+    assert "".join(text for kind, text in events if kind == "text") == result.output
 
 
 def test_opencode_emits_reasoning_tool_and_step_progress(tmp_path):

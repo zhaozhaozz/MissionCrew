@@ -61,6 +61,26 @@ class OutputAssembler:
             self._message_open = False
             self._pending_divider = True
 
+    def finalize(self, fallback: str = "") -> str:
+        """返回本轮完整聚合文本。
+
+        优先保留运行期间已经流式输出到实时气泡的全部段落(横线分隔);若协议
+        末尾的 result/response 字段携带了未曾流式输出过的补遗正文,在末尾补
+        横线拼入,确保最终结果不会丢失过程中出现过的任何文字。
+        """
+        tail = fallback.strip()
+        assembled = self.text.strip()
+        if not assembled:
+            return tail
+        if not tail:
+            return assembled
+        last_segment = assembled.rsplit(MESSAGE_DIVIDER, 1)[-1].strip()
+        if tail == assembled or tail == last_segment or assembled.endswith(tail):
+            return assembled
+        self.finish_message()
+        self.append(tail)
+        return self.text.strip()
+
 
 def safe_emit(emit: Optional[Callable[[str, str], None]],
               kind: str, text: str) -> None:

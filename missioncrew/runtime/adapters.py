@@ -933,9 +933,15 @@ def _summarize_tool_result(content) -> str:
     return " ".join(str(content).split())[:400]
 
 
+def _new_output_assembler():
+    """延迟导入 OutputAssembler,避免 adapters <-> native 初始化环。"""
+    from .native import OutputAssembler
+    return OutputAssembler()
+
+
 def _claude_stream_event(line: str, emit,
-                         on_compact: Optional[Callable[[], None]] = None
-                         ) -> Optional[str]:
+                         on_compact: Optional[Callable[[], None]] = None,
+                         assembler=None) -> Optional[str]:
     """解析 claude stream-json 的一行事件并上报运行过程。
 
     事件形态(实测 claude 2.x):assistant 事件的 message.content 里是
@@ -957,11 +963,19 @@ def _claude_stream_event(line: str, emit,
             if bt == "thinking":
                 emit("thinking", block.get("thinking", ""))
             elif bt == "text":
-                emit("text", block.get("text", ""))
+                raw_text = str(block.get("text") or "")
+                emitted = (assembler.append(raw_text)
+                           if assembler is not None else raw_text)
+                if emitted:
+                    emit("text", emitted)
             elif bt == "tool_use":
                 args = json.dumps(block.get("input") or {}, ensure_ascii=False)
                 emit("tool", f"{block.get('name', '?')} {args[:300]}\n")
+        if assembler is not None:
+            assembler.finish_message()
     elif t == "user":
+        if assembler is not None:
+            assembler.finish_message()
         for block in (d.get("message") or {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 mark = "✗ " if block.get("is_error") else ""
@@ -1082,7 +1096,8 @@ def _extract_session_id(line: str) -> str:
 
 
 def _generic_json_event(line: str, emit,
-                        state: Optional[_GenericJsonState] = None) -> Optional[str]:
+                        state: Optional[_GenericJsonState] = None,
+                        assembler=None) -> Optional[str]:
     """解析 OpenCode/Cursor JSON，并上报阶段级过程与明确最终回复。"""
     try:
         data = json.loads(line)
@@ -1097,6 +1112,8 @@ def _generic_json_event(line: str, emit,
 
     is_tool = kind in ("tool_use", "tool-use") or part_type == "tool"
     if is_tool:
+        if assembler is not None:
+            assembler.finish_message()
         tool_name = str(part.get("tool") or data.get("tool") or "?")
         tool_state = part.get("state")
         tool_state = tool_state if isinstance(tool_state, dict) else {}
@@ -1127,6 +1144,8 @@ def _generic_json_event(line: str, emit,
 
     if kind in ("step_finish", "step-finish") or part_type in (
             "step_finish", "step-finish"):
+        if assembler is not None:
+            assembler.finish_message()
         reason = str(part.get("reason") or data.get("reason") or "")
         if state is not None:
             state.last_step_reason = reason
@@ -1159,7 +1178,9 @@ def _generic_json_event(line: str, emit,
                  or part.get("type") == "text"):
         if state is not None:
             state.terminal_texts.append(text)
-        emit("text", text)
+        emitted = assembler.append(text) if assembler is not None else text
+        if emitted:
+            emit("text", emitted)
     return None
 
 
@@ -1338,14 +1359,9 @@ class CliAdapter:
         out_full: list[str] = []               # 最终回复必须完整，不能只保留尾部
         err_full: list[str] = []               # stdout 为空时的完整错误通道兜底
         final_box: list[str] = []             # stream-json 的 result 最终回复
-        text_acc: list[str] = []              # stream-json 的文本块(无 result 时兜底)
+        text_assembler = _new_output_assembler()
         generic_state = _GenericJsonState()
         captured_sessions: list[str] = []
-
-        def parse_emit(kind, text):
-            if kind == "text":
-                text_acc.append(text)
-            emit(kind, text)
 
         # codex 的 stderr 是分节的过程日志,解析后再上报;其余 CLI 原样透传
         codex_err = _CodexStderrParser(emit) if self.adapter_name == "codex" else None
@@ -1368,11 +1384,13 @@ class CliAdapter:
                     err_full.append(line)
                 if kind == "stdout" and stream_json:
                     final = _claude_stream_event(
-                        line, parse_emit, on_compact=lambda: _mark_compact(cfg))
+                        line, emit, on_compact=lambda: _mark_compact(cfg),
+                        assembler=text_assembler)
                     if final is not None:
                         final_box.append(final)
                 elif kind == "stdout" and structured_json:
-                    final = _generic_json_event(line, parse_emit, generic_state)
+                    final = _generic_json_event(
+                        line, emit, generic_state, assembler=text_assembler)
                     if final is not None:
                         final_box.append(final)
                 elif kind == "stderr" and codex_err:
@@ -1410,15 +1428,14 @@ class CliAdapter:
             _await_pipe_readers(readers, progress, idle=3)
         raw_out = "\n".join(out_full).strip() or "\n".join(err_full).strip()
         _write_log()
-        # stream-json:回复取 result 事件;异常中断没等到 result 时退回已解析
-        # 的文本块或 stderr,不把原始 JSONL 发进频道
-        out = (final_box[-1].strip() if final_box else "")
-        if not out and structured_json and self.adapter_name == "opencode":
-            # OpenCode 可能先输出开工说明、执行多轮工具，再输出最终答复；
-            # 只取最后一个工具事件之后的文本，避免旧进度污染结果。
-            out = "\n".join(generic_state.terminal_texts).strip()
-        elif not out and (stream_json or structured_json):
-            out = "\n".join(text_acc).strip() or "\n".join(err_full).strip()
+        # stream-json / structured-json:保留过程中已输出到实时气泡的全部中间文字
+        # (工具/步骤间以 Markdown 横线分隔),再由 finalize 补齐仅在 result 出现的补遗;
+        # 异常中断且无文本时退回 stderr,不把原始 JSONL 发进频道
+        final_result = final_box[-1].strip() if final_box else ""
+        if stream_json or structured_json:
+            out = text_assembler.finalize(final_result) or "\n".join(err_full).strip()
+        else:
+            out = final_result
         out = out or raw_out
         completion_error = ""
         if (structured_json and self.adapter_name == "opencode"

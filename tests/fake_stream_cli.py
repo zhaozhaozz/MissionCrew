@@ -120,6 +120,20 @@ def main():
                           "    print(f'tick {i}', flush=True)\n"
                           "    time.sleep(0.5)\n"])
         return
+    if "stream-multi" in sys.argv:
+        line({"type": "system", "subtype": "init", "model": "fake-model"})
+        line({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "先检查依赖。"},
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "echo hi"}}]}})
+        line({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "hi",
+             "is_error": False}]}})
+        line({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "全部完成。"}]}})
+        line({"type": "result", "subtype": "success", "result": "全部完成。",
+              "is_error": False})
+        return
     line({"type": "system", "subtype": "init", "model": "fake-model"})
     line({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 12})
     line({"type": "assistant", "message": {"content": [
@@ -130,7 +144,7 @@ def main():
         {"type": "tool_result", "tool_use_id": "t1", "content": "hi",
          "is_error": False}]}})
     line({"type": "assistant", "message": {"content": [
-        {"type": "text", "text": "OK"}]}})
+        {"type": "text", "text": "最终回复:OK"}]}})
     line({"type": "result", "subtype": "success", "result": "最终回复:OK",
           "is_error": False})
 
