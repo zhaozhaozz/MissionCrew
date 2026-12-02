@@ -984,4 +984,314 @@ assert.strictEqual(parsed.repoPath, "digitalmate/entry/TestCloudInspection.ets")
     assert "REV_AND_TOAST_OK" in proc.stdout
 
 
+def test_repo_browser_git_fetch_updates_remote_refs_and_enables_rev_preview(seeded, tmp_path):
+    client = _client(seeded)
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+
+    # 另一个克隆推送初始主干
+    pusher = tmp_path / "pusher"
+    _init_git_repo(pusher, branch="main")
+    _git(pusher, "remote", "add", "origin", str(bare))
+    _commit_file(pusher, "README.md", "# Init\n", "initial")
+    _git(pusher, "push", "-q", "-u", "origin", "main")
+
+    # 本地绑定代码仓从 bare 克隆
+    local = tmp_path / "local-repo"
+    subprocess.run(["git", "clone", "-q", str(bare), str(local)], check=True)
+    _git(local, "config", "user.name", "Alice Tester")
+    _git(local, "config", "user.email", "alice@example.com")
+    # 制造工作区未提交修改,验证 git fetch 绝不改动工作区
+    (local / "dirty.txt").write_text("keep me\n", encoding="utf-8")
+
+    res = client.post("/api/projects/webshop/resources", json={"target": str(local)}).json()
+    rid = res["id"]
+
+    # 1. 无远程更新时 fetch 返回 up_to_date=True
+    r0 = client.post(f"/api/projects/webshop/resources/{rid}/git/fetch", json={})
+    assert r0.status_code == 200
+    d0 = r0.json()
+    assert d0["ok"] is True
+    assert d0["up_to_date"] is True
+    assert d0["updated_count"] == 0
+    assert d0["remotes"] == ["origin"]
+
+    # 2. 远端推入新提交与新分支 feat/remote-only
+    _commit_file(pusher, "README.md", "# Updated on main\n", "main update")
+    _git(pusher, "push", "-q", "origin", "main")
+    _git(pusher, "checkout", "-q", "-b", "feat/remote-only")
+    _commit_file(pusher, "docs/spec.md", "remote branch content\n", "add spec")
+    _git(pusher, "push", "-q", "origin", "feat/remote-only")
+
+    # fetch 前无法按 origin/feat/remote-only 预览该文件
+    before = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": "docs/spec.md", "revision": "origin/feat/remote-only"},
+    )
+    assert before.status_code == 404
+
+    # 执行 git fetch -> 拉到新分支与主干更新
+    r1 = client.post(f"/api/projects/webshop/resources/{rid}/git/fetch", json={})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["ok"] is True
+    assert d1["up_to_date"] is False
+    assert d1["updated_count"] >= 2
+    local_refs = {item["local_ref"] for item in d1["updated_refs"]}
+    assert "origin/main" in local_refs
+    assert "origin/feat/remote-only" in local_refs
+
+    # fetch 后立刻可以按 origin/feat/remote-only 预览文件,且工作区原样保留
+    after = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": "docs/spec.md", "revision": "origin/feat/remote-only"},
+    )
+    assert after.status_code == 200
+    assert after.json()["file"]["content"] == "remote branch content\n"
+    assert (local / "dirty.txt").read_text(encoding="utf-8") == "keep me\n"
+
+    # overview 立即反映 behind=1
+    ov = client.get(f"/api/projects/webshop/resources/{rid}/overview").json()
+    assert ov["git_repos"][0]["behind"] == 1
+
+    # 3. 远端删除分支后,默认 prune=True 会清理过期追踪分支
+    _git(pusher, "push", "-q", "origin", "--delete", "feat/remote-only")
+    r2 = client.post(f"/api/projects/webshop/resources/{rid}/git/fetch", json={})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert any(
+        item["kind"] == "deleted" and item["local_ref"] == "origin/feat/remote-only"
+        for item in d2["updated_refs"]
+    )
+
+
+def test_repo_browser_git_fetch_subrepo_by_path_and_errors(seeded, tmp_path):
+    client = _client(seeded)
+    workspace = tmp_path / "multi-root"
+    workspace.mkdir()
+
+    # 裸仓 + 嵌套子目录 git 仓
+    bare = tmp_path / "sub-remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    pusher = tmp_path / "sub-pusher"
+    _init_git_repo(pusher, branch="main")
+    _git(pusher, "remote", "add", "origin", str(bare))
+    _commit_file(pusher, "mod.py", "v = 1\n", "init sub")
+    _git(pusher, "push", "-q", "-u", "origin", "main")
+
+    sub = workspace / "services" / "api"
+    sub.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(sub)], check=True)
+
+    # 另一个没有配置远程的本地仓
+    no_remote = _init_git_repo(tmp_path / "no-remote", branch="main")
+    _commit_file(no_remote, "a.txt", "hi\n", "init")
+
+    res_multi = client.post("/api/projects/webshop/resources", json={"target": str(workspace)}).json()
+    res_norem = client.post("/api/projects/webshop/resources", json={"target": str(no_remote)}).json()
+    res_only_rem = client.post(
+        "/api/projects/webshop/resources",
+        json={"target": "https://github.com/acme/demo.git"},
+    ).json()
+
+    # 远端推送新分支后,仅传 path="services/api/new_file.py"(磁盘上还不存在)也能归属到子仓并 fetch
+    _git(pusher, "checkout", "-q", "-b", "feat/sub")
+    _commit_file(pusher, "new_file.py", "hello = True\n", "add new")
+    _git(pusher, "push", "-q", "origin", "feat/sub")
+
+    r_sub = client.post(
+        f"/api/projects/webshop/resources/{res_multi['id']}/git/fetch",
+        json={"path": "services/api/new_file.py"},
+    )
+    assert r_sub.status_code == 200
+    assert r_sub.json()["git_repo"] == "services/api"
+    assert any(u["local_ref"] == "origin/feat/sub" for u in r_sub.json()["updated_refs"])
+
+    # 指定不存在的远程 -> 404
+    r_bad_rem = client.post(
+        f"/api/projects/webshop/resources/{res_multi['id']}/git/fetch",
+        json={"git_repo": "services/api", "remote": "upstream"},
+    )
+    assert r_bad_rem.status_code == 404
+
+    # 非法远程名 -> 400
+    r_inv = client.post(
+        f"/api/projects/webshop/resources/{res_multi['id']}/git/fetch",
+        json={"git_repo": "services/api", "remote": "--upload-pack=evil"},
+    )
+    assert r_inv.status_code == 400
+
+    # 无远程仓库 -> 400
+    r_norem = client.post(
+        f"/api/projects/webshop/resources/{res_norem['id']}/git/fetch", json={})
+    assert r_norem.status_code == 400
+
+    # 纯远程资源(无本地路径) -> 400
+    r_only = client.post(
+        f"/api/projects/webshop/resources/{res_only_rem['id']}/git/fetch", json={})
+    assert r_only.status_code == 400
+
+
+def test_repo_browser_git_fetch_uses_project_github_env_and_redacts_secrets(seeded, tmp_path, monkeypatch):
+    from missioncrew.api import resources as resources_api
+    from missioncrew.core.models import (Credential, CredentialVariable,
+                                         GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE)
+
+    secret = "ghp_superSecretFetchToken1234567890"
+    seeded.put_credential(
+        Credential(
+            project_id="webshop",
+            name=GITHUB_ENVIRONMENT,
+            variables=[CredentialVariable(
+                name=GITHUB_TOKEN_VARIABLE, secret=True, has_value=True)],
+        ),
+        secrets={GITHUB_TOKEN_VARIABLE: secret},
+    )
+
+    repo = _init_git_repo(tmp_path / "cred-repo", branch="main")
+    _commit_file(repo, "a.txt", "1\n", "init")
+    _git(repo, "remote", "add", "origin", f"https://oauth2:{secret}@example.invalid/org/repo.git")
+
+    captured_env: dict[str, str] = {}
+    orig_fetch = resources_api.fetch_repo_git
+
+    def spy_fetch(*args, **kwargs):
+        captured_env.update(kwargs.get("extra_env") or {})
+        return orig_fetch(*args, **kwargs)
+
+    monkeypatch.setattr(resources_api, "fetch_repo_git", spy_fetch)
+    client = _client(seeded)
+    rid = client.post("/api/projects/webshop/resources", json={"target": str(repo)}).json()["id"]
+
+    resp = client.post(f"/api/projects/webshop/resources/{rid}/git/fetch", json={})
+    # example.invalid 不可达会返回 502,但凭据已注入且错误信息绝不泄漏 token
+    assert resp.status_code == 502
+    assert "GH_CONFIG_DIR" in captured_env
+    assert "GIT_CONFIG_COUNT" in captured_env
+    assert secret not in resp.json()["detail"]
+
+
+def test_repo_browser_fetch_ui_actions_and_drawer_retry():
+    web_js = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js"
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const apiCalls = [];
+const toasts = [];
+let drawerInspectCalls = 0;
+const elements = {};
+function makeEl(id = "") {
+  return {
+    id, hidden: false, innerHTML: "", value: "", style: {},
+    dataset: {}, disabled: false, textContent: "",
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+  };
+}
+elements["repo-view"] = makeEl("repo-view");
+elements["repo-drawer"] = makeEl("repo-drawer");
+elements["repo-drawer-backdrop"] = makeEl("repo-drawer-backdrop");
+
+const context = {
+  console, setTimeout, clearTimeout, URLSearchParams, Map, Set, Number, Math, Date, JSON, Promise,
+  encodeURIComponent, decodeURIComponent,
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  document: {
+    body: { style: {} },
+    getElementById(id) { return elements[id] || null; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    addEventListener() {},
+  },
+  window: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} },
+  history: { pushState() {}, replaceState() {} },
+  overview: { projects: [{ id: "webshop", repos: [{ id: "app", name: "app", kind: "git", path: "/tmp/app" }] }] },
+  currentProject: "webshop",
+  currentTab: "repos",
+  GIT_ICON_SVG: "<svg/>",
+  esc: s => String(s ?? ""),
+  repoIcon: () => "📁",
+  projObj() { return context.overview.projects[0]; },
+  toast(msg, type) { toasts.push([msg, type]); },
+  missionCrewResourceUrl: (pid, kind, ...segs) => `/resources/${pid}/${kind}/${segs.join("/")}`,
+  syncUrl() {},
+  updateDocumentTitle() {},
+  applyRoute() {},
+  imeComposing: () => false,
+  highlightedCodeLinesHtml: text => `<pre>${text}</pre>`,
+  markdownPreviewHtml: text => text,
+  renderGitInlineDiffHtml: () => "",
+  renderGitSideBySideDiffHtml: () => "",
+  groupGitGraphRefs: () => [],
+  renderGitGraphSvg: () => "",
+  async api(method, url, body) {
+    apiCalls.push([method, url, body || null]);
+    if (url.endsWith("/git/fetch")) {
+      return {
+        ok: true, up_to_date: false, updated_count: 1,
+        updated_refs: [{ local_ref: "origin/feat-x", kind: "new" }],
+      };
+    }
+    if (url.includes("/inspect?")) {
+      drawerInspectCalls += 1;
+      if (drawerInspectCalls === 1) {
+        const err = new Error("在分支/提交 origin/feat-x 中找不到路径: src/a.py");
+        err.detail = err.message;
+        throw err;
+      }
+      return {
+        kind: "file",
+        resource: { id: "app", name: "app", kind: "git", path: "/tmp/app" },
+        revision: "origin/feat-x",
+        git_repo: "",
+        file: { path: "src/a.py", name: "a.py", kind: "text", content: "print(1)\n", size: 9, lines: 1, language: "python", git_repo: "" },
+      };
+    }
+    if (url.includes("/overview")) {
+      return {
+        path_exists: true, remote_only: false, browse_root: "/tmp/app", main_root: "/tmp/app",
+        git_repos: [{ rel_path: "", name: "app", branch: "main", ahead: 0, behind: 1, remotes: [{ name: "origin", url: "https://x" }], status_counts: { total: 0 } }],
+        worktrees: [], readme_path: null,
+      };
+    }
+    if (url.includes("/tree?")) return { entries: [] };
+    return {};
+  },
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1] + "/repo-browser.js", "utf8"), context);
+
+(async () => {
+  // 1. 抽屉打开一个本地尚无的远程分支文件 -> 失败后呈现 Fetch 按钮 -> 点击 fetchRepoDrawerGit 后自动重试成功
+  await context.openRepoPreviewDrawer({
+    projectId: "webshop", repoId: "app", path: "src/a.py", revision: "origin/feat-x",
+  });
+  assert.ok(elements["repo-drawer"].innerHTML.includes("fetchRepoDrawerGit"));
+  assert.ok(elements["repo-drawer"].innerHTML.includes("Fetch 后重试"));
+
+  await context.fetchRepoDrawerGit();
+  assert.ok(apiCalls.some(([m, u, b]) => m === "POST" && u.endsWith("/resources/app/git/fetch") && b.path === "src/a.py"));
+  assert.ok(toasts.some(([msg, t]) => t === "success" && msg.includes("origin/feat-x")));
+  assert.strictEqual(drawerInspectCalls, 2);
+  assert.ok(elements["repo-drawer"].innerHTML.includes("print(1)"));
+
+  // 2. 正式代码仓页顶栏渲染 ↓ Fetch 按钮并可触发 fetch + refresh
+  vm.runInContext('repoState.projectId = "webshop"; repoState.repoId = "app";', context);
+  await context.loadRepoBrowserData();
+  assert.ok(elements["repo-view"].innerHTML.includes("fetchRepoGit()"));
+  await context.fetchRepoGit();
+  assert.strictEqual(apiCalls.filter(([m, u]) => m === "POST" && u.endsWith("/git/fetch")).length, 2);
+
+  console.log("FETCH_UI_OK");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(["node", "-e", script, str(web_js)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "FETCH_UI_OK" in proc.stdout
+
+
+
 

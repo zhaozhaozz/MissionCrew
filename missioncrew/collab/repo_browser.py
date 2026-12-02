@@ -9,9 +9,11 @@ import mimetypes
 import os
 import re
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 # 预览与差异大小上限,避免大文件或巨型 lockfile 拖垮接口与浏览器
 MAX_PREVIEW_BYTES = 1024 * 1024        # 默认 1 MB
@@ -22,6 +24,7 @@ MAX_SCAN_DEPTH = 5
 MAX_SCAN_DIRS = 5000
 MAX_SEARCH_FILES = 15000
 GIT_TIMEOUT = 15
+GIT_FETCH_TIMEOUT = 60
 
 # 子目录 Git 识别与搜索默认跳过的重型/构建目录(仍允许单独展开浏览)
 _SCAN_SKIP_DIRS = frozenset({
@@ -94,6 +97,13 @@ _NAME_LANGUAGE = {
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 _SAFE_REF_RE = re.compile(r"^[^\s\x00-\x1f~^:?*\[\\]+$")
+_URL_USERINFO_RE = re.compile(r"(https?://)[^@\s/]+@")
+_FETCH_REF_LINE_RE = re.compile(
+    r"^\s*(?:(?P<flag>[*+\-!t=])\s+)?(?P<summary>\S+(?:\s+\S+)?)\s+"
+    r"(?P<remote_ref>\S+)\s+->\s+(?P<local_ref>\S+)(?:\s+(?P<note>\(.+\)))?\s*$"
+)
+_FETCH_LOCKS_GUARD = threading.Lock()
+_FETCH_LOCKS: dict[str, threading.Lock] = {}
 
 
 class RepoBrowserError(ValueError):
@@ -132,19 +142,26 @@ def _git_env() -> dict[str, str]:
 def _run_git(cwd: Path, args: list[str], *,
              input_bytes: Optional[bytes] = None,
              timeout: int = GIT_TIMEOUT,
-             text: bool = True) -> subprocess.CompletedProcess:
+             text: bool = True,
+             extra_env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
     cmd = ["git", "-C", str(cwd), "-c", "core.quotepath=false", *args]
+    env = _git_env()
+    if extra_env:
+        env.update(extra_env)
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": text,
+        "encoding": "utf-8" if text else None,
+        "errors": "replace" if text else None,
+        "timeout": timeout,
+        "env": env,
+    }
+    if input_bytes is not None:
+        run_kwargs["input"] = input_bytes
+    else:
+        run_kwargs["stdin"] = subprocess.DEVNULL
     try:
-        return subprocess.run(
-            cmd,
-            input=input_bytes,
-            capture_output=True,
-            text=text,
-            encoding="utf-8" if text else None,
-            errors="replace" if text else None,
-            timeout=timeout,
-            env=_git_env(),
-        )
+        return subprocess.run(cmd, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         raise RepoBrowserError(f"Git 命令执行超时: {' '.join(args[:3])}", 504) from exc
     except OSError as exc:
@@ -2064,3 +2081,139 @@ def get_repo_worktrees(resource_path: str, *,
             ],
         })
     return {"browse_root": str(browse_root), "groups": groups}
+
+
+def _scrub_url_credentials(text: str) -> str:
+    return _URL_USERINFO_RE.sub(r"\1***@", text)
+
+
+def _fetch_lock(key: str) -> threading.Lock:
+    with _FETCH_LOCKS_GUARD:
+        lock = _FETCH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FETCH_LOCKS[key] = lock
+        return lock
+
+
+def _parse_git_fetch_output(output: str) -> list[dict[str, str]]:
+    """从 git fetch 输出中提取发生变化的远程引用条目。"""
+    kind_by_flag = {
+        "*": "new",
+        "+": "forced",
+        "-": "deleted",
+        "t": "tag",
+        "!": "rejected",
+    }
+    updates: list[dict[str, str]] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or " -> " not in line:
+            continue
+        if line.startswith(("From ", "Fetching ", "error:", "fatal:", "warning:")):
+            continue
+        match = _FETCH_REF_LINE_RE.match(raw_line)
+        if match:
+            flag = match.group("flag") or ""
+            summary = match.group("summary") or ""
+            kind = kind_by_flag.get(flag, "updated")
+            if flag == "=":
+                continue
+            updates.append({
+                "kind": kind,
+                "summary": summary,
+                "remote_ref": match.group("remote_ref"),
+                "local_ref": match.group("local_ref"),
+                "line": line,
+            })
+        else:
+            left, _, right = line.partition(" -> ")
+            updates.append({
+                "kind": "updated",
+                "summary": left.strip(),
+                "remote_ref": "",
+                "local_ref": right.strip().split()[0] if right.strip() else "",
+                "line": line,
+            })
+    return updates
+
+
+def fetch_repo_git(resource_path: str, *,
+                   git_repo: str = "",
+                   worktree: str = "",
+                   rel_path: str = "",
+                   remote: str = "",
+                   prune: bool = True,
+                   extra_env: Optional[dict[str, str]] = None,
+                   redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
+    """对已绑定本地代码仓执行只更新远程追踪引用的 ``git fetch``（不改动工作区和本地分支）。"""
+    browse_root, _ = resolve_browse_root(resource_path, worktree)
+    if git_repo:
+        repo = _select_git_repo(browse_root, git_repo)
+    elif rel_path:
+        norm = _normalize_rel_path(rel_path, allow_empty=True)
+        repos = discover_git_repos(browse_root)
+        repo = _find_owning_git_repo(norm, repos) or _select_git_repo(browse_root, "")
+    else:
+        repo = _select_git_repo(browse_root, "")
+
+    remotes = _git_remotes(repo.toplevel)
+    if not remotes:
+        raise RepoBrowserError("当前 Git 仓库未配置远程仓库，无法执行 git fetch", 400)
+    remote_names = [item["name"] for item in remotes]
+    target_remote = ""
+    if remote and remote.strip():
+        target_remote = _validate_ref_arg(remote, "远程仓库")
+        if target_remote not in remote_names:
+            raise RepoBrowserError(f"未找到远程仓库: {target_remote}", 404)
+
+    args = ["fetch"]
+    if prune:
+        args.append("--prune")
+    if target_remote:
+        args.extend(["--", target_remote])
+        fetched_remotes = [target_remote]
+    else:
+        args.append("--all")
+        fetched_remotes = remote_names
+
+    def clean(text: str) -> str:
+        scrubbed = _scrub_url_credentials(text)
+        return redact(scrubbed) if redact else scrubbed
+
+    lock_key = repo.common_dir or str(repo.toplevel)
+    lock = _fetch_lock(lock_key)
+    if not lock.acquire(blocking=False):
+        raise RepoBrowserError("该仓库正在执行 git fetch，请稍候", 409)
+    started = time.monotonic()
+    try:
+        proc = _run_git(
+            repo.toplevel, args,
+            timeout=GIT_FETCH_TIMEOUT, extra_env=extra_env,
+        )
+    finally:
+        lock.release()
+    duration_ms = round((time.monotonic() - started) * 1000)
+
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+    cleaned_output = clean(combined)
+    if proc.returncode != 0:
+        err_lines = [
+            line.strip() for line in cleaned_output.splitlines()
+            if line.strip() and not line.strip().startswith("Fetching ")
+        ]
+        detail = "; ".join(err_lines[:4])[:400] or f"退出码 {proc.returncode}"
+        raise RepoBrowserError(f"git fetch 失败: {detail}", 502)
+
+    updated_refs = _parse_git_fetch_output(cleaned_output)
+    return {
+        "ok": True,
+        "git_repo": repo.rel_path,
+        "repo_name": repo.abs_path.name,
+        "remotes": fetched_remotes,
+        "updated_refs": updated_refs,
+        "updated_count": len(updated_refs),
+        "up_to_date": len(updated_refs) == 0,
+        "duration_ms": duration_ms,
+        "output": cleaned_output[:4000],
+    }

@@ -2809,8 +2809,9 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
   overflow-wrap: anywhere; word-break: break-word; }
 .repo-drawer-rev-try { max-width: 440px; width: 100%; display: flex; flex-direction: column;
   gap: 6px; text-align: left; font-size: 12px; }
-.repo-drawer-rev-row { display: flex; align-items: center; gap: 6px; }
-.repo-drawer-rev-row input { flex: 1; min-width: 0; font-size: 12.5px; padding: 6px 9px; }
+.repo-drawer-rev-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.repo-drawer-rev-row input { flex: 1 1 180px; min-width: 0; font-size: 12.5px; padding: 6px 9px; }
+.repo-drawer-rev-row button { flex: none; white-space: nowrap; }
 @media (max-width: 960px) {
   #repo-drawer-backdrop { display: block; position: fixed; inset: 0; z-index: 44;
     background: rgba(15, 18, 24, .42); backdrop-filter: blur(2px); }

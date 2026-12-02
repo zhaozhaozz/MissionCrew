@@ -5,13 +5,19 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
+from typing import Optional
+
 from fastapi import FastAPI, HTTPException, Response
 
+from ..collab.credentials import write_credential_context
+from ..collab.github import github_env
 from ..collab.recycle_bin import recycle_project_resource
 from ..collab.resource_urls import repo_resource_url
 from ..collab.repo_browser import (
     RepoBrowserError,
+    _git_env,
     build_repo_overview,
+    fetch_repo_git,
     get_git_commit_detail,
     get_git_diff,
     get_git_log,
@@ -25,7 +31,7 @@ from ..collab.repo_browser import (
 )
 from ..core.models import ProjectResource
 from .context import ApiContext
-from .schemas import ResourceAdd
+from .schemas import RepoGitFetch, ResourceAdd
 
 _SANDBOXED_INLINE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
 
@@ -287,3 +293,36 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             return get_repo_worktrees(res.path, worktree=worktree)
         except RepoBrowserError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/resources/{resource_id}/git/fetch")
+    def resource_git_fetch(project_id: str, resource_id: str,
+                           body: Optional[RepoGitFetch] = None):
+        """对本地代码仓执行 git fetch，刷新远程分支与提交（不改动工作区）。"""
+        res = _must_resource(project_id, resource_id)
+        req = body or RepoGitFetch()
+        extra_env: dict[str, str] = {}
+        try:
+            credentials_dir = write_credential_context(store, project_id)
+            extra_env = github_env(project_id, credentials_dir, base=_git_env())
+        except OSError:
+            extra_env = {}
+        try:
+            result = fetch_repo_git(
+                res.path,
+                git_repo=req.git_repo,
+                worktree=req.worktree,
+                rel_path=req.path,
+                remote=req.remote,
+                prune=req.prune,
+                extra_env=extra_env,
+                redact=store.redact_credentials,
+            )
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+        store.audit(
+            "human", "resource_git_fetched",
+            detail=f"project={project_id} resource={resource_id} "
+                   f"git_repo={result['git_repo']} remotes={','.join(result['remotes'])} "
+                   f"updated={result['updated_count']}",
+        )
+        return result

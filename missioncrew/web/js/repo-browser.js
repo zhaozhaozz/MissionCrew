@@ -17,6 +17,7 @@ const repoState = {
   overview: null,
   overviewLoading: false,
   overviewError: "",
+  gitFetching: false,
   selectedGitRepo: "",      // 当前选中的 git 仓相对路径("" 表示根)
   // 目录树与文件预览
   treeCache: new Map(),     // dirRelPath -> entry[]
@@ -84,6 +85,7 @@ function resetRepoBrowserState() {
   repoState.overview = null;
   repoState.overviewLoading = false;
   repoState.overviewError = "";
+  repoState.gitFetching = false;
   repoState.selectedGitRepo = "";
   repoState.treeCache.clear();
   repoState.expandedDirs.clear();
@@ -313,6 +315,61 @@ async function refreshRepoBrowser() {
   repoState.graphLog = null;
   repoState.readmeData = null;
   await loadRepoBrowserData(true);
+}
+
+function _formatGitFetchToast(res) {
+  if (!res || res.up_to_date || !res.updated_count) {
+    return "Git Fetch 完成：远程已是最新";
+  }
+  const refs = (res.updated_refs || [])
+    .map(item => item.local_ref || item.remote_ref || "")
+    .filter(Boolean);
+  const preview = refs.slice(0, 2).join("、");
+  const suffix = preview
+    ? `（${preview}${refs.length > 2 ? ` 等 ${res.updated_count} 项` : ""}）`
+    : `（${res.updated_count} 项引用更新）`;
+  return `Git Fetch 完成${suffix}`;
+}
+
+function _syncRepoFetchButtons() {
+  document.querySelectorAll(".repo-fetch-btn").forEach(btn => {
+    const idleLabel = btn.dataset.idleLabel || "↓ Fetch";
+    const baseDisabled = btn.dataset.baseDisabled === "1";
+    btn.disabled = baseDisabled || repoState.gitFetching;
+    btn.textContent = repoState.gitFetching ? "拉取中…" : idleLabel;
+  });
+}
+
+async function fetchRepoGit({ useRevInput = false } = {}) {
+  if (!currentProject || !repoState.repoId || repoState.gitFetching) return;
+  const projectId = currentProject;
+  const repoId = repoState.repoId;
+  const gitRepo = repoState.selectedGitRepo || "";
+  const worktree = repoState.worktree || "";
+  if (useRevInput) {
+    const revInput = document.getElementById("repo-file-rev-input");
+    if (revInput) repoState.selectedFileRev = String(revInput.value || "").trim();
+  }
+  repoState.gitFetching = true;
+  _syncRepoFetchButtons();
+  let ok = false;
+  try {
+    const res = await api(
+      "POST",
+      `${repoBaseApiUrl(projectId, repoId)}/git/fetch`,
+      { git_repo: gitRepo, worktree },
+    );
+    toast(_formatGitFetchToast(res), "success", 4000);
+    ok = true;
+  } catch (_) {
+    // api() 已弹错
+  } finally {
+    repoState.gitFetching = false;
+    _syncRepoFetchButtons();
+  }
+  if (ok && currentProject === projectId && repoState.repoId === repoId) {
+    await refreshRepoBrowser();
+  }
 }
 
 async function loadRepoBrowserData(keepExpanded = false) {
@@ -1204,6 +1261,10 @@ function repoTopbarHtml(resource, ov) {
 
   const modeDisabled = !ov?.path_exists || ov?.remote_only;
   const noGit = !gitRepos.length;
+  const activeRemotes = activeGit?.remotes || [];
+  const hasRemotes = activeRemotes.length > 0;
+  const remoteNames = activeRemotes.map(r => r.name).join(", ");
+  const fetchBaseDisabled = modeDisabled || !hasRemotes;
 
   return `<div class="repo-topbar">
     <div class="repo-topbar-main">
@@ -1230,6 +1291,11 @@ function repoTopbarHtml(resource, ov) {
             Worktree${totalWorktrees ? `<span class="repo-tab-badge">${totalWorktrees}</span>` : ""}
           </button>
         </div>
+        ${!noGit ? `<button class="ghost compact repo-fetch-btn" type="button"
+          data-idle-label="↓ Fetch" data-base-disabled="${fetchBaseDisabled ? "1" : "0"}"
+          title="${hasRemotes ? `执行 git fetch --all --prune（远程：${esc(remoteNames)}）` : "当前 Git 仓库未配置远程仓库"}"
+          ${fetchBaseDisabled || repoState.gitFetching ? "disabled" : ""}
+          onclick="fetchRepoGit()">${repoState.gitFetching ? "拉取中…" : "↓ Fetch"}</button>` : ""}
         <button class="ghost compact" type="button" title="刷新代码仓与 Git 状态"
           onclick="refreshRepoBrowser()">↻ 刷新</button>
         <button class="ghost compact" type="button" title="管理项目代码仓"
@@ -1463,6 +1529,7 @@ function repoPreviewContentHtml() {
   if (repoState.fileError || !repoState.fileData) {
     const errText = repoState.fileError || "无法预览该文件";
     const hasGit = Boolean(repoState.overview?.git_repos?.length);
+    const hasRemotes = Boolean(activeGitRepoObj()?.remotes?.length);
     return `<div class="repo-file-head"><strong>${esc(repoState.selectedFile)}</strong></div>
       <div class="repo-empty-page">
         <div class="repo-drawer-error-box">
@@ -1478,6 +1545,11 @@ function repoPreviewContentHtml() {
               onkeydown="if(event.key==='Enter'&&!imeComposing(event))openRepoFileAtRevision(this.value)">
             <button type="button" class="action compact"
               onclick="openRepoFileAtRevision(document.getElementById('repo-file-rev-input').value)">查看</button>
+            ${hasRemotes ? `<button type="button" class="ghost compact repo-fetch-btn"
+              data-idle-label="↓ Fetch 后重试" data-base-disabled="0"
+              title="执行 git fetch 拉取远程分支与提交后再预览"
+              ${repoState.gitFetching ? "disabled" : ""}
+              onclick="fetchRepoGit({ useRevInput: true })">${repoState.gitFetching ? "拉取中…" : "↓ Fetch 后重试"}</button>` : ""}
           </div>
         </div>` : ""}
       </div>`;
@@ -2094,6 +2166,7 @@ const repoDrawer = {
   codeWrap: localStorage.getItem(REPO_CODE_WRAP_KEY) === "1",
   width: Math.max(320, Math.min(Number(localStorage.getItem(REPO_DRAWER_WIDTH_KEY)) || 520, 960)),
   loading: false,
+  fetching: false,
   error: "",
   data: null,               // /inspect 返回体
   diffData: null,
@@ -2114,9 +2187,75 @@ function _syncRepoDrawerVisibility() {
 function closeRepoPreviewDrawer() {
   if (!repoDrawer.open) return;
   repoDrawer.open = false;
+  repoDrawer.fetching = false;
   repoDrawer._token += 1;
   repoDrawer._diffToken += 1;
   _syncRepoDrawerVisibility();
+}
+
+function _drawerCanFetch() {
+  if (!repoDrawer.projectId || !repoDrawer.repoId) return false;
+  const project = (typeof overview !== "undefined" && Array.isArray(overview?.projects))
+    ? overview.projects.find(p => p.id === repoDrawer.projectId)
+    : (typeof projObj === "function" && repoDrawer.projectId === currentProject ? projObj() : null);
+  const res = repoDrawer.data?.resource || (project?.repos || []).find(r => r.id === repoDrawer.repoId);
+  if (res && !res.path) return false;
+  if (res?.kind === "git") return true;
+  if (repoDrawer.revision) return true;
+  if (repoDrawer.data?.git_repo) return true;
+  const f = repoDrawer.data?.file;
+  if (f && f.git_repo !== null && f.git_repo !== undefined) return true;
+  if (repoDrawer.data?.tree?.entries?.some(e => e.git_repo)) return true;
+  return false;
+}
+
+function _syncRepoDrawerFetchButtons() {
+  document.querySelectorAll(".repo-drawer-fetch-btn").forEach(btn => {
+    const idleLabel = btn.dataset.idleLabel || "↓ Fetch";
+    const baseDisabled = btn.dataset.baseDisabled === "1";
+    btn.disabled = baseDisabled || repoDrawer.fetching;
+    btn.textContent = repoDrawer.fetching ? "拉取中…" : idleLabel;
+  });
+}
+
+async function fetchRepoDrawerGit({ useRevInput = false } = {}) {
+  if (!repoDrawer.open || !repoDrawer.projectId || !repoDrawer.repoId || repoDrawer.fetching) return;
+  const projectId = repoDrawer.projectId;
+  const repoId = repoDrawer.repoId;
+  const path = repoDrawer.path || "";
+  const worktree = repoDrawer.worktree || "";
+  const lines = repoDrawer.lines || null;
+  let revision = repoDrawer.revision || "";
+  if (useRevInput) {
+    const revInput = document.getElementById("repo-drawer-rev-input");
+    if (revInput) revision = String(revInput.value || "").trim();
+  }
+  const gitRepo = repoDrawer.data?.git_repo || repoDrawer.data?.file?.git_repo || "";
+
+  repoDrawer.fetching = true;
+  _syncRepoDrawerFetchButtons();
+  let ok = false;
+  try {
+    const res = await api(
+      "POST",
+      `${repoBaseApiUrl(projectId, repoId)}/git/fetch`,
+      { git_repo: gitRepo, worktree, path },
+    );
+    toast(_formatGitFetchToast(res), "success", 4000);
+    ok = true;
+  } catch (_) {
+    // api() 已弹错
+  } finally {
+    repoDrawer.fetching = false;
+    _syncRepoDrawerFetchButtons();
+  }
+  if (!ok) return;
+  if (repoDrawer.open && repoDrawer.projectId === projectId && repoDrawer.repoId === repoId) {
+    await openRepoPreviewDrawer({ projectId, repoId, path, worktree, revision, lines });
+  }
+  if (repoState.projectId === projectId && repoState.repoId === repoId && repoState.overview) {
+    void refreshRepoBrowser();
+  }
 }
 
 async function openRepoPreviewDrawer(source, options = {}) {
@@ -2153,6 +2292,7 @@ async function openRepoPreviewDrawer(source, options = {}) {
   repoDrawer.revision = revision;
   repoDrawer.lines = lines;
   repoDrawer.loading = true;
+  repoDrawer.fetching = false;
   repoDrawer.error = "";
   repoDrawer.data = null;
   repoDrawer.diffData = null;
@@ -2343,6 +2483,7 @@ function renderRepoDrawer() {
     }
   }
 
+  const canFetch = _drawerCanFetch();
   const headHtml = `<div class="repo-drawer-resizer" onpointerdown="startRepoDrawerResize(event)"
       ondblclick="resetRepoDrawerWidth()" title="拖动调整侧栏宽度，双击恢复默认"></div>
     <div class="repo-drawer-head">
@@ -2351,6 +2492,11 @@ function renderRepoDrawer() {
         <div class="repo-file-crumbs">${crumbItems.join("")}</div>
       </div>
       <div class="repo-drawer-actions">
+        ${canFetch ? `<button type="button" class="ghost compact repo-drawer-fetch-btn"
+          data-idle-label="↓ Fetch" data-base-disabled="${repoDrawer.loading ? "1" : "0"}"
+          title="执行 git fetch --all --prune 并刷新当前预览"
+          ${repoDrawer.fetching || repoDrawer.loading ? "disabled" : ""}
+          onclick="fetchRepoDrawerGit()">${repoDrawer.fetching ? "拉取中…" : "↓ Fetch"}</button>` : ""}
         <button type="button" class="action compact" title="在正式代码仓阅览页面打开"
           onclick="openRepoDrawerInFullPage()">完整页 ↗</button>
         <button type="button" class="ghost compact" title="关闭预览侧栏 (Esc)"
@@ -2390,6 +2536,11 @@ function renderRepoDrawer() {
               onkeydown="if(event.key==='Enter'&&!imeComposing(event))openRepoDrawerAtRevision(this.value)">
             <button type="button" class="action compact"
               onclick="openRepoDrawerAtRevision(document.getElementById('repo-drawer-rev-input').value)">查看</button>
+            ${canFetch ? `<button type="button" class="ghost compact repo-drawer-fetch-btn"
+              data-idle-label="↓ Fetch 后重试" data-base-disabled="0"
+              title="执行 git fetch 拉取远程分支与提交后重试"
+              ${repoDrawer.fetching ? "disabled" : ""}
+              onclick="fetchRepoDrawerGit({ useRevInput: true })">${repoDrawer.fetching ? "拉取中…" : "↓ Fetch 后重试"}</button>` : ""}
           </div>
         </div>
         <button type="button" class="ghost compact" onclick="openRepoDrawerInFullPage()">前往代码仓页查看</button>

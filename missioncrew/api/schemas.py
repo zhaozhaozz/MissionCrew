@@ -277,6 +277,14 @@ class ResourceAdd(BaseModel):
     name: str = ""
 
 
+class RepoGitFetch(BaseModel):
+    git_repo: str = ""
+    worktree: str = ""
+    path: str = ""       # 可选:预览抽屉按文件路径自动归属到对应 Git 仓
+    remote: str = ""     # 可选:空则 fetch --all
+    prune: bool = True   # 默认 --prune 清理远程已删分支的过期追踪引用
+
+
 class DocumentWrite(BaseModel):
     content: str
     actor: str = "human"
