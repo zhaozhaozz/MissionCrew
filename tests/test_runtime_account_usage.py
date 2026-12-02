@@ -13,7 +13,7 @@ from missioncrew.runtime import (RuntimeCapabilities, RuntimeManager,
 from missioncrew.runtime.codex import parse_codex_usage
 from missioncrew.runtime.usage import (parse_claude_rate_limit, parse_claude_usage,
                                        parse_grok_usage, parse_kimi_usage,
-                                       probe_claude_usage)
+                                       probe_claude_usage, probe_grok_usage)
 
 
 def _backend(adapter: str) -> Backend:
@@ -273,3 +273,153 @@ def test_claude_probe_skips_global_mcp_servers(tmp_path):
     assert "--strict-mcp-config" in argv
     assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert snapshot.status == "ok" and snapshot.windows[0].used_percent == 40
+
+
+def _write_fake_grok(path, body: str) -> None:
+    path.write_text(f"#!{sys.executable}\n{body}")
+    path.chmod(0o755)
+
+
+def test_grok_probe_reads_billing_via_acp_extension(tmp_path):
+    script = tmp_path / "grok"
+    record = tmp_path / "calls.json"
+    _write_fake_grok(script, f"""
+import json, sys
+methods = []
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    methods.append(msg["method"])
+    if msg["method"] == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}
+    elif msg["method"] == "_x.ai/billing":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {{
+                "config": {{
+                    "creditUsagePercent": 43.0,
+                    "currentPeriod": {{
+                        "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                        "start": "2026-11-26T15:46:06Z",
+                        "end": "2026-12-03T15:46:06Z",
+                    }},
+                    "onDemandCap": {{"val": 0}},
+                    "onDemandUsed": {{"val": 0}},
+                    "prepaidBalance": {{"val": 0}},
+                }},
+                "subscription_tier": "SuperGrok Plus",
+            }},
+        }}
+        open({str(record)!r}, "w").write(json.dumps({{"argv": sys.argv[1:], "methods": methods}}))
+    else:
+        resp = {{"jsonrpc": "2.0", "id": msg["id"], "error": {{"code": -32601, "message": "Method not found"}}}}
+    print(json.dumps(resp), flush=True)
+""")
+
+    snapshot = probe_grok_usage(_backend("grok_build"), [str(script)])
+
+    calls = json.loads(record.read_text())
+    assert calls["methods"] == ["initialize", "_x.ai/billing"]
+    assert calls["argv"][0] == "--cwd"
+    assert calls["argv"][2:] == ["agent", "--no-leader", "stdio"]
+    assert snapshot.status == "ok"
+    assert snapshot.source == "grok_acp_billing"
+    assert snapshot.plan == "SuperGrok Plus"
+    assert snapshot.windows[0].label == "本周"
+    assert snapshot.windows[0].used_percent == 43.0
+    assert snapshot.windows[0].duration_minutes == 10080
+
+
+def test_grok_probe_maps_acp_auth_error_to_auth_required(tmp_path):
+    script = tmp_path / "grok"
+    _write_fake_grok(script, """
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg["method"] == "initialize":
+        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}
+    else:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "error": {
+                "code": -32000,
+                "message": "Authentication required",
+                "data": "Authentication required to fetch billing data",
+            },
+        }
+    print(json.dumps(resp), flush=True)
+""")
+
+    snapshot = probe_grok_usage(_backend("grok_build"), [str(script)])
+
+    assert snapshot.status == "auth_required"
+    assert snapshot.source == "grok_acp_billing"
+
+
+def test_grok_probe_falls_back_to_usage_command_when_billing_method_removed(tmp_path):
+    script = tmp_path / "grok"
+    _write_fake_grok(script, """
+import json, sys
+if sys.argv[1:3] == ["usage", "--json"]:
+    print(json.dumps({
+        "status": "ok",
+        "planUsage": {
+            "period": "weekly",
+            "usedPercent": 37.5,
+            "resetsAtMs": 1796312766000,
+        },
+        "payAsYouGo": {"limited": {"usedCents": 250, "limitCents": 2000}},
+    }))
+    sys.exit(0)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg["method"] == "initialize":
+        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}
+    else:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "error": {"code": -32601, "message": "Method not found"},
+        }
+    print(json.dumps(resp), flush=True)
+""")
+
+    snapshot = probe_grok_usage(_backend("grok_build"), [str(script)])
+
+    assert snapshot.status == "ok"
+    assert snapshot.source == "grok_usage_command"
+    assert snapshot.windows[0].label == "本周"
+    assert snapshot.windows[0].used_percent == 37.5
+    assert snapshot.windows[0].resets_at == 1796312766.0
+    assert snapshot.windows[0].duration_minutes == 10080
+    assert {m.label: m.value for m in snapshot.metrics} == {
+        "按需已用": "$2.50", "按需上限": "$20.00",
+    }
+
+
+def test_grok_probe_handles_team_managed_usage_command(tmp_path):
+    script = tmp_path / "grok"
+    _write_fake_grok(script, """
+import json, sys
+if sys.argv[1:3] == ["usage", "--json"]:
+    print("Usage limits are managed by your team.")
+    sys.exit(0)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg["method"] == "initialize":
+        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}
+    else:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "error": {"code": -32601, "message": "Method not found"},
+        }
+    print(json.dumps(resp), flush=True)
+""")
+
+    snapshot = probe_grok_usage(_backend("grok_build"), [str(script)])
+
+    assert snapshot.status == "unavailable"
+    assert snapshot.source == "grok_usage_command"
+    assert "团队" in snapshot.message

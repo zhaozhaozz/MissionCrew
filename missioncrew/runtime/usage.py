@@ -21,7 +21,6 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -738,23 +737,54 @@ def probe_kimi_usage(
     return parse_kimi_usage(backend, payload)
 
 
-def parse_grok_usage(backend: Backend, payload: dict) -> RuntimeUsageSnapshot:
+_GROK_AUTH_ERROR_RE = re.compile(
+    r"authentication required|requires auth|not authenticated|not logged in|"
+    r"not signed in|unauthorized|\blogin\b|\bsign in\b|\b401\b|\b403\b",
+    re.IGNORECASE,
+)
+
+
+def parse_grok_usage(
+        backend: Backend, payload: dict,
+        *, source: str = "grok_acp_billing") -> RuntimeUsageSnapshot:
     config = payload.get("config")
     config = config if isinstance(config, dict) else payload
+    plan_usage = _first(config, "planUsage", "plan_usage")
+    if plan_usage is None and config is not payload:
+        plan_usage = _first(payload, "planUsage", "plan_usage")
+    plan_usage = plan_usage if isinstance(plan_usage, dict) else {}
+
     percent_value = _first(
-        config, "creditUsagePercent", "credit_usage_percent")
+        config, "creditUsagePercent", "credit_usage_percent",
+        "usedPercent", "used_percent")
+    if percent_value is None and plan_usage:
+        percent_value = _first(
+            plan_usage, "usedPercent", "used_percent",
+            "creditUsagePercent", "credit_usage_percent")
     if percent_value is None and config is not payload:
         percent_value = _first(
-            payload, "creditUsagePercent", "credit_usage_percent")
-    period = config.get("currentPeriod") or payload.get("currentPeriod")
-    period = period if isinstance(period, dict) else {}
+            payload, "creditUsagePercent", "credit_usage_percent",
+            "usedPercent", "used_percent")
+
+    raw_period = config.get("currentPeriod") or payload.get("currentPeriod")
+    period = raw_period if isinstance(raw_period, dict) else {}
     start = _timestamp(
         _first(period, "start", "startTime", "start_time") or
-        _first(config, "billingPeriodStart", "billing_period_start"))
+        _first(config, "billingPeriodStart", "billing_period_start") or
+        _first(plan_usage, "start", "startAtMs", "start_at_ms"))
     reset = _timestamp(
         _first(period, "end", "endTime", "end_time") or
-        _first(config, "billingPeriodEnd", "billing_period_end"))
-    period_type = str(_first(period, "type", "periodType") or "").lower()
+        _first(config, "billingPeriodEnd", "billing_period_end") or
+        _first(plan_usage, "resetsAtMs", "resets_at_ms", "resetsAt", "resets_at") or
+        _first(payload, "resetsAtMs", "resets_at_ms", "resetsAt", "resets_at"))
+    raw_period_type = (
+        _first(period, "type", "periodType")
+        or (raw_period if isinstance(raw_period, str) else None)
+        or _first(plan_usage, "period", "type", "periodType")
+        or (payload.get("period") if isinstance(payload.get("period"), str) else None)
+        or ""
+    )
+    period_type = str(raw_period_type).lower()
     duration_minutes = (
         round((reset - start) / 60) if start and reset and reset >= start else
         10080 if "weekly" in period_type else None)
@@ -763,14 +793,18 @@ def parse_grok_usage(backend: Backend, payload: dict) -> RuntimeUsageSnapshot:
     percent = _percent(percent_value)
     if percent_value is None and start is not None and reset is not None:
         percent = 0.0
-    label = "本周" if "weekly" in period_type or duration_minutes == 10080 else "当前周期"
+    label = (
+        "本周" if "weekly" in period_type or duration_minutes == 10080 else
+        "本月" if "monthly" in period_type else
+        "当前周期"
+    )
     windows = ([RuntimeUsageWindow(
         key="credits", label=label, used_percent=percent,
         resets_at=reset, duration_minutes=duration_minutes,
     )] if percent is not None else [])
 
     metrics: list[RuntimeUsageMetric] = []
-    for key, label in (
+    for key, metric_label in (
         ("prepaidBalance", "预付余额"),
         ("onDemandUsed", "按需已用"),
         ("onDemandCap", "按需上限"),
@@ -779,7 +813,24 @@ def parse_grok_usage(backend: Backend, payload: dict) -> RuntimeUsageSnapshot:
         if isinstance(value, dict):
             value = _first(value, "val", "value", "amount")
         if value is not None:
-            metrics.append(RuntimeUsageMetric(label, str(value)))
+            metrics.append(RuntimeUsageMetric(metric_label, str(value)))
+    pay_as_you_go = _first(config, "payAsYouGo", "pay_as_you_go")
+    if pay_as_you_go is None and config is not payload:
+        pay_as_you_go = _first(payload, "payAsYouGo", "pay_as_you_go")
+    if isinstance(pay_as_you_go, dict):
+        limited = pay_as_you_go.get("limited")
+        limited = limited if isinstance(limited, dict) else pay_as_you_go
+        existing_labels = {metric.label for metric in metrics}
+        for key_camel, key_snake, metric_label in (
+            ("usedCents", "used_cents", "按需已用"),
+            ("limitCents", "limit_cents", "按需上限"),
+        ):
+            if metric_label in existing_labels:
+                continue
+            cents = _first(limited, key_camel, key_snake)
+            if isinstance(cents, (int, float)) and not isinstance(cents, bool):
+                metrics.append(RuntimeUsageMetric(
+                    metric_label, f"${cents / 100:.2f}"))
     product_usage = config.get("productUsage")
     if not isinstance(product_usage, list) and config is not payload:
         product_usage = payload.get("productUsage")
@@ -794,81 +845,96 @@ def parse_grok_usage(backend: Backend, payload: dict) -> RuntimeUsageSnapshot:
                 str(item.get("product") or "产品用量"),
                 f"{usage_percent:g}%"))
     plan = str(
-        _first(config, "subscription_tier", "subscriptionTier") or
-        _first(payload, "subscription_tier", "subscriptionTier") or "")
+        _first(config, "subscription_tier", "subscriptionTier", "planName", "plan_name") or
+        _first(payload, "subscription_tier", "subscriptionTier", "planName", "plan_name") or "")
     if not windows:
+        status_tag = str(_first(payload, "status", "kind", "type") or "").lower()
+        message = (
+            "Grok 额度由团队统一管理"
+            if status_tag in {"managedbyteam", "managed_by_team", "selfmetered", "self_metered"}
+            else "Grok 未返回可识别的额度周期"
+        )
         return _snapshot(
-            backend, "unavailable", "grok_billing_api",
-            plan=plan, metrics=metrics,
-            message="Grok 未返回可识别的额度周期")
+            backend, "unavailable", source,
+            plan=plan, metrics=metrics, message=message)
     return _snapshot(
-        backend, "ok", "grok_billing_api", plan=plan,
+        backend, "ok", source, plan=plan,
         windows=windows, metrics=metrics)
 
 
-def _grok_token() -> str:
-    auth_path = Path(os.environ.get(
-        "GROK_AUTH_FILE", str(Path.home() / ".grok" / "auth.json"))).expanduser()
-    payload = _load_private_json(auth_path)
-    if not payload:
-        return ""
-    tokens = [value for value in payload.values()
-              if isinstance(value, dict) and value.get("key")]
-    if not tokens and payload.get("key"):
-        tokens = [payload]
-    if not tokens:
-        return ""
-    selected = max(tokens, key=lambda item: (
-        _timestamp(item.get("expires_at") or item.get("create_time")) or 0))
-    return str(selected.get("key") or "")
+def _probe_grok_usage_command(
+        backend: Backend, command: list[str], cwd: str,
+        timeout: int) -> RuntimeUsageSnapshot:
+    """Daemon/unified 路由下的 ``grok usage --json`` 兜底探测。"""
+    try:
+        with subprocess.Popen(
+                [*command, "usage", "--json"],
+                cwd=cwd, env=host_isolated_environ(),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                from .adapters import _kill_process_group
+                _kill_process_group(proc)
+                proc.communicate()
+                return _snapshot(
+                    backend, "unavailable", "grok_usage_command",
+                    message="Grok 用量命令超时")
+    except OSError:
+        return _snapshot(
+            backend, "unavailable", "grok_usage_command",
+            message="Grok 用量命令暂时不可用")
+    combined = stdout + "\n" + stderr
+    if proc.returncode:
+        auth_required = bool(_GROK_AUTH_ERROR_RE.search(combined))
+        return _snapshot(
+            backend, "auth_required" if auth_required else "unavailable",
+            "grok_usage_command",
+            message=("Grok 尚未登录或登录已过期，请重新登录" if auth_required
+                     else "Grok 额度服务暂时不可用"))
+    if "managed by your team" in stdout.lower():
+        return _snapshot(
+            backend, "unavailable", "grok_usage_command",
+            message="Grok 额度由团队统一管理")
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return _snapshot(
+            backend, "unavailable", "grok_usage_command",
+            message="Grok 未返回可识别的额度数据")
+    return parse_grok_usage(backend, payload, source="grok_usage_command")
 
 
 def probe_grok_usage(
-        backend: Backend, command: list[str], timeout: int = 15,
-        refresh_auth: Callable[[], None] | None = None) -> RuntimeUsageSnapshot:
-    token = _grok_token()
-    if not token:
-        return _snapshot(
-            backend, "auth_required", "grok_billing_api",
-            message="未找到权限安全的 Grok 登录凭据")
-    base_url = os.environ.get(
-        "GROK_CLI_CHAT_PROXY_BASE_URL",
-        "https://cli-chat-proxy.grok.com/v1").rstrip("/")
-    try:
-        payload = _request_json(
-            f"{base_url}/billing?format=credits", token, timeout,
-            {"x-grok-client-mode": "grok-build"})
-    except _UsageHttpError as exc:
-        if exc.status == 401:
-            try:
-                if refresh_auth:
-                    refresh_auth()
-                else:
-                    subprocess.run(
-                        [*command, "models"], stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=timeout, check=False)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            token = _grok_token()
-            if not token:
+        backend: Backend, command: list[str],
+        timeout: int = 15) -> RuntimeUsageSnapshot:
+    """经本机 Grok CLI 自身协议读取账户额度，不直接解析 ``auth.json``。
+
+    优先启动一次性 ACP stdio 进程调用 ``_x.ai/billing``（不建会话，由 CLI
+    自行选择有效的 xAI 凭据并静默刷新，避免受 ``auth.json`` 中其他条目如
+    ``cursor::session`` 干扰）。若未来客户端移除该扩展方法（JSON-RPC -32601），
+    自动回退到 ``grok usage --json``。
+    """
+    from . import acp
+    with tempfile.TemporaryDirectory(prefix="mc-grok-usage-") as workdir:
+        acp_cmd = [*command, "--cwd", workdir, "agent", "--no-leader", "stdio"]
+        try:
+            payload = acp.call_method(
+                acp_cmd, "_x.ai/billing", {},
+                env=host_isolated_environ(), timeout=timeout, cwd=workdir)
+        except acp.AcpError as exc:
+            if exc.code == -32601 or "method not found" in str(exc).lower():
+                return _probe_grok_usage_command(
+                    backend, command, workdir, timeout)
+            if _GROK_AUTH_ERROR_RE.search(str(exc)):
                 return _snapshot(
-                    backend, "auth_required", "grok_billing_api",
-                    message="Grok 登录已过期，请重新登录")
-            try:
-                payload = _request_json(
-                    f"{base_url}/billing?format=credits", token, timeout,
-                    {"x-grok-client-mode": "grok-build"})
-            except _UsageHttpError as retry_exc:
-                if retry_exc.status in {401, 403}:
-                    return _snapshot(
-                        backend, "auth_required", "grok_billing_api",
-                        message="Grok 登录已过期，请重新登录")
-                payload = None
-        else:
-            payload = None
-    if payload is None:
-        return _snapshot(
-            backend, "unavailable", "grok_billing_api",
-            message="Grok 额度服务暂时不可用")
-    return parse_grok_usage(backend, payload)
+                    backend, "auth_required", "grok_acp_billing",
+                    message="Grok 尚未登录或登录已过期，请重新登录")
+            return _snapshot(
+                backend, "unavailable", "grok_acp_billing",
+                message="Grok 额度服务暂时不可用")
+    return parse_grok_usage(backend, payload, source="grok_acp_billing")

@@ -36,7 +36,9 @@ from .base import RuntimeInstance, host_isolated_environ
 
 
 class AcpError(Exception):
-    pass
+    def __init__(self, message: str, code: Optional[int] = None):
+        super().__init__(message)
+        self.code = code
 
 
 _DETACHED_TERMINAL_STATUSES = {
@@ -898,13 +900,14 @@ class _AcpClient:
                 raise AcpError(f"{method} 超时")
             if "error" in msg:
                 error = msg["error"]
+                code = error.get("code") if isinstance(error, dict) else None
                 detail = error.get("message", error) if isinstance(error, dict) else error
                 # traecli 的 message 只有通用的 "Invalid params",具体原因在
                 # 字符串 data 里(如 Unsupported reasoning effort for selected model)
                 data = error.get("data") if isinstance(error, dict) else None
                 if isinstance(data, str) and data and data not in str(detail):
                     detail = f"{detail}: {data}"
-                raise AcpError(f"{method} 失败: {detail}")
+                raise AcpError(f"{method} 失败: {detail}", code=code)
             return msg.get("result") or {}
         finally:
             self._pending.pop(rid, None)
@@ -930,6 +933,10 @@ class _AcpClient:
             self.proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 @dataclass
@@ -1590,3 +1597,33 @@ def list_models(cmd: list[str], env: Optional[dict] = None,
                 timeout: int = 30, runtime_id: str = "") -> list[str]:
     """只取模型目录;推理力度一并需要时用 :func:`list_model_catalog`。"""
     return list_model_catalog(cmd, env, timeout, runtime_id)[0]
+
+
+def call_method(
+        cmd: list[str], method: str, params: Optional[dict] = None,
+        env: Optional[dict] = None, timeout: int = 15,
+        cwd: str = "") -> dict:
+    """一次性 ACP 进程完成 initialize 后调用单个方法(如厂商扩展),不建会话。"""
+    import tempfile
+    tempdir = None
+    if not cwd:
+        tempdir = tempfile.TemporaryDirectory(prefix="mc-acp-rpc-")
+        cwd = tempdir.name
+    try:
+        try:
+            client = _AcpClient(cmd, cwd, env or host_isolated_environ(), timeout)
+        except OSError as exc:
+            raise AcpError(f"启动 ACP 进程失败: {exc}") from exc
+        try:
+            client.request("initialize", {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "missioncrew-acp-probe", "version": "0.4.0"},
+                "clientCapabilities": {},
+            })
+            result = client.request(method, params or {})
+            return result if isinstance(result, dict) else {}
+        finally:
+            client.close()
+    finally:
+        if tempdir is not None:
+            tempdir.cleanup()

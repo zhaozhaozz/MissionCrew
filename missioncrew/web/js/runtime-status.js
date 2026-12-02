@@ -25,6 +25,8 @@ const RUNTIME_USAGE_SOURCE_LABELS = {
   claude_stream_rate_limit: "Claude 运行事件 rate_limit_event",
   antigravity_usage_command: "Antigravity /usage",
   kimi_usage_api: "Kimi usage API",
+  grok_acp_billing: "Grok ACP billing",
+  grok_usage_command: "Grok usage",
   grok_billing_api: "Grok billing API",
 };
 
