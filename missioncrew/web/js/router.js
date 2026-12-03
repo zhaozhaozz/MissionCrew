@@ -465,6 +465,11 @@ async function setProject(id, updateRoute = true) {
   document.getElementById("msgs").innerHTML = "";
   roleColor = Object.fromEntries(projRoles().map(r => [r.id, r.color || "#888"]));
   docFiles = []; docFilesMeta = []; docSelected = null;
+  if (typeof docFilesVersion === "number") docFilesVersion += 1;
+  if (typeof docFilesLoadedProject !== "undefined") {
+    docFilesLoadedProject = null;
+    docFilesLoadedAt = 0;
+  }
   docMode = "view";
   docViewer.reset();
   docExpanded.clear();
@@ -477,7 +482,8 @@ async function setProject(id, updateRoute = true) {
   else if (currentTab === "repos" && typeof renderRepoBrowser === "function") renderRepoBrowser(true);
   else if (currentTab === "automations") renderAutomationPage(true);
   else if (currentTab === "recycle-bin") renderRecycleBin(true);
-  else loadDocFiles().then(changed => { if (changed) renderSidebar(); });
+  else if (!sideCollapsed.has("docs") && !isMobileSidebarClosed())
+    loadDocFiles().then(changed => { if (changed) renderSidebar(); });
   renderProjectConfigPage(currentTab, true);
   const chans = projChannels();
   if (chans.length) selectChannel(chans[0].id, false);
@@ -620,58 +626,100 @@ async function ensureTasksLoaded() {
   if (tasksScopeKey !== `${currentProject}:${taskFilter}`) await refreshTasks();
 }
 
-async function loadOverview() {
-  const global = await (await fetch("/api/overview")).json();
-  overview.projects = global.projects;
-  overview.backends = global.backends;
-  overview.role_templates = global.role_templates;
-  overview.global_guidelines = global.global_guidelines || [];
-  overview.global_skills = global.global_skills || [];
-  const sel = document.getElementById("proj-sel");
-  if (!overview.projects.length) {
-    sel.innerHTML = `<option>(无项目)</option>`;
-    currentProject = null;
+let overviewInFlight = null;
+let overviewPendingForce = false;
+
+async function loadOverview({ background = false } = {}) {
+  if (background && typeof document !== "undefined" && document.hidden) return;
+  if (overviewInFlight) {
+    if (!background) overviewPendingForce = true;
+    return overviewInFlight;
+  }
+  const run = (async () => {
+    const global = await (await fetch("/api/overview")).json();
+    overview.projects = global.projects;
+    overview.backends = global.backends;
+    overview.role_templates = global.role_templates;
+    overview.global_guidelines = global.global_guidelines || [];
+    overview.global_skills = global.global_skills || [];
+    const sel = document.getElementById("proj-sel");
+    if (!overview.projects.length) {
+      const emptyOpt = `<option>(无项目)</option>`;
+      if (sidebarSectionCache.projSel !== emptyOpt) {
+        sidebarSectionCache.projSel = emptyOpt;
+        sel.innerHTML = emptyOpt;
+      }
+      currentProject = null;
+      await loadProjectScope();
+      renderSidebar(); renderBoard(); renderCustomBoards();
+      updateConfigChatContext();
+      if (!routeRestored && parsePath().globalScope) {
+        routeRestored = true;
+        applyRoute();
+      }
+      return;
+    }
+    // 项目优先级:URL hash > localStorage > 第一个项目
+    const want = parsePath();
+    if (want.project && overview.projects.some(p => p.id === want.project))
+      currentProject = want.project;
+    if (!overview.projects.some(p => p.id === currentProject))
+      currentProject = overview.projects[0].id;
     await loadProjectScope();
-    renderSidebar(); renderBoard(); renderCustomBoards();
+    const selHtml = overview.projects.map(p =>
+      `<option value="${esc(p.id)}" ${p.id === currentProject ? "selected" : ""}>${esc(p.name || p.id)}</option>`).join("");
+    if (sidebarSectionCache.projSel !== selHtml) {
+      sidebarSectionCache.projSel = selHtml;
+      sel.innerHTML = selHtml;
+    } else if (sel.value !== currentProject) {
+      sel.value = currentProject;
+    }
+    roleColor = Object.fromEntries(projRoles().map(r => [r.id, r.color || "#888"]));
+    renderSidebar(); renderBoard(); renderCustomBoards(); renderTaskRulesPage();
+    if (currentTab === "docs" && docMode !== "new") renderDocuments(true);
+    else if (currentTab === "automations") renderAutomationPage(true);
+    else if (!sideCollapsed.has("docs") && !isMobileSidebarClosed())
+      loadDocFiles({ background }).then(changed => { if (changed) renderSidebar(); });
+    renderProjectConfigPage(currentTab);
     updateConfigChatContext();
-    if (!routeRestored && parsePath().globalScope) {
+    const chans = projChannels();
+    if ((!currentChan || !chans.some(c => c.id === currentChan)) && chans.length)
+      selectChannel(chans[0].id, false);
+    if (!routeRestored) {         // 刷新后还原到 URL 指定的视图/频道
       routeRestored = true;
       applyRoute();
     }
-    return;
-  }
-  // 项目优先级:URL hash > localStorage > 第一个项目
-  const want = parsePath();
-  if (want.project && overview.projects.some(p => p.id === want.project))
-    currentProject = want.project;
-  if (!overview.projects.some(p => p.id === currentProject))
-    currentProject = overview.projects[0].id;
-  await loadProjectScope();
-  sel.innerHTML = overview.projects.map(p =>
-    `<option value="${esc(p.id)}" ${p.id === currentProject ? "selected" : ""}>${esc(p.name || p.id)}</option>`).join("");
-  roleColor = Object.fromEntries(projRoles().map(r => [r.id, r.color || "#888"]));
-  renderSidebar(); renderBoard(); renderCustomBoards(); renderTaskRulesPage();
-  if (currentTab === "docs" && docMode !== "new") renderDocuments(true);
-  else if (currentTab === "automations") renderAutomationPage(true);
-  else loadDocFiles().then(changed => { if (changed) renderSidebar(); });
-  renderProjectConfigPage(currentTab);
-  updateConfigChatContext();
-  const chans = projChannels();
-  if ((!currentChan || !chans.some(c => c.id === currentChan)) && chans.length)
-    selectChannel(chans[0].id, false);
-  if (!routeRestored) {         // 刷新后还原到 URL 指定的视图/频道
-    routeRestored = true;
-    applyRoute();
+  })();
+  overviewInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (overviewInFlight === run) overviewInFlight = null;
+    if (overviewPendingForce) {
+      overviewPendingForce = false;
+      void loadOverview();
+    }
   }
 }
 
 // 侧栏各可折叠分区的状态跨会话记忆。
 const sideCollapsed = new Set(JSON.parse(localStorage.getItem("mc.sideCollapsed") || "[]"));
+const sidebarSectionCache = {};
+let sidebarDirtyWhileClosed = false;
+
+function isMobileSidebarClosed() {
+  if (typeof matchMedia !== "function") return false;
+  if (!matchMedia("(max-width: 820px)").matches) return false;
+  const sidebar = document.getElementById("sidebar");
+  return Boolean(sidebar && !sidebar.classList.contains("open"));
+}
 
 function toggleSection(sec) {
   sideCollapsed.has(sec) ? sideCollapsed.delete(sec) : sideCollapsed.add(sec);
   localStorage.setItem("mc.sideCollapsed", JSON.stringify([...sideCollapsed]));
   renderSidebar();
+  if (sec === "docs" && !sideCollapsed.has("docs"))
+    loadDocFiles({ background: true }).then(changed => { if (changed) renderSidebar(); });
 }
 
 // 程序性展开分区(如定位到分区内某条目),与手动展开一样记住;由调用方随后渲染侧栏
@@ -683,24 +731,83 @@ function expandSection(sec) {
 function _secState(sec, listId, countId, count) {
   const closed = sideCollapsed.has(sec);
   const head = document.getElementById(`sec-${sec}`);
-  if (head) head.querySelector(".caret").textContent = closed ? "▸" : "▾";
+  const caret = head?.querySelector(".caret");
+  const nextCaret = closed ? "▸" : "▾";
+  if (caret && caret.textContent !== nextCaret) caret.textContent = nextCaret;
   const cnt = document.getElementById(countId);
-  if (cnt) cnt.textContent = count ? String(count) : "";
+  const nextCount = count ? String(count) : "";
+  if (cnt && cnt.textContent !== nextCount) cnt.textContent = nextCount;
   const list = document.getElementById(listId);
-  if (list) list.style.display = closed ? "none" : "block";
+  const nextDisplay = closed ? "none" : "block";
+  if (list && list.style.display !== nextDisplay) list.style.display = nextDisplay;
   return closed;
+}
+
+function syncSidebarHtml(cacheKey, elementId, html) {
+  if (sidebarSectionCache[cacheKey] === html) return false;
+  sidebarSectionCache[cacheKey] = html;
+  document.getElementById(elementId).innerHTML = html;
+  return true;
+}
+
+function renderRoleBar() {
+  const roleHelp = document.getElementById("role-help-text");
+  const helpText = peerModeProject()
+    ? "输入 @ 后从列表选择角色；本项目没有主控，必须 @ 至少一个角色，多个角色各自启动；"
+      + "发送后本频道记住所点角色，自动带到下一条开头，点其他角色即切换"
+    : "输入 @ 后从列表选择角色；单个角色直接执行，多个角色交给主控协调";
+  if (roleHelp && roleHelp.textContent !== helpText) roleHelp.textContent = helpText;
+  const roleBarKey = JSON.stringify([
+    currentProject || "",
+    activeProjRoles().map(r => [r.id, r.name || "", r.color || "#888"]),
+  ]);
+  if (sidebarSectionCache.roleBarKey !== roleBarKey) {
+    sidebarSectionCache.roleBarKey = roleBarKey;
+    document.getElementById("role-bar").innerHTML = activeProjRoles().map(r =>
+      `<button data-role-id="${esc(r.id)}" data-role-card="${esc(r.id)}"
+         onclick="insertMention(this.dataset.roleId)">
+         <span class="role-dot" style="background:${esc(r.color || "#888")}"></span>@${esc(r.id)} ${esc(r.name)}
+         <span class="role-running-marker" data-runtime-project="${esc(currentProject || "")}"
+           data-runtime-role="${esc(r.id)}" hidden><i></i>运行中</span>
+         <span class="role-background-marker" data-runtime-project="${esc(currentProject || "")}"
+           data-runtime-role="${esc(r.id)}" hidden></span></button>`).join("");
+  }
 }
 
 function renderSidebar() {
   updateDocumentTitle();   // 名字随总览轮询到位,标题一起刷新
   renderNotifyButton();
+  renderRoleBar();
+  renderChannelState();
+  // 移动端侧栏抽屉关闭时只更新可见的标题/角色栏/频道头,抽屉内列表延迟到打开抽屉时再画
+  if (isMobileSidebarClosed()) {
+    sidebarDirtyWhileClosed = true;
+    refreshRuntimeIndicators();
+    return;
+  }
+  sidebarDirtyWhileClosed = false;
   const scrollState = captureScrollPositions(["#side-scroll"]);
+  let sidebarMutated = false;
   prepareDocSidebarReveal();   // 新打开的文档:先展开其分区与目录,渲染后再滚进视野
   // 频道 -> 聊天
   const chans = visibleProjChannels();
-  if (!_secState("channels", "chan-list", "cnt-channels", chans.length))
-    document.getElementById("chan-list").innerHTML = channelSidebarHtml(chans)
-      || `<div class="empty" style="padding-left:20px">该筛选下暂无频道</div>`;
+  if (!_secState("channels", "chan-list", "cnt-channels", chans.length)) {
+    const chanKey = JSON.stringify([
+      currentProject || "", currentTab === "chat" ? (currentChan || "") : "", channelFilter,
+      [...collapsedChannelGroups],
+      chans.map(c => [c.id, c.name || "", Boolean(c.archived), c.purpose || "",
+                      c.content_kind || "", c.content_key || ""]),
+    ]);
+    if (sidebarSectionCache.chanKey !== chanKey) {
+      sidebarSectionCache.chanKey = chanKey;
+      document.getElementById("chan-list").innerHTML = channelSidebarHtml(chans)
+        || `<div class="empty" style="padding-left:20px">该筛选下暂无频道</div>`;
+      sidebarMutated = true;
+    } else {
+      refreshChannelRunningMarkers();
+      refreshChannelCallbackMarkers();
+    }
+  }
   renderChannelFilter();
   // 面板 -> 内置任务看板 + 项目自定义面板。
   const panels = projPanels();
@@ -736,15 +843,24 @@ function renderSidebar() {
       ? `<div class="empty" style="padding-left:20px">暂无面板</div>`
       : projBoards().length ? ""
       : `<div class="side-item" onclick="openNewBoardDialog()">＋ 新建面板…</div>`;
-    document.getElementById("board-list").innerHTML = panelItems + emptyAction;
+    if (syncSidebarHtml("boards", "board-list", panelItems + emptyAction)) sidebarMutated = true;
   }
   // 文档 -> 文档库视图
-  if (!_secState("docs", "doc-list", "cnt-docs", docFiles.length))
-    document.getElementById("doc-list").innerHTML = documentSidebarHtml();
+  if (!_secState("docs", "doc-list", "cnt-docs", docFiles.length)) {
+    const docKey = JSON.stringify([
+      currentProject || "", typeof docFilesVersion === "number" ? docFilesVersion : 0,
+      currentTab === "docs" ? (docSelected || "") : "", [...docExpanded],
+    ]);
+    if (sidebarSectionCache.docKey !== docKey) {
+      sidebarSectionCache.docKey = docKey;
+      document.getElementById("doc-list").innerHTML = documentSidebarHtml();
+      sidebarMutated = true;
+    }
+  }
   // 本地代码仓 -> 本地代码仓文件/Git 阅览视图;git 管理的仓库带 git 图标与远程地址提示
   const res = projObj()?.repos || [];
-  if (!_secState("resources", "resource-list", "cnt-resources", res.length))
-    document.getElementById("resource-list").innerHTML = res.map(r => {
+  if (!_secState("resources", "resource-list", "cnt-resources", res.length)) {
+    const resHtml = res.map(r => {
       const selected = currentTab === "repos" && typeof repoState !== "undefined" && repoState.repoId === r.id;
       return `<div class="side-item ${selected ? "selected" : ""}" data-id="${esc(r.id)}"
             onclick="openRepoBrowser(this.dataset.id)"
@@ -752,10 +868,12 @@ function renderSidebar() {
          ${repoIcon(r)} ${esc(r.name || r.id)}</div>`;
     }).join("")
       || `<div class="side-item" onclick="quickAddResource()">＋ 添加本地路径或 git 仓…</div>`;
+    if (syncSidebarHtml("resources", "resource-list", resHtml)) sidebarMutated = true;
+  }
   // 准则 -> 全页逐篇编辑（包含继承的全局准则与项目准则）
   const guides = effectiveProjGuidelines();
-  if (!_secState("guides", "guide-list", "cnt-guides", guides.length))
-    document.getElementById("guide-list").innerHTML = guides.map(g => {
+  if (!_secState("guides", "guide-list", "cnt-guides", guides.length)) {
+    const guidesHtml = guides.map(g => {
       const badge = g.inherited ? `<span class="side-scope-pill">全局</span>`
         : g.overridden ? `<span class="side-scope-pill overridden">覆盖</span>` : "";
       const title = (g.description || g.name) +
@@ -767,10 +885,12 @@ function renderSidebar() {
          <span class="side-item-label">📜 ${esc(g.name)}${g.enabled === false ? " (停用)" : ""}</span>${badge}</div>`;
     }).join("")
       || `<div class="side-item" onclick="quickNewGuideline()">＋ 写第一篇项目准则…</div>`;
+    if (syncSidebarHtml("guides", "guide-list", guidesHtml)) sidebarMutated = true;
+  }
   // Skill -> 全页逐个编辑（包含继承的全局 Skill 与项目 Skill）
   const skills = effectiveProjSkills();
-  if (!_secState("skills", "skill-list", "cnt-skills", skills.length))
-    document.getElementById("skill-list").innerHTML = skills.map(s => {
+  if (!_secState("skills", "skill-list", "cnt-skills", skills.length)) {
+    const skillsHtml = skills.map(s => {
       const badge = s.inherited ? `<span class="side-scope-pill">全局</span>`
         : s.overridden ? `<span class="side-scope-pill overridden">覆盖</span>` : "";
       const title = (s.description || s.id) +
@@ -782,20 +902,19 @@ function renderSidebar() {
          <span class="side-item-label">⚡ ${esc(s.name || s.id)}${s.enabled === false ? " (停用)" : ""}</span>${badge}</div>`;
     }).join("")
       || `<div class="side-item" onclick="quickNewSkill()">＋ 添加第一个 Skill…</div>`;
+    if (syncSidebarHtml("skills", "skill-list", skillsHtml)) sidebarMutated = true;
+  }
   // 自动化 -> 独立详情页。
   const automations = projAutomations();
-  if (!_secState("automations", "automation-list", "cnt-automations", automations.length))
-    document.getElementById("automation-list").innerHTML = automations.map(automationSidebarItem).join("")
+  if (!_secState("automations", "automation-list", "cnt-automations", automations.length)) {
+    const autoHtml = automations.map(automationSidebarItem).join("")
       || `<div class="side-item" onclick="openAutomationEditor(null)">＋ 新建自动化脚本…</div>`;
+    if (syncSidebarHtml("automations", "automation-list", autoHtml)) sidebarMutated = true;
+  }
   // 角色 -> 聊天 @(主控带标记);无主控项目改提示文字
   const orch = projObj()?.orchestrator_role_id;
-  const roleHelp = document.getElementById("role-help-text");
-  if (roleHelp) roleHelp.textContent = peerModeProject()
-    ? "输入 @ 后从列表选择角色；本项目没有主控，必须 @ 至少一个角色，多个角色各自启动；"
-      + "发送后本频道记住所点角色，自动带到下一条开头，点其他角色即切换"
-    : "输入 @ 后从列表选择角色；单个角色直接执行，多个角色交给主控协调";
-  if (!_secState("roles", "role-list", "cnt-roles", projRoles().length))
-    document.getElementById("role-list").innerHTML = projRoles().map(r => {
+  if (!_secState("roles", "role-list", "cnt-roles", projRoles().length)) {
+    const rolesHtml = projRoles().map(r => {
       const disabled = r.enabled === false;
       return `<div class="role-chip" style="padding-left:20px" data-role-id="${esc(r.id)}"
             ${disabled ? `aria-disabled="true"` :
@@ -807,16 +926,9 @@ function renderSidebar() {
          ${r.manual_only ? `<span class="pill">仅人工</span>` : ""}
          ${disabled ? `<span class="pill">${r.usage_auto_disabled ? "用量停用" : "停用"}</span>` : ""}</div>`;
     }).join("");
-  document.getElementById("role-bar").innerHTML = activeProjRoles().map(r =>
-    `<button data-role-id="${esc(r.id)}" data-role-card="${esc(r.id)}"
-       onclick="insertMention(this.dataset.roleId)">
-       <span class="role-dot" style="background:${esc(r.color || "#888")}"></span>@${esc(r.id)} ${esc(r.name)}
-       <span class="role-running-marker" data-runtime-project="${esc(currentProject || "")}"
-         data-runtime-role="${esc(r.id)}" hidden><i></i>运行中</span>
-       <span class="role-background-marker" data-runtime-project="${esc(currentProject || "")}"
-         data-runtime-role="${esc(r.id)}" hidden></span></button>`).join("");
+    if (syncSidebarHtml("roles", "role-list", rolesHtml)) sidebarMutated = true;
+  }
   refreshRuntimeIndicators();
-  renderChannelState();
-  restoreScrollPositions(scrollState);
+  if (sidebarMutated) restoreScrollPositions(scrollState);
   finishDocSidebarReveal();
 }

@@ -266,9 +266,24 @@ function activeMentionQuery() {
            query: match[2].toLowerCase() };
 }
 
+let lastMentionPickAt = 0;
+
+function pickMentionOnMouseDown(event, roleId) {
+  event.preventDefault();
+  lastMentionPickAt = Date.now();
+  chooseComposerMention(roleId);
+}
+
+function pickMentionOnClick(event, roleId) {
+  if (Date.now() - lastMentionPickAt < 450) return;
+  event.preventDefault();
+  chooseComposerMention(roleId);
+}
+
 function hideMentionPicker() {
   const picker = composerPicker();
-  if (picker) { picker.hidden = true; picker.innerHTML = ""; }
+  // 已隐藏时不改写 DOM,避免 mousedown 阶段无谓 DOM 变更导致 iOS Safari 吞掉后续 click
+  if (picker && !picker.hidden) { picker.hidden = true; picker.innerHTML = ""; }
   mentionPickerRoles = [];
   mentionPickerIndex = 0;
 }
@@ -284,7 +299,8 @@ function renderMentionPicker(query) {
   picker.innerHTML = mentionPickerRoles.map((role, index) =>
     `<button type="button" role="option" class="${index === mentionPickerIndex ? "active" : ""}"
        data-role-id="${esc(role.id)}" aria-selected="${index === mentionPickerIndex}"
-       onmousedown="event.preventDefault();chooseComposerMention(this.dataset.roleId)">
+       onmousedown="pickMentionOnMouseDown(event,this.dataset.roleId)"
+       onclick="pickMentionOnClick(event,this.dataset.roleId)">
        <span class="role-dot" style="background:${esc(role.color || "#888")}"></span>
        <b>@${esc(role.id)}</b><span>${esc(role.name || "")}</span>
        <small>${esc(role.description || "")}</small></button>`).join("");
@@ -766,9 +782,20 @@ function updateChatRunControls(activeRuns = []) {
   button.disabled = archived;
 }
 
-async function pollMessages() {
+let pollMessagesInFlight = false;
+let pollMessagesInFlightChan = null;
+let pollMessagesQueued = false;
+
+async function pollMessages({ background = false } = {}) {
   if (!currentChan) return;
+  if (background && typeof document !== "undefined" && document.hidden) return;
+  if (pollMessagesInFlight && pollMessagesInFlightChan === currentChan) {
+    if (!background) pollMessagesQueued = true;
+    return;
+  }
   const chan = currentChan;   // 响应落地时可能已切频道:丢弃过期响应
+  pollMessagesInFlight = true;
+  pollMessagesInFlightChan = chan;
   try {
     // 首屏用 tail 直接定位频道最新一页(长历史不再从头分批追平),
     // 之后按 after_id 增量;更早历史由 loadEarlierMessages 向上翻页
@@ -796,6 +823,16 @@ async function pollMessages() {
     if (!pane.children.length)
       pane.innerHTML = `<div class="chat-empty empty">${chatEmptyHint()}</div>`;
   } catch (e) { /* 服务重启间隙,忽略 */ }
+  finally {
+    if (pollMessagesInFlightChan === chan) {
+      pollMessagesInFlight = false;
+      pollMessagesInFlightChan = null;
+    }
+    if (pollMessagesQueued) {
+      pollMessagesQueued = false;
+      void pollMessages();
+    }
+  }
 }
 
 function readComposerState(box = document.getElementById("input"), { trim = true } = {}) {
@@ -1371,6 +1408,8 @@ async function send() {
   hideMentionPicker();
   rememberStickyMentions(mentions);
   applyStickyMentions({ focus: hadFocus });
+  const sendBtn = document.getElementById("chat-send-btn") || document.querySelector("button.send");
+  if (sendBtn) { sendBtn.dataset.sending = "1"; sendBtn.classList?.add("is-sending"); }
   try {
     await api("POST", `/api/chat/${chan}/messages`,
               { author: "human", content, mentions,
@@ -1378,6 +1417,8 @@ async function send() {
   } catch (e) {
     restoreFailedSend(chan, payload.content, mentions, attachments);
     return;
+  } finally {
+    if (sendBtn) { delete sendBtn.dataset.sending; sendBtn.classList?.remove("is-sending"); }
   }
   if (currentChan === chan) await pollMessages();
 }
@@ -1476,12 +1517,53 @@ function acceptChatFiles(files) {
   return true;
 }
 
+/* 移动端 Safari 在 contenteditable 聚焦时点击发送按钮,默认会先触发 blur 收起软键盘并
+   引起视口位移,容易吞掉首次 click;在 touchend 确认轻点未拖动后直接触发发送并抑制幽灵 click,
+   同时在 mousedown 阻止失焦,保证首击即发且不重复提交。 */
+function bindTouchFriendlySendButton(button, onTrigger) {
+  if (!button || button.dataset?.touchSendBound) return;
+  if (button.dataset) button.dataset.touchSendBound = "1";
+  let touchStart = null;
+  let lastTouchTriggerAt = 0;
+  button.addEventListener("mousedown", event => {
+    if (!button.disabled) event.preventDefault();
+  });
+  button.addEventListener("touchstart", event => {
+    if (button.disabled || event.touches.length !== 1) { touchStart = null; return; }
+    const touch = event.touches[0];
+    touchStart = { x: touch.clientX, y: touch.clientY };
+  }, { passive: true });
+  button.addEventListener("touchcancel", () => { touchStart = null; });
+  button.addEventListener("touchend", event => {
+    if (!touchStart || button.disabled || event.changedTouches.length !== 1) {
+      touchStart = null;
+      return;
+    }
+    const touch = event.changedTouches[0];
+    const moved = Math.hypot(touch.clientX - touchStart.x, touch.clientY - touchStart.y);
+    touchStart = null;
+    if (moved > 14) return;
+    event.preventDefault();
+    lastTouchTriggerAt = Date.now();
+    onTrigger();
+  }, { passive: false });
+  button.addEventListener("click", event => {
+    if (Date.now() - lastTouchTriggerAt < 450) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+}
+
 bindComposerEvents("input", "mention-picker", () => send(), acceptChatFiles);
+bindTouchFriendlySendButton(document.getElementById("chat-send-btn"), () => send());
 bindDropZone("input-wrap", files => addChatAttachments(files));
 bindGlobalDropGuard();
 document.addEventListener("selectionchange", rememberComposerSelection);
 document.addEventListener("mousedown", event => {
-  if (!event.target.closest(".composer-wrap") && !event.target.closest("#input-wrap")
+  const picker = composerPicker();
+  if (picker && !picker.hidden
+      && !event.target.closest(".composer-wrap") && !event.target.closest("#input-wrap")
       && !event.target.closest("#role-bar")
       && !event.target.closest("#role-list")) hideMentionPicker();
 });

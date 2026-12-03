@@ -146,16 +146,35 @@ class VersionedFileLibrary:
         return rel, candidate
 
     def list_files(self) -> list[dict]:
-        files = []
-        for path in sorted(self.root.rglob("*")):
-            if not path.is_file() or path.is_symlink():
+        """用 os.scandir 递归列举工作树普通文件，按路径段排序（避免 rglob 逐项构造 Path）。"""
+        root_str = str(self.root)
+        prefix_len = len(root_str) + 1
+        files: list[dict] = []
+        stack = [root_str]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if current == root_str and entry.name == ".git":
+                                continue
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            stat = entry.stat(follow_symlinks=False)
+                            rel = entry.path[prefix_len:]
+                            if os.sep != "/":
+                                rel = rel.replace(os.sep, "/")
+                            files.append({
+                                "path": rel,
+                                "size": stat.st_size,
+                                "modified_at": stat.st_mtime,
+                            })
+            except OSError:
                 continue
-            stat = path.stat()
-            files.append({
-                "path": path.relative_to(self.root).as_posix(),
-                "size": stat.st_size,
-                "modified_at": stat.st_mtime,
-            })
+        files.sort(key=lambda item: item["path"].split("/"))
         return files
 
     def read(self, relative: str, revision: str | None = None) -> str:

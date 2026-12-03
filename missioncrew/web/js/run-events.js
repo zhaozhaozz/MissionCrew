@@ -1190,9 +1190,11 @@ function runElapsedHtml(run) {
 }
 
 function tickRunElapsed() {
+  if (typeof document !== "undefined" && document.hidden) return;
   const now = Date.now() / 1000;
   document.querySelectorAll(".rc-elapsed[data-since]").forEach(el => {
-    el.textContent = fmtElapsed(now - Number(el.dataset.since));
+    const next = fmtElapsed(now - Number(el.dataset.since));
+    if (el.textContent !== next) el.textContent = next;
   });
 }
 // 运行结束后卡片切为固定耗时、实时框移除,平时无匹配元素,每秒一次的扫描开销可忽略
@@ -1402,12 +1404,26 @@ function syncRuns(runs, surface = null) {
       el.dataset.trigger = run.trigger_message_id;
       el.dataset.runId = run.id;
       el.innerHTML = `<summary></summary><div class="rc-events"></div>`;
-      card = { el, key: null, summaryKey: null, userToggled: false, fetching: false,
+      card = { el, key: null, pendingKey: null, summaryKey: null, userToggled: false, fetching: false,
                latestEventId: "", openEventId: undefined,
-               runStatus: run.status };
+               runStatus: run.status, run, pane };
       el.querySelector("summary").addEventListener("click", () => { card.userToggled = true; });
-      el.addEventListener("toggle", () => {   // 展开时过程流贴底显示最新
-        if (el.open) { const b = el.querySelector(".rc-events"); b.scrollTop = b.scrollHeight; }
+      el.addEventListener("toggle", () => {   // 展开时按需懒加载历史过程事件,已加载则贴底显示最新
+        if (!el.open) return;
+        const b = el.querySelector(".rc-events");
+        if (card.pendingKey && card.key !== card.pendingKey && !card.fetching
+            && card.run && card.run.status !== "merged") {
+          const targetKey = card.pendingKey;
+          if (b && !card.events?.length)
+            b.innerHTML = `<div class="re re-status">正在加载执行过程…</div>`;
+          card.fetching = true;
+          renderRunEvents(card.run, card, card.pane || pane).then(ok => {
+            card.fetching = false;
+            if (ok) card.key = targetKey;
+          });
+          return;
+        }
+        b.scrollTop = b.scrollHeight;
       });
       // 更早运行的卡片连同其实时输出框一起越过,保持按 run id 排序
       while ((anchor.nextElementSibling?.classList?.contains("run-card")
@@ -1419,6 +1435,8 @@ function syncRuns(runs, surface = null) {
     }
     const live = ["queued", "running", "waiting_user"].includes(run.status);
     card.runStatus = run.status;
+    card.run = run;
+    card.pane = pane;
     // 运行结束在同步路径立即移除实时输出框:与本轮 appendMessages 挂上的
     // 正式消息同一渲染周期完成交接,不闪重复,也不依赖事件请求成功
     if (!live)
@@ -1435,18 +1453,24 @@ function syncRuns(runs, surface = null) {
       card.summaryKey = summaryKey;
     }
     const key = `${run.status}:${run.events_size}:${run.merged_count || 0}`;
+    card.pendingKey = key;
     if (card.key !== key && !card.fetching) {
       if (run.status === "merged") {
         // 并入的运行没有过程事件,不必请求
         card.el.querySelector(".rc-events").innerHTML = `<div class="re re-status">这条消息到达时 @${
           esc(run.role_id)} 还在处理上一轮;轮到它时,排队的几条消息合并成了一轮,过程与回复都在那一轮里。</div>`;
         card.key = key;
-      } else if (run.events_size > 0 || !live) {
+      } else if (live ? run.events_size > 0 : card.el.open) {
+        // 运行中实时拉取;已结束的历史卡片折叠时延迟到用户点开再拉,避免开屏并发数十个大请求
         card.fetching = true;
         renderRunEvents(run, card, pane).then(ok => {
           card.fetching = false;
           if (ok) card.key = key;
         });
+      } else if (!live && !card.el.open) {
+        const body = card.el.querySelector(".rc-events");
+        if (body && !body.childElementCount)
+          body.innerHTML = `<div class="re re-status">展开查看执行过程…</div>`;
       } else {
         card.key = key;
       }

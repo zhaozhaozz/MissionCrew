@@ -35,6 +35,18 @@ if TYPE_CHECKING:   # 只为类型标注;webhooks 模块反过来依赖本模块
 MENTION_ID_RE = re.compile(r"[\w-]+")
 
 
+def _etag_matches(header: Optional[str], etag: str) -> bool:
+    """按 RFC 9110 弱比较匹配 If-None-Match（兼容代理/隧道改写成的 W/"..." 或多值列表）。"""
+    if not header:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for token in header.split(","):
+        candidate = token.strip()
+        if candidate == "*" or candidate.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
 def etag_json_response(request: Request, payload) -> Response:
     """带 ETag + no-cache 的 JSON 响应:高频轮询数据未变化时命中 304,
     浏览器 fetch 透明读缓存,前端无需感知。"""
@@ -42,7 +54,7 @@ def etag_json_response(request: Request, payload) -> Response:
                       separators=(",", ":")).encode("utf-8")
     etag = f'"{hashlib.sha1(body).hexdigest()}"'
     headers = {"ETag": etag, "Cache-Control": "no-cache"}
-    if request.headers.get("if-none-match") == etag:
+    if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return Response(content=body, media_type="application/json",
                     headers=headers)

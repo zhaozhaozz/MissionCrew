@@ -484,6 +484,7 @@ async function renderRuntimeUsage(force = false) {
 // force:进入页面或点击"立即刷新",立即重绘状态并拉取历史;refreshUsage:只有
 // 手动刷新才为 true——账户限额探测要拉起各 Runtime CLI,进入页面复用服务端缓存。
 async function renderRuntimeStatus(force = false, refreshUsage = false) {
+  if (!force && typeof document !== "undefined" && document.hidden) return;
   if (runtimeStatusLoading) return;
   runtimeStatusLoading = true;
   try {

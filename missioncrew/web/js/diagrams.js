@@ -448,8 +448,12 @@
 
   function scan(root) {
     if (!(root instanceof Element)) return;
-    const nodes = root.matches(".markdown-diagram") ? [root]
-      : root.querySelectorAll(".markdown-diagram");
+    if (root.matches(".markdown-diagram")) {
+      if (!root.dataset.state) renderDiagram(root);
+      return;
+    }
+    const nodes = root.querySelectorAll(".markdown-diagram");
+    if (!nodes.length) return;
     nodes.forEach(node => { if (!node.dataset.state) renderDiagram(node); });
   }
 
@@ -459,6 +463,7 @@
   }
 
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+  globalThis.scanMarkdownDiagrams = scan;
   document.addEventListener("click", event => {
     const zoomBtn = event.target.closest?.(".markdown-diagram-zoom");
     if (zoomBtn) {
@@ -473,8 +478,33 @@
     const node = canvas.closest(".markdown-diagram");
     if (node) openDiagramLightbox(node);
   });
+  // 跳过侧栏、频道头、输入栏、运行过程流等不含 Markdown 图表的热区,
+  // 并将同一帧内的节点插入合并到下一动画帧扫描,避免轮询/重排期间反复全树扫描
+  const SKIP_OBSERVE_ANCESTOR =
+    "#sidebar, #channel-head, #composer, .rc-events, .rc-elapsed, #runtime-status-view, #toasts";
+  let pendingScanRoots = new Set();
+  let scanScheduled = false;
+  function flushPendingScan() {
+    scanScheduled = false;
+    const roots = pendingScanRoots;
+    pendingScanRoots = new Set();
+    roots.forEach(node => { if (node.isConnected) scan(node); });
+  }
   new MutationObserver(records => {
-    for (const record of records) record.addedNodes.forEach(scan);
+    for (const record of records) {
+      if (!record.addedNodes.length) continue;
+      const target = record.target;
+      if (target instanceof Element && target.closest?.(SKIP_OBSERVE_ANCESTOR)) continue;
+      for (const node of record.addedNodes) {
+        if (node instanceof Element) pendingScanRoots.add(node);
+      }
+    }
+    if (pendingScanRoots.size && !scanScheduled) {
+      scanScheduled = true;
+      const schedule = typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame : (fn => setTimeout(fn, 0));
+      schedule(flushPendingScan);
+    }
   }).observe(document.body, { childList: true, subtree: true });
   new MutationObserver(refreshAll)
     .observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });

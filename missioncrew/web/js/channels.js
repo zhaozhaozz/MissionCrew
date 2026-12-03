@@ -250,42 +250,59 @@ function renderChannelState() {
   head.hidden = !channel;
   if (channel) {
     const displayName = channel.name || channel.id;
-    head.innerHTML = `
-      <div class="channel-title-row" onclick="toggleChannelHead()" title="展开/收起频道信息">
-        <h2># ${esc(displayName)}</h2>
-        ${channelIsGeneral(channel) ? `<span class="badge">默认频道</span>` : ""}
-        ${channelIsContent(channel) ? `<span class="badge">内容专属频道</span>` : ""}
-        <span class="badge">${archived ? "已归档" : "活跃"}</span>
-        <span class="channel-background-marker channel-head-marker"
-          data-channel-id="${esc(channel.id)}" hidden>⏳ <b></b> 个后台命令</span>
-        <button class="channel-tasks-btn channel-callbacks-btn" id="channel-callbacks-btn"
-          type="button" hidden aria-haspopup="dialog"
-          onclick="openChannelCallbacks(event)"></button>
-        <button class="channel-tasks-btn" id="channel-tasks-btn" type="button" hidden
-          aria-haspopup="dialog" aria-controls="channel-tasks-pop" aria-expanded="false"
-          onclick="toggleChannelTasksPopover(event)"></button>
-        <button class="channel-head-toggle" type="button" aria-controls="channel-meta">▾</button>
-      </div>
-      <div class="channel-meta" id="channel-meta">
-        <span><b>用途</b>${esc(channel.purpose || "未说明")}</span>
-        <span><b>工作目录</b><code>${esc(channel.workdir || "平台内置工作区")}</code></span>
-        <span><b>创建者</b>${esc(channel.created_by_role_id ? "@" + channel.created_by_role_id : "human/platform")}</span>
-      </div>`;
-    applyChannelHeadState();
-    refreshRuntimeIndicators();   // 头部标记刚重建,用最近一次 Runtime 快照点亮
+    const headSig = JSON.stringify([
+      channel.id, displayName, channelIsGeneral(channel), channelIsContent(channel),
+      archived, channel.purpose || "", channel.workdir || "", channel.created_by_role_id || "",
+    ]);
+    if (head.dataset.headSig !== headSig) {
+      head.dataset.headSig = headSig;
+      head.innerHTML = `
+        <div class="channel-title-row" onclick="toggleChannelHead()" title="展开/收起频道信息">
+          <h2># ${esc(displayName)}</h2>
+          ${channelIsGeneral(channel) ? `<span class="badge">默认频道</span>` : ""}
+          ${channelIsContent(channel) ? `<span class="badge">内容专属频道</span>` : ""}
+          <span class="badge">${archived ? "已归档" : "活跃"}</span>
+          <span class="channel-background-marker channel-head-marker"
+            data-channel-id="${esc(channel.id)}" hidden>⏳ <b></b> 个后台命令</span>
+          <button class="channel-tasks-btn channel-callbacks-btn" id="channel-callbacks-btn"
+            type="button" hidden aria-haspopup="dialog"
+            onclick="openChannelCallbacks(event)"></button>
+          <button class="channel-tasks-btn" id="channel-tasks-btn" type="button" hidden
+            aria-haspopup="dialog" aria-controls="channel-tasks-pop" aria-expanded="false"
+            onclick="toggleChannelTasksPopover(event)"></button>
+          <button class="channel-head-toggle" type="button" aria-controls="channel-meta">▾</button>
+        </div>
+        <div class="channel-meta" id="channel-meta">
+          <span><b>用途</b>${esc(channel.purpose || "未说明")}</span>
+          <span><b>工作目录</b><code>${esc(channel.workdir || "平台内置工作区")}</code></span>
+          <span><b>创建者</b>${esc(channel.created_by_role_id ? "@" + channel.created_by_role_id : "human/platform")}</span>
+        </div>`;
+      applyChannelHeadState();
+      refreshRuntimeIndicators();   // 头部标记刚重建,用最近一次 Runtime 快照点亮
+    }
+  } else {
+    delete head.dataset.headSig;
   }
   renderChannelTasks();
   renderChannelCallbacksButton();
   const banner = document.getElementById("channel-archive-banner");
-  banner.hidden = !archived;
+  if (banner.hidden !== !archived) banner.hidden = !archived;
   document.getElementById("composer").classList.toggle("channel-archived", archived);
   const input = document.getElementById("input");
-  input.contentEditable = String(!archived);
-  input.setAttribute("aria-disabled", String(archived));
-  document.querySelector("button.send").disabled = archived;
-  document.getElementById("clear-context-btn").disabled = archived;
-  document.getElementById("stop-chat-btn").disabled = archived;
-  document.querySelectorAll("#role-bar button").forEach(button => { button.disabled = archived; });
+  const nextEditable = String(!archived);
+  // 仅状态变化时再改写属性,避免轮询反复写 contentEditable 干扰 iOS Safari 聚焦与输入法
+  if (input.contentEditable !== nextEditable) input.contentEditable = nextEditable;
+  if (input.getAttribute?.("aria-disabled") !== String(archived))
+    input.setAttribute("aria-disabled", String(archived));
+  const sendBtn = document.getElementById("chat-send-btn") || document.querySelector("button.send");
+  if (sendBtn && sendBtn.disabled !== archived) sendBtn.disabled = archived;
+  const clearBtn = document.getElementById("clear-context-btn");
+  if (clearBtn && clearBtn.disabled !== archived) clearBtn.disabled = archived;
+  const stopBtn = document.getElementById("stop-chat-btn");
+  if (stopBtn && stopBtn.disabled !== archived) stopBtn.disabled = archived;
+  document.querySelectorAll("#role-bar button").forEach(button => {
+    if (button.disabled !== archived) button.disabled = archived;
+  });
 }
 
 /* ---- 频道关联 Task ----
@@ -353,11 +370,15 @@ function renderChannelTasks() {
     channelTasksPopChannel = null;
   const opened = Boolean(channelTasksPopChannel);
   if (button) {   // 没有选中频道时频道头不渲染,也就没有按钮
-    button.hidden = !tasks.length;
-    button.innerHTML = `Task <b>${open.length}</b>`;
-    button.title = `${open.length} 个未完成 · 共 ${tasks.length} 个关联 Task`;
+    const hidden = !tasks.length;
+    if (button.hidden !== hidden) button.hidden = hidden;
+    const html = `Task <b>${open.length}</b>`;
+    if (button.innerHTML !== html) button.innerHTML = html;
+    const title = `${open.length} 个未完成 · 共 ${tasks.length} 个关联 Task`;
+    if (button.title !== title) button.title = title;
     button.classList.toggle("active", opened);
-    button.setAttribute("aria-expanded", String(opened));
+    if (button.getAttribute?.("aria-expanded") !== String(opened))
+      button.setAttribute("aria-expanded", String(opened));
   }
   pop.hidden = !opened;
   if (!opened) { pop.innerHTML = ""; channelTasksSignature = ""; return; }
@@ -421,9 +442,12 @@ function renderChannelCallbacksButton() {
   const button = document.getElementById("channel-callbacks-btn");
   if (!button) return;
   const items = currentChannelCallbacks();
-  button.hidden = !items.length;
-  button.innerHTML = `⏰ <b>${items.length}</b>`;
-  button.title = `${items.length} 个等待中的回调：到点或所盯的频道 / Task 有更新时重新启动登记的角色`;
+  const hidden = !items.length;
+  if (button.hidden !== hidden) button.hidden = hidden;
+  const html = `⏰ <b>${items.length}</b>`;
+  if (button.innerHTML !== html) button.innerHTML = html;
+  const title = `${items.length} 个等待中的回调：到点或所盯的频道 / Task 有更新时重新启动登记的角色`;
+  if (button.title !== title) button.title = title;
 }
 
 let callbackRemainingTimer = null;
@@ -684,15 +708,21 @@ async function restoreChannel(id) {
   toast("频道已恢复", "success");
 }
 
+// 仅在对应菜单/弹层实际处于打开状态时才改动 DOM,避免普通点击在 mousedown 阶段无谓改 DOM
+// 引发 iOS Safari 吞掉后续 click,也避免全表扫描侧栏大量已隐藏菜单
 document.addEventListener("mousedown", event => {
   if (!event.target.closest(".channel-filter-wrap")) {
     const menu = document.getElementById("channel-filter-menu");
-    menu.hidden = true;
-    document.getElementById("channel-filter-btn").setAttribute("aria-expanded", "false");
+    if (menu && !menu.hidden) {
+      menu.hidden = true;
+      document.getElementById("channel-filter-btn")?.setAttribute("aria-expanded", "false");
+    }
   }
   if (!event.target.closest(".channel-item-actions"))
-    document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
+    document.querySelectorAll(".channel-actions-menu:not([hidden])")
+      .forEach(item => { item.hidden = true; });
   // 点进弹层、按钮本身或模态框(Task 详情)都不收起关联 Task 弹层
-  if (!event.target.closest("#channel-tasks-pop, #channel-tasks-btn, dialog"))
+  if (channelTasksPopChannel
+      && !event.target.closest("#channel-tasks-pop, #channel-tasks-btn, dialog"))
     closeChannelTasksPopover();
 });

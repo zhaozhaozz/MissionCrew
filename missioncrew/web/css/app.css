@@ -44,8 +44,8 @@
     }
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  html, body { height: 100%; height: 100dvh; }
+  body { margin: 0; height: var(--app-vh, 100dvh); font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
          background: var(--bg); color: var(--text); display: flex; flex-direction: column; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 8px;
@@ -54,6 +54,7 @@
                                     background-clip: content-box; }
   ::-webkit-scrollbar-corner { background: transparent; }
   button { font: inherit; }
+  button, .side-item, .side-nav, .role-chip, summary { touch-action: manipulation; }
   button:focus-visible, select:focus-visible, input:focus-visible,
   textarea:focus-visible, .side-item:focus-visible, .side-nav:focus-visible {
     outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -860,6 +861,7 @@
           transition: all .15s; box-shadow: var(--shadow-sm); }
   .send:hover { background: var(--accent-strong); }
   .send:active { transform: scale(.97); }
+  .send.is-sending { opacity: .72; }
   .send:disabled, #composer button:disabled { opacity: .45; cursor: not-allowed; }
   #composer.channel-archived #input { opacity: .65; cursor: not-allowed; }
 
@@ -1967,11 +1969,14 @@
     header { padding: 0 12px; gap: 10px; }
     header h1 { margin-right: auto; }
     #side-resizer { display: none; }
-    /* 覆盖 JS 记忆的桌面宽度(内联 style),抽屉宽度固定 */
+    /* 覆盖 JS 记忆的桌面宽度(内联 style),抽屉宽度固定;关闭时隐藏可见性与动画,避免离屏重绘 */
     #sidebar { position: fixed; z-index: 60; top: 54px; bottom: 0; left: 0;
                width: min(82vw, 300px) !important; box-shadow: var(--shadow-lg);
-               transform: translateX(-105%); transition: transform .22s ease; }
-    #sidebar.open { transform: translateX(0); }
+               transform: translateX(-105%); visibility: hidden; pointer-events: none;
+               transition: transform .22s ease, visibility 0s linear .22s; }
+    #sidebar.open { transform: translateX(0); visibility: visible; pointer-events: auto;
+                    transition: transform .22s ease, visibility 0s; }
+    #sidebar:not(.open) .channel-running-marker i { animation: none; }
     #sidebar-backdrop { position: fixed; z-index: 55; inset: 54px 0 0;
                         background: rgba(12, 16, 24, .45); display: block; }
     #sidebar-backdrop[hidden] { display: none; }
@@ -1985,16 +1990,23 @@
     #role-bar button { flex: none; white-space: nowrap; }
     .chat-composer-actions button { padding: 3px 8px; font-size: 11.5px; white-space: nowrap; }
 
+    /* 移动端输入控件 >= 16px,避免 iOS Safari 聚焦时自动放大导致按钮移位/吞点击 */
+    #input, .task-dispatch-input, .config-chat-input,
+    input[type="text"], input[type="search"], input[type="number"],
+    input[type="password"], textarea, select { font-size: 16px; }
+    /* 移动端关闭大面积实时高斯模糊,减少 Safari 合成器掉帧 */
+    .config-chat { backdrop-filter: none; background: var(--card); }
+
     /* 频道头压紧,元信息默认收起(见 channelHeadCollapsed),展开后按列排 */
     .channel-head { padding: 8px 12px; }
     .channel-title-row { gap: 8px; }
     .channel-title-row h2 { font-size: 15px; }
     .channel-meta { flex-direction: column; gap: 4px; margin-top: 8px; }
-    #msgs { padding: 14px 12px 8px; }
-    #composer { padding: 10px 12px 12px; }
+    #msgs { padding: 14px 12px 8px; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
+    #composer { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
     .run-card { margin-left: 20px; }
     .msg.human .body { max-width: 88%; }
-    .send { padding: 0 16px; }
+    .send { padding: 0 18px; min-height: 44px; min-width: 64px; flex: none; }
     .page { padding: 14px; }
     .subnav { top: -14px; }
     .task-channel-options { grid-template-columns: 1fr; }

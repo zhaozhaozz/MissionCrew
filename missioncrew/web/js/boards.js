@@ -46,6 +46,7 @@ function boardHasLiveWidgets(board) {
 }
 
 function renderCustomBoards(force = false) {
+  if (currentTab !== "custom" && !force) return;
   if (customBoardEditing && !force) return;
   const boards = projBoards();
   if (currentCustomBoard && !boards.some(b => b.id === currentCustomBoard)) {

@@ -698,11 +698,15 @@ function updateConfigChatContext() {
     channelId ? "inline-block" : "none";
   document.getElementById("config-chat-restore").hidden = !(channelId && archived);
   const disabled = !target || archived;
-  input.contentEditable = String(!disabled);
-  input.setAttribute("aria-disabled", String(disabled));
-  document.querySelector("#config-chat .config-chat-compose .send").disabled = disabled;
+  const nextEditable = String(!disabled);
+  if (input.contentEditable !== nextEditable) input.contentEditable = nextEditable;
+  if (input.getAttribute("aria-disabled") !== String(disabled))
+    input.setAttribute("aria-disabled", String(disabled));
+  const sendBtn = document.getElementById("config-chat-send-btn")
+    || document.querySelector("#config-chat .config-chat-compose .send");
+  if (sendBtn && sendBtn.disabled !== disabled) sendBtn.disabled = disabled;
   document.querySelectorAll("#config-chat .config-chat-tool")
-    .forEach(button => { button.disabled = disabled; });
+    .forEach(button => { if (button.disabled !== disabled) button.disabled = disabled; });
   const status = document.getElementById("config-chat-status");
   if (configChatSending) {
     /* 发送过程中的状态由 sendConfigChat 维护 */
@@ -887,6 +891,7 @@ async function sendConfigChat() {
 }
 
 async function pollConfigChat() {
+  if (typeof document !== "undefined" && document.hidden) return;
   if (configChatPolling) return;
   const context = configChatContext();
   if (!context) return;
@@ -946,6 +951,8 @@ document.addEventListener("select", captureConfigChatSelection, true);
 // 与频道输入框共用同一套提及选择器、Enter 发送、粘贴与拖入附件逻辑
 bindComposerEvents("config-chat-input", "config-chat-picker", () => sendConfigChat(),
                    configChatOnFiles);
+if (typeof bindTouchFriendlySendButton === "function")
+  bindTouchFriendlySendButton(document.getElementById("config-chat-send-btn"), () => sendConfigChat());
 bindDropZone("config-chat-input-wrap", configChatOnFiles);
 window.addEventListener("resize", applyConfigChatLayout);
 applyConfigChatLayout();

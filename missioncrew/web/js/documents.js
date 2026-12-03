@@ -2,20 +2,51 @@
    查看/编辑/历史/对比统一由 viewer.js 的 docViewer 渲染，本文件是适配层：
    侧栏目录树、上传、新建文档、以及 docViewer 的数据回调。 */
 let docFiles = [];   // 文档库文件清单缓存，供应用侧栏目录树使用
+let docFilesVersion = 0;
+let docFilesLoadedProject = null;
+let docFilesLoadedAt = 0;
+let docFilesLoading = null;
+const DOC_FILES_BG_TTL_MS = 60000;
 
-async function loadDocFiles() {
-  // 轻量拉取文件清单以渲染应用侧栏，不渲染文档主区
+function docFilesEqual(prev, next) {
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i], b = next[i];
+    if (a.path !== b.path || a.size !== b.size || a.modified_at !== b.modified_at) return false;
+  }
+  return true;
+}
+
+async function loadDocFiles({ background = false } = {}) {
+  // 轻量拉取文件清单以渲染应用侧栏，不渲染文档主区；后台轮询节流且防并发堆积
   if (!currentProject) return false;
   const projectId = currentProject;
-  const before = JSON.stringify(docFilesMeta || []);
-  try {
-    const d = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/documents`);
-    if (projectId !== currentProject) return false;
-    docFilesMeta = d.files;
-    docFiles = d.files.map(f => f.path);
-    return before !== JSON.stringify(docFilesMeta);
-  } catch (e) { /* ignore */ }
-  return false;
+  if (background) {
+    if (docFilesLoadedProject === projectId && Date.now() - docFilesLoadedAt < DOC_FILES_BG_TTL_MS)
+      return false;
+    if (docFilesLoading && docFilesLoading.projectId === projectId) return false;
+  }
+  const prev = docFilesMeta || [];
+  const task = (async () => {
+    try {
+      const d = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/documents`);
+      if (projectId !== currentProject) return false;
+      const files = Array.isArray(d.files) ? d.files : [];
+      const changed = !docFilesEqual(prev, files);
+      docFilesMeta = files;
+      docFiles = files.map(f => f.path);
+      docFilesLoadedProject = projectId;
+      docFilesLoadedAt = Date.now();
+      if (changed) docFilesVersion += 1;
+      return changed;
+    } catch (e) { /* ignore */ }
+    return false;
+  })();
+  docFilesLoading = { projectId, promise: task };
+  try { return await task; }
+  finally {
+    if (docFilesLoading?.promise === task) docFilesLoading = null;
+  }
 }
 
 // ---- 文档库:应用侧栏目录树 + 主区阅读/编辑 ----
@@ -132,20 +163,25 @@ async function renderDocuments(backgroundRefresh = false) {
   if (!currentProject || currentTab !== "docs") return;
   const projectId = currentProject;
   const refreshToken = ++documentRefreshToken;
-  const fileListBefore = JSON.stringify(docFilesMeta);
+  const prevFiles = docFilesMeta;
   // 用户主动进入/切换时，先把主区换成目标文档的页面，再去拉清单：
   // 否则清单与正文加载期间会一直显示上一篇文档
   const primedSignature = backgroundRefresh ? null : primeDocPane();
   const d = await api("GET", `/api/projects/${encodeURIComponent(projectId)}/documents`);
   if (refreshToken !== documentRefreshToken || projectId !== currentProject
       || currentTab !== "docs") return;
-  docFilesMeta = d.files;
-  docFiles = d.files.map(f => f.path);
+  const files = Array.isArray(d.files) ? d.files : [];
+  const filesChanged = !docFilesEqual(prevFiles, files);
+  docFilesMeta = files;
+  docFiles = files.map(f => f.path);
+  docFilesLoadedProject = projectId;
+  docFilesLoadedAt = Date.now();
+  if (filesChanged) docFilesVersion += 1;
   if (docSelected && !docFiles.includes(docSelected) && docMode !== "new") {
     docSelected = null; docMode = "view";
     syncUrl(false);
   }
-  if (!backgroundRefresh || fileListBefore !== JSON.stringify(docFilesMeta)) renderSidebar();
+  if (!backgroundRefresh || filesChanged) renderSidebar();
   const signature = currentDocPaneSignature();
   if (docViewer.hasUnsaved() && docMode !== "new") {
     // 编辑中有未保存修改：保留编辑现场，仅刷新侧栏

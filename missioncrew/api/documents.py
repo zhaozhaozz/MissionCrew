@@ -15,7 +15,7 @@ from ..collab.content_channels import content_channel
 from ..collab.documents import (document_resource_url, library_for,
                                 safe_directory_path, safe_relative_path)
 from ..collab.recycle_bin import recycle_document, recycle_document_directory
-from .context import ApiContext
+from .context import ApiContext, etag_json_response
 from .diffutil import (_NonTextDocumentError, _decode_pure_text,
                        build_diff_ops, build_text_diff)
 from .schemas import DocumentCompare, DocumentRestore, DocumentWrite
@@ -31,15 +31,25 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     store = ctx.store
 
     @app.get("/api/projects/{project_id}/documents")
-    def list_documents(project_id: str):
+    def list_documents(project_id: str, request: Request):
         ctx.must_project(project_id)
         library = library_for(project_id)
-        files = [
-            {**item, "resource_url": document_resource_url(project_id, item["path"])}
-            for item in library.list_files()
-        ]
-        return {"resource_url": document_resource_url(project_id), "files": files,
-                "history": library.history(limit=20)}
+        base_url = document_resource_url(project_id)
+        files = []
+        for item in library.list_files():
+            rel = item["path"]
+            parts = rel.split("/")
+            if all(part and part == part.strip() and part not in (".", "..")
+                   for part in parts):
+                url = f"{base_url}/{quote(rel, safe='/')}"
+            else:
+                url = document_resource_url(project_id, rel)
+            files.append({**item, "resource_url": url})
+        return etag_json_response(request, {
+            "resource_url": base_url,
+            "files": files,
+            "history": library.history(limit=20),
+        })
 
     @app.get("/api/projects/{project_id}/documents/history")
     def document_history(project_id: str, path: Optional[str] = None, limit: int = 100):
