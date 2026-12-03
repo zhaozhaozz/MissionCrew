@@ -294,6 +294,208 @@ console.log("TOUCH_SEND_OK");
     assert "TOUCH_SEND_OK" in proc.stdout
 
 
+def test_mobile_safari_visual_viewport_tracks_offset_top_and_prevents_offscreen_push():
+    """iOS Safari 弹软键盘时 visualViewport 缩小且 offsetTop>0，必须同步 --app-top 与 --app-vh。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute main.js")
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+class StyleBag {
+  constructor() { this.map = new Map(); }
+  setProperty(k, v) { this.map.set(k, String(v)); }
+  getPropertyValue(k) { return this.map.get(k) || ""; }
+  removeProperty(k) { this.map.delete(k); }
+}
+
+class FakeEl {
+  constructor(id = "", tagName = "DIV") {
+    this.id = id;
+    this.tagName = tagName;
+    this.nodeType = 1;
+    this.style = new StyleBag();
+    this.dataset = {};
+    this.hidden = false;
+    this.listeners = {};
+    this.children = [];
+    this.scrollHeight = 1000;
+    this.scrollTop = 0;
+    this.clientHeight = 400;
+    this.isContentEditable = false;
+    this.classList = {
+      _set: new Set(),
+      toggle(c, force) {
+        const on = force === undefined ? !this._set.has(c) : Boolean(force);
+        if (on) this._set.add(c); else this._set.delete(c);
+        return on;
+      },
+      contains(c) { return this._set.has(c); },
+    };
+  }
+  prepend(child) { this.children.unshift(child); child.parentElement = this; }
+  setAttribute() {}
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  closest() { return null; }
+}
+
+const appShell = new FakeEl("app-shell");
+const sidebar = new FakeEl("sidebar");
+const resizer = new FakeEl("side-resizer");
+const backdrop = new FakeEl("sidebar-backdrop");
+const toggle = new FakeEl("sidebar-toggle");
+const topBar = new FakeEl("top-bar", "HEADER");
+const msgs = new FakeEl("msgs");
+msgs.scrollHeight = 1200;
+msgs.clientHeight = 460;
+msgs.scrollTop = 720; // 原本贴在底部附近 (1200 - 720 - 460 = 20 < 80)
+const input = new FakeEl("input");
+input.isContentEditable = true;
+input.closest = sel => (sel.includes("#composer") ? {} : null);
+
+const elements = {
+  "app-shell": appShell,
+  sidebar,
+  "side-resizer": resizer,
+  "sidebar-backdrop": backdrop,
+  "sidebar-toggle": toggle,
+  "top-bar": topBar,
+  msgs,
+  input,
+};
+
+const rootEl = new FakeEl("html", "HTML");
+const bodyEl = new FakeEl("body", "BODY");
+
+const docListeners = {};
+const winListeners = {};
+const vvListeners = {};
+const mediaListeners = [];
+const scrollToCalls = [];
+const timeouts = [];
+
+const visualViewport = {
+  width: 390,
+  height: 664,
+  offsetTop: 0,
+  scale: 1,
+  addEventListener(type, fn) { (vvListeners[type] ||= []).push(fn); },
+  dispatch(type) { for (const fn of vvListeners[type] || []) fn(); },
+};
+
+const mediaQuery = {
+  matches: true,
+  addEventListener(type, fn) { if (type === "change") mediaListeners.push(fn); },
+  setMatches(val) {
+    this.matches = val;
+    for (const fn of mediaListeners) fn({ matches: val });
+  },
+};
+
+const winObj = {
+  innerWidth: 390,
+  innerHeight: 664,
+  scrollY: 0,
+  visualViewport,
+  scrollTo(x, y) { scrollToCalls.push([x, y]); this.scrollY = y; visualViewport.offsetTop = 0; },
+  addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+};
+
+const docObj = {
+  hidden: false,
+  documentElement: rootEl,
+  body: bodyEl,
+  activeElement: bodyEl,
+  getElementById: id => elements[id] || null,
+  addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+  dispatch(type, ev) { for (const fn of docListeners[type] || []) fn(ev); },
+};
+
+const context = {
+  window: winObj,
+  document: docObj,
+  matchMedia: () => mediaQuery,
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  requestAnimationFrame: fn => { fn(); return 1; },
+  setTimeout: (fn, ms) => { const entry = { fn, ms, cancelled: false }; timeouts.push(entry); return entry; },
+  clearTimeout: entry => { if (entry) entry.cancelled = true; },
+  setInterval: () => 0,
+  initNotifications: () => {},
+  loadOverview: () => Promise.resolve(),
+  ensureTraits: () => Promise.resolve(),
+  pollRuntimeStatus: () => {},
+  pollMessages: () => {},
+  pollConfigChat: () => {},
+  pollRunCompletions: () => {},
+  Math, Set, Map, Date,
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1] + "/main.js", "utf8"), context);
+
+// 1. 移动端初始态: 顶栏放进 #app-shell, --app-vh=664px, --app-top=0px
+assert.strictEqual(appShell.children[0], topBar);
+assert.strictEqual(rootEl.style.getPropertyValue("--app-vh"), "664px");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "0px");
+assert.strictEqual(rootEl.dataset.keyboardOpen, undefined);
+
+// 2. iOS Safari 点击底部输入框弹中文键盘: Layout Viewport 仍 664, visualViewport 缩成 314 且 offsetTop 跳到 350
+docObj.activeElement = input;
+docObj.dispatch("focusin", { target: input });
+visualViewport.height = 314;
+visualViewport.offsetTop = 350;
+visualViewport.dispatch("resize");
+visualViewport.dispatch("scroll");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-vh"), "314px");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "350px");
+assert.strictEqual(rootEl.dataset.keyboardOpen, "1");
+// 原本贴底的消息列表在高度收缩后仍保持滚在最底
+assert.strictEqual(msgs.scrollTop, msgs.scrollHeight);
+
+// 3. 键盘开着时 Safari 触发 visualViewport.scroll 平移或下拉橡皮筋负值
+visualViewport.offsetTop = 280;
+visualViewport.dispatch("scroll");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "280px");
+visualViewport.offsetTop = -24;
+visualViewport.dispatch("scroll");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "0px");
+
+// 4. 双指手动放大(scale > 1.02)时不改写 --app-vh 与 --app-top
+visualViewport.scale = 1.6;
+visualViewport.height = 200;
+visualViewport.offsetTop = 120;
+visualViewport.dispatch("scroll");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-vh"), "314px");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "0px");
+visualViewport.scale = 1;
+
+// 5. 收起键盘 + focusout: 恢复全高,清理残留 window.scrollY 并去掉 keyboardOpen 标记
+docObj.activeElement = bodyEl;
+winObj.scrollY = 140;
+visualViewport.height = 664;
+visualViewport.offsetTop = 24;
+docObj.dispatch("focusout", { target: input });
+for (const t of timeouts.splice(0)) { if (!t.cancelled) t.fn(); }
+assert.ok(scrollToCalls.some(([x, y]) => x === 0 && y === 0));
+assert.strictEqual(rootEl.style.getPropertyValue("--app-vh"), "664px");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "0px");
+assert.strictEqual(rootEl.dataset.keyboardOpen, undefined);
+
+// 6. 切回桌面宽屏: 移除 --app-vh 与 --app-top,顶栏回到侧栏内
+mediaQuery.setMatches(false);
+assert.strictEqual(rootEl.style.getPropertyValue("--app-vh"), "");
+assert.strictEqual(rootEl.style.getPropertyValue("--app-top"), "");
+assert.strictEqual(sidebar.children[0], topBar);
+
+console.log("VISUAL_VIEWPORT_OK");
+"""
+    proc = subprocess.run([node, "-e", script, str(WEB_JS)], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert "VISUAL_VIEWPORT_OK" in proc.stdout
+
+
 def test_mobile_safari_css_and_polling_optimizations(seeded):
     client = TestClient(create_app())
     html = client.get("/").text
@@ -306,11 +508,15 @@ def test_mobile_safari_css_and_polling_optimizations(seeded):
     boards = client.get("/assets/js/boards.js").text
 
     assert "viewport-fit=cover" in html
+    assert '<div id="app-shell">' in html
+    assert html.index('<div id="app-shell">') < html.index('<div id="app">') < html.index('<div id="toasts"')
     assert 'id="chat-send-btn" type="button" onclick="send()"' in html
     assert 'id="config-chat-send-btn" type="button" onclick="sendConfigChat()"' in html
 
     assert "height: 100dvh;" in css
+    assert "top: var(--app-top, 0px);" in css
     assert "height: var(--app-vh, 100dvh);" in css
+    assert 'html[data-keyboard-open="1"] #composer' in css
     assert "touch-action: manipulation;" in css
     assert "font-size: 16px;" in css
     assert "env(safe-area-inset-bottom)" in css
@@ -318,6 +524,7 @@ def test_mobile_safari_css_and_polling_optimizations(seeded):
     assert ".config-chat { backdrop-filter: none; background: var(--card); }" in css
 
     assert "window.visualViewport" in main
+    assert 'addEventListener("scroll", syncVisualViewport)' in main
     assert 'document.addEventListener("visibilitychange"' in main
     assert "isMobileSidebarClosed" in router and "sidebarSectionCache" in router
     assert "overviewInFlight" in router

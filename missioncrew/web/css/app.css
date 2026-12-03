@@ -44,9 +44,10 @@
     }
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; height: 100dvh; }
-  body { margin: 0; height: var(--app-vh, 100dvh); font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  html { height: 100%; height: 100dvh; background: var(--bg); }
+  body { margin: 0; height: 100%; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
          background: var(--bg); color: var(--text); display: flex; flex-direction: column; }
+  #app-shell { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 8px;
                               border: 3px solid transparent; background-clip: content-box; }
@@ -1965,19 +1966,25 @@
   /* ---- 移动端适配:侧栏改抽屉,角色栏单行横滚,其余布局收紧 ---- */
   #sidebar-backdrop { display: none; }
   @media (max-width: 820px) {
+    /* 锁定文档根滚动,由固定壳层 #app-shell 精确对齐 visualViewport(height + offsetTop),
+       避免 iOS Safari 软键盘弹出时只缩高度不跟 offsetTop 把整页顶出可视区露出黑屏 */
+    html, body { height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none; }
+    #app-shell { position: fixed; top: var(--app-top, 0px); left: 0; right: 0;
+                 height: var(--app-vh, 100dvh); overflow: hidden; background: var(--bg); }
     .sidebar-toggle { display: block; }
     header { padding: 0 12px; gap: 10px; }
     header h1 { margin-right: auto; }
     #side-resizer { display: none; }
-    /* 覆盖 JS 记忆的桌面宽度(内联 style),抽屉宽度固定;关闭时隐藏可见性与动画,避免离屏重绘 */
-    #sidebar { position: fixed; z-index: 60; top: 54px; bottom: 0; left: 0;
+    /* 覆盖 JS 记忆的桌面宽度(内联 style),抽屉宽度固定;关闭时隐藏可见性与动画,避免离屏重绘;
+       相对 #app-shell 定位,随 visualViewport 同步贴齐顶栏下沿与键盘上沿 */
+    #sidebar { position: absolute; z-index: 60; top: 54px; bottom: 0; left: 0;
                width: min(82vw, 300px) !important; box-shadow: var(--shadow-lg);
                transform: translateX(-105%); visibility: hidden; pointer-events: none;
                transition: transform .22s ease, visibility 0s linear .22s; }
     #sidebar.open { transform: translateX(0); visibility: visible; pointer-events: auto;
                     transition: transform .22s ease, visibility 0s; }
     #sidebar:not(.open) .channel-running-marker i { animation: none; }
-    #sidebar-backdrop { position: fixed; z-index: 55; inset: 54px 0 0;
+    #sidebar-backdrop { position: absolute; z-index: 55; inset: 54px 0 0;
                         background: rgba(12, 16, 24, .45); display: block; }
     #sidebar-backdrop[hidden] { display: none; }
 
@@ -2004,6 +2011,16 @@
     .channel-meta { flex-direction: column; gap: 4px; margin-top: 8px; }
     #msgs { padding: 14px 12px 8px; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
     #composer { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
+    /* 软键盘展开时底部安全区已被键盘遮盖,收回多余占位并压紧输入框与菜单高度 */
+    html[data-keyboard-open="1"] #composer { padding-bottom: 10px; }
+    html[data-keyboard-open="1"] #input { min-height: 44px; max-height: 120px; }
+    html[data-keyboard-open="1"] #mention-picker,
+    html[data-keyboard-open="1"] .config-chat-picker {
+      max-height: min(240px, calc(var(--app-vh, 100dvh) - 120px));
+    }
+    html[data-keyboard-open="1"] .config-chat {
+      min-height: 120px; max-height: calc(100% - 16px);
+    }
     .run-card { margin-left: 20px; }
     .msg.human .body { max-width: 88%; }
     .send { padding: 0 18px; min-height: 44px; min-width: 64px; flex: none; }
@@ -2832,6 +2849,9 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
     width: min(92vw, 560px) !important; max-width: 92vw; min-width: 0;
     box-shadow: var(--shadow-lg); }
   .repo-drawer-resizer { display: none; }
+}
+@media (max-width: 820px) {
+  #repo-drawer-backdrop, .repo-drawer { position: absolute; }
 }
 
 /* ---- 消息与 Markdown 链接前置类型图标(Task / Channel / 文档 / 本地文件 / GitHub / 外部网页等) ----

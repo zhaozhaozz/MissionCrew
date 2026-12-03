@@ -1728,11 +1728,12 @@ def test_top_bar_lives_in_sidebar_column_on_desktop(seeded):
     main = client.get("/assets/js/main.js").text
     css = client.get("/assets/css/app.css").text
 
+    app_shell = html.index('<div id="app-shell">')
     sidebar_open = html.index('<aside id="sidebar">')
     top_bar = html.index('<header id="top-bar">')
-    assert sidebar_open < top_bar < html.index('<div id="proj-row">')
+    assert app_shell < sidebar_open < top_bar < html.index('<div id="proj-row">')
     assert html.index('id="sidebar-toggle"', top_bar) < html.index("</header>", top_bar)
-    assert "mobile ? document.body.prepend(topBar) : sidebar.prepend(topBar)" in main
+    assert "mobile ? appShell.prepend(topBar) : sidebar.prepend(topBar)" in main
     assert "placeTopBar(mobileLayout.matches);" in main
     assert "placeTopBar(m.matches);" in main
     # 侧栏内抵消内边距贴齐边缘,底边线与侧栏同宽
