@@ -848,7 +848,8 @@ def test_wake_buffer_accepts_tool_call_list_content(tmp_path):
             }}})
         with client._wake_lock:
             assert client._wake_events == [
-                ("tool", "Check PR pipeline in_progress\n"),
+                ("tool", json.dumps({"name": "Check PR pipeline", "call_id": "call-1"},
+                                    ensure_ascii=False)),
                 ("text", "流水线仍在排队。")]
             assert client._wake_chunks == ["流水线仍在排队。"]
         # turn 内同样形态的更新走工具生命周期路径,也不能抛
@@ -1268,5 +1269,115 @@ def test_acp_separates_intermediate_text_across_tool_calls_with_divider(tmp_path
         expected = "先读取配置。\n\n---\n\n已完成修改。"
         assert "".join(client.chunks) == expected
         assert "".join(t for k, t in events if k == "text") == expected
+    finally:
+        client.close()
+
+
+def test_acp_emits_structured_multiline_tool_events(tmp_path):
+    """ACP tool_call / tool_call_update 归一为结构化 JSON 事件:多行命令规整为单行
+    summary + 完整多行 input,重复 in_progress 心跳去重,completed/failed 按 call_id 收口。"""
+    client = acp._AcpClient(["cat"], str(tmp_path), {}, timeout=5)
+    client._write = lambda obj: None
+    events = []
+
+    def send_update(update):
+        client._handle({"jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": "s1", "update": update}})
+
+    try:
+        client.begin_turn(5, lambda kind, text: events.append((kind, text)))
+        # 1. Grok 多行 run_terminal_command 全生命周期 + 重复 in_progress 去重
+        multiline_cmd = "echo line1\necho line2\npython3 << 'PY'\nprint(1)\nPY"
+        send_update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "run_terminal_command",
+            "rawInput": {"command": multiline_cmd, "description": "Run test script"},
+        })
+        send_update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "kind": "execute",
+            "title": f"Execute `{multiline_cmd}`",
+            "rawInput": {"variant": "Bash", "command": multiline_cmd,
+                         "description": "Run test script", "is_background": False},
+        })
+        # 中间流式心跳(无新标题/参数)不应刷出重复 tool 或提前发出 tool_result
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                     "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                     "status": "in_progress",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "line1\n"}}]})
+        send_update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "line1\nline2\n1\n"}}],
+            "rawOutput": {"type": "Bash", "output": [108, 105], "exit_code": 0},
+        })
+
+        # 2. 静默成功命令(content 明确为空文本):不回退倾倒内部 rawOutput 对象
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "call-2",
+                     "title": "run_terminal_command", "rawInput": {"command": "mkdir -p tmp"}})
+        send_update({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-2", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": ""}}],
+            "rawOutput": {"type": "Bash", "output": [], "exit_code": 0},
+        })
+
+        # 3. 非零退出码 + 失败状态
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "call-3",
+                     "title": "run_terminal_command", "rawInput": {"command": "exit 2"}})
+        send_update({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-3", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "boom\n"}}],
+            "rawOutput": {"exit_code": 2},
+        })
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "call-4",
+                     "title": "read_file", "rawInput": {"target_file": "/missing"}})
+        send_update({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-4", "status": "failed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "file not found"}}],
+        })
+
+        # 4. Trae 形态:多行命令仅在 title 中,无 rawInput
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "call-5",
+                     "kind": "execute", "title": "cd /repo\ngit status", "status": "in_progress"})
+        send_update({"sessionUpdate": "tool_call_update", "toolCallId": "call-5",
+                     "status": "completed", "rawOutput": "clean"})
+
+        # 5. 单条已完成的 tool_call 同时发出 tool 与 tool_result
+        send_update({"sessionUpdate": "tool_call", "toolCallId": "call-6",
+                     "title": "read_file", "status": "completed"})
+
+        parsed = [(k, json.loads(t)) for k, t in events if k in ("tool", "tool_result")]
+        call1 = [(k, p) for k, p in parsed if p.get("call_id") == "call-1"]
+        assert [k for k, _ in call1] == ["tool", "tool", "tool_result"]
+        assert call1[0][1]["name"] == "run_terminal_command"
+        assert call1[0][1]["input"]["command"] == multiline_cmd
+        assert call1[1][1]["summary"] == "Execute `echo line1` (+4 行)"
+        assert "\n" not in call1[1][1]["summary"]
+        assert call1[2][1] == {"name": "run_terminal_command", "call_id": "call-1",
+                               "output": "line1\nline2\n1\n"}
+
+        call2_res = [p for k, p in parsed if k == "tool_result" and p.get("call_id") == "call-2"][0]
+        assert call2_res == {"name": "run_terminal_command", "call_id": "call-2", "output": ""}
+
+        call3_res = [p for k, p in parsed if k == "tool_result" and p.get("call_id") == "call-3"][0]
+        assert call3_res == {"name": "run_terminal_command", "call_id": "call-3",
+                             "output": "boom\n", "error": "退出码 2"}
+
+        call4_res = [p for k, p in parsed if k == "tool_result" and p.get("call_id") == "call-4"][0]
+        assert call4_res == {"name": "read_file", "call_id": "call-4",
+                             "output": "", "error": "file not found"}
+
+        call5_tool = [p for k, p in parsed if k == "tool" and p.get("call_id") == "call-5"][0]
+        call5_res = [p for k, p in parsed if k == "tool_result" and p.get("call_id") == "call-5"][0]
+        assert call5_tool == {"name": "execute", "call_id": "call-5",
+                              "summary": "cd /repo (+1 行)", "input": "cd /repo\ngit status"}
+        assert call5_res == {"name": "execute", "call_id": "call-5", "output": "clean"}
+
+        call6 = [(k, p) for k, p in parsed if p.get("call_id") == "call-6"]
+        assert [k for k, _ in call6] == ["tool", "tool_result"]
     finally:
         client.close()

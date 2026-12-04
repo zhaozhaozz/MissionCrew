@@ -314,30 +314,44 @@ function shortPathTail(value) {
 function formatToolInputText(input) {
   if (input === null || input === undefined) return "";
   if (typeof input === "string") return input.trim();
-  if (typeof input === "object") {
+  if (typeof input === "object" && !Array.isArray(input)) {
     const keys = Object.keys(input);
     if (!keys.length) return "";
-    // 只有单个命令行/正文字符串参数时直接展示原文,比转义 JSON 清晰得多
-    if (keys.length === 1 && typeof input[keys[0]] === "string"
-        && ["command", "cmd", "CommandLine"].includes(keys[0])) {
-      return input[keys[0]].trim();
+    // 命令行参数直接展示原文(含多行脚本时避免 JSON 转义成 \n),其余非空元信息附在下方
+    const cmdKey = ["command", "cmd", "CommandLine"].find(
+      k => typeof input[k] === "string" && input[k].trim()
+    );
+    if (cmdKey) {
+      const cmd = input[cmdKey].trim();
+      if (keys.length === 1) return cmd;
+      const extras = keys
+        .filter(k => k !== cmdKey && input[k] !== undefined && input[k] !== null && input[k] !== "" && input[k] !== false)
+        .map(k => `${k}: ${typeof input[k] === "string" ? input[k].trim() : JSON.stringify(input[k])}`);
+      return extras.length ? `${cmd}\n\n${extras.join("\n")}` : cmd;
     }
     return JSON.stringify(input, null, 2);
   }
+  if (typeof input === "object") return JSON.stringify(input, null, 2);
   return String(input);
+}
+
+function formatCommandSummary(cleanName, rawCmd) {
+  const lines = String(rawCmd || "").trim().split(/\r?\n/).filter(l => l.trim());
+  const head = firstLineClip(lines[0] || rawCmd, 68);
+  return lines.length > 1 ? `${cleanName} · ${head} (+${lines.length - 1} 行)` : `${cleanName} · ${head}`;
 }
 
 function inferToolTitle(name, input) {
   const cleanName = String(name || "tool").trim();
   if (input && typeof input === "object") {
     const cmd = input.command || input.cmd || input.CommandLine;
-    if (typeof cmd === "string" && cmd.trim()) return `${cleanName} · ${firstLineClip(cmd, 68)}`;
-    const path = input.file_path || input.path || input.Path || input.TargetFile || input.AbsolutePath;
+    if (typeof cmd === "string" && cmd.trim()) return formatCommandSummary(cleanName, cmd);
+    const path = input.file_path || input.target_file || input.path || input.Path || input.TargetFile || input.AbsolutePath;
     if (typeof path === "string" && path.trim()) return `${cleanName} · ${shortPathTail(path)}`;
     const q = input.query || input.Query || input.pattern || input.Pattern || input.url || input.Url || input.description || input.Description;
     if (typeof q === "string" && q.trim()) return `${cleanName} · ${firstLineClip(q, 64)}`;
   } else if (typeof input === "string" && input.trim()) {
-    return `${cleanName} · ${firstLineClip(input, 68)}`;
+    return formatCommandSummary(cleanName, input);
   }
   return cleanName;
 }
@@ -359,11 +373,59 @@ function parsePlainToolLine(line) {
 }
 
 const ACP_TOOL_STATUS_RE = /^(.+?)\s+(completed|failed|in_progress|pending)$/;
+// 旧版 ACP 纯文本流里工具状态更新常只带生成的 call id(如 Grok `call-<uuid>-<n>`、Trae `call_00_...`、Kimi `20:tool_...`)
+const ACP_OPAQUE_CALL_ID_RE = /^(?:call[-_][A-Za-z0-9_-]{6,}|\d+:tool_[A-Za-z0-9_-]{6,})$/;
+// 旧版 ACP 后台命令/任务输出收尾行: "<可能多行的命令体> (call-xxx|mc-term-...) completed|failed"
+const LEGACY_TASK_DONE_RE = /^([\s\S]+?)\s+\((?:call-[A-Za-z0-9_-]*|mc-term-[A-Za-z0-9_-]*)\)\s+(completed|failed)$/;
+const LEGACY_TASK_DONE_LINE_RE = /\((?:call-[A-Za-z0-9_-]*|mc-term-[A-Za-z0-9_-]*)\)\s+(?:completed|failed)$/;
+// 旧版 ACP 纯文本流把 tool_call 的裸工具名与 tool_call_update 的详情拆成相邻两行
+const LEGACY_BARE_TOOL_NAMES = new Set([
+  "run_terminal_command", "read_file", "grep", "search_replace",
+  "list_dir", "write", "write_file", "edit_file",
+  "kill_command_or_subagent", "get_command_or_subagent_output",
+  "monitor", "todo_write", "search_tool",
+]);
+const LEGACY_BACKTICK_TOOL_RE = /^(Execute|Read|Edit|Write|List)\s+`([\s\S]*)$/;
+const LEGACY_TOOL_DETAIL_MATCHERS = {
+  run_terminal_command: s => /^Execute\s+`/.test(s),
+  read_file: s => /^Read\s+`/.test(s),
+  search_replace: s => /^Edit\s+`/.test(s),
+  edit_file: s => /^Edit\s+`/.test(s),
+  list_dir: s => /^List\s+`/.test(s),
+  write: s => /^Write\s+`/.test(s),
+  write_file: s => /^Write\s+`/.test(s),
+  kill_command_or_subagent: s => /^Kill task:\s*/.test(s),
+  get_command_or_subagent_output: s => /^Get task output:\s*/.test(s),
+  monitor: s => /^Start monitor:\s*/.test(s),
+  todo_write: s => /^Updating plan\b/.test(s),
+  search_tool: s => /^Search tools:\s*/.test(s),
+};
+
+function unwrapLegacyBacktickRecord(record) {
+  const m = String(record || "").match(LEGACY_BACKTICK_TOOL_RE);
+  if (!m) return null;
+  let body = m[2];
+  if (body.endsWith("`")) body = body.slice(0, -1);
+  return { verb: m[1], body: body.trim() };
+}
 
 function startsMultilineShellTool(line) {
   const trimmed = line.trim();
   return /^(?:Bash|bash|shell|exec)\s+/.test(trimmed)
     && !/^(?:Bash|bash|shell|exec)\s+[\{\[]/.test(trimmed);
+}
+
+function startsOpenBacktickTool(line) {
+  const trimmed = line.trim();
+  const m = trimmed.match(LEGACY_BACKTICK_TOOL_RE);
+  if (!m) return false;
+  // 同一行内已用反引号闭合的单行记录不需要吸收后续行
+  return !m[2].endsWith("`");
+}
+
+function startsOpenBgCompletion(line) {
+  const trimmed = line.trim();
+  return /^\[(?:bg|monitor)\]\s+/.test(trimmed) && !LEGACY_TASK_DONE_LINE_RE.test(trimmed);
 }
 
 function startsNewToolAfterShell(line) {
@@ -377,33 +439,110 @@ function startsNewToolAfterShell(line) {
   try { JSON.parse(rest); return true; } catch (_) { return false; }
 }
 
+function startsNewToolAfterBacktick(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (LEGACY_BARE_TOOL_NAMES.has(trimmed)) return true;
+  if (ACP_TOOL_STATUS_RE.test(trimmed)) return true;
+  if (ACP_OPAQUE_CALL_ID_RE.test(trimmed)) return true;
+  if (LEGACY_BACKTICK_TOOL_RE.test(trimmed)) return true;
+  if (/^\[(?:bg|monitor)\]\s+/.test(trimmed)) return true;
+  return startsMultilineShellTool(line) || startsNewToolAfterShell(line);
+}
+
 /* 拆分可能合并在同一条纯文本 tool 事件里的多条工具调用,但保留多行 shell 命令(如
-   Codex 旧格式 "Bash /usr/bin/zsh -lc \"...\\n...\"" )作为单条记录,不把命令体拆碎。 */
+   Codex 旧格式 "Bash /usr/bin/zsh -lc \"...\\n...\"" 与 ACP 旧格式 "Execute `...\\n...`"、
+   "[bg] ... (call-xxx) completed")作为单条记录,不把命令体拆碎。 */
 function splitPlainToolRecords(raw) {
   const lines = String(raw || "").split(/\r?\n/);
   const records = [];
   let current = "";
-  let inShellCmd = false;
+  let mode = ""; // "" | "shell" | "backtick" | "bg"
+  let untaggedStart = -1; // 记录连续未归类行的起点,遇到 "... (call-xxx) completed" 时整段折叠
+  const isKnownRecordStart = line => {
+    const t = line.trim();
+    return LEGACY_BARE_TOOL_NAMES.has(t)
+      || LEGACY_BACKTICK_TOOL_RE.test(t)
+      || ACP_TOOL_STATUS_RE.test(t)
+      || ACP_OPAQUE_CALL_ID_RE.test(t)
+      || /^\[(?:bg|monitor)\]\s+/.test(t)
+      || startsMultilineShellTool(line)
+      || startsNewToolAfterShell(line);
+  };
+  const flushCurrent = () => {
+    if (!current.trim()) return;
+    records.push(current.trim());
+    current = "";
+    mode = "";
+  };
+  const beginRecord = line => {
+    current = line;
+    if (startsOpenBacktickTool(line)) {
+      mode = "backtick";
+      untaggedStart = -1;
+    } else if (startsOpenBgCompletion(line)) {
+      mode = "bg";
+      untaggedStart = -1;
+    } else if (startsMultilineShellTool(line)) {
+      mode = "shell";
+      untaggedStart = -1;
+    } else {
+      mode = "";
+      if (isKnownRecordStart(line)) untaggedStart = -1;
+      else if (untaggedStart < 0) untaggedStart = records.length;
+    }
+  };
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) {
-      if (inShellCmd && current) current += "\n";
+      if (mode && current) current += "\n";
       continue;
     }
     if (!current) {
-      current = line;
-      inShellCmd = startsMultilineShellTool(line);
+      beginRecord(line);
       continue;
     }
-    if (inShellCmd && !startsNewToolAfterShell(line)) {
-      current += "\n" + line;
-    } else {
-      records.push(current.trim());
-      current = line;
-      inShellCmd = startsMultilineShellTool(line);
+    if (mode === "backtick") {
+      // 反引号块未闭合时无条件吸收;即使闭合后也仅在下一行像新工具记录时才切分,避免脚本内含反引号误拆
+      if (current.trimEnd().endsWith("`") && startsNewToolAfterBacktick(line)) {
+        flushCurrent();
+        beginRecord(line);
+      } else {
+        current += "\n" + line;
+      }
+      continue;
     }
+    if (mode === "bg") {
+      if (LEGACY_TASK_DONE_LINE_RE.test(trimmed)) {
+        current += "\n" + line;
+        flushCurrent();
+      } else if (startsNewToolAfterBacktick(line) && !LEGACY_TASK_DONE_LINE_RE.test(current.trimEnd())) {
+        // 未见结束标记但遇到明确新工具起点(极端截断场景)
+        flushCurrent();
+        beginRecord(line);
+      } else {
+        current += "\n" + line;
+      }
+      continue;
+    }
+    if (mode === "shell" && !startsNewToolAfterShell(line)) {
+      current += "\n" + line;
+      continue;
+    }
+    if (mode === "" && untaggedStart >= 0 && LEGACY_TASK_DONE_LINE_RE.test(trimmed)) {
+      // get_command_or_subagent_output 等多行收尾: "<多行命令>\n... (call-xxx) completed"
+      const prefix = records.splice(untaggedStart);
+      prefix.push(current.trim(), line);
+      records.push(prefix.join("\n").trim());
+      current = "";
+      mode = "";
+      untaggedStart = -1;
+      continue;
+    }
+    flushCurrent();
+    beginRecord(line);
   }
-  if (current.trim()) records.push(current.trim());
+  flushCurrent();
   return records;
 }
 
@@ -493,21 +632,62 @@ function pairRunTraceItems(events, runStatus = "") {
         const title = (typeof payload.summary === "string" && payload.summary.trim())
           ? payload.summary.trim() : inferToolTitle(name, payload.input);
         const inputText = formatToolInputText(payload.input);
-        enqueueTool({
-          type: "tool", key: `tool:${callId || ev.id}`, callId, name, title,
-          inputText, outputText: "", errorText: "", state: "running",
-        });
+        // ACP 等协议会先发 tool_call 再发带补充标题/参数的 tool_call_update:按 call_id 原地更新同一卡片
+        const existing = callId ? toolsByCallId.get(callId) : null;
+        if (existing) {
+          if (name && name !== "tool") existing.name = name;
+          if (title) existing.title = title;
+          if (inputText) existing.inputText = inputText;
+        } else {
+          enqueueTool({
+            type: "tool", key: `tool:${callId || ev.id}`, callId, name, title,
+            inputText, outputText: "", errorText: "", state: "running",
+          });
+        }
       } else {
         const records = splitPlainToolRecords(ev.content);
         records.forEach((line, idx) => {
+          // 忽略旧版 ACP 纯文本流里无状态的裸 call id 噪声(如 Kimi `20:tool_...`)
+          if (!line.includes("\n") && ACP_OPAQUE_CALL_ID_RE.test(line) && pendingQueue.length) {
+            return;
+          }
+          // 旧版 ACP 后台命令/任务输出多行收尾: "[bg] ... (call-xxx) completed|failed"
+          const legacyTaskDone = line.match(LEGACY_TASK_DONE_RE);
+          if (legacyTaskDone) {
+            const [, body, st] = legacyTaskDone;
+            const target = pendingQueue[0];
+            if (target) {
+              target.state = st === "failed" ? "error" : "done";
+              if (st === "failed" && !target.errorText) target.errorText = "执行失败";
+              removeFromPending(target);
+              lastMatchedTool = target;
+              return;
+            }
+            const cleanBody = body.replace(/^\[(?:bg|monitor)\]\s+/, "").trim();
+            items.push({
+              type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: "run_terminal_command",
+              title: formatCommandSummary("run_terminal_command", cleanBody),
+              inputText: cleanBody, outputText: "",
+              errorText: st === "failed" ? "执行失败" : "",
+              state: st === "failed" ? "error" : "done",
+            });
+            return;
+          }
           // ACP 工具状态更新: "<label> completed|failed" 归并到同标签进行中卡片
           const acpDone = !line.includes("\n") && line.match(ACP_TOOL_STATUS_RE);
           if (acpDone) {
             const [, label, st] = acpDone;
-            const existing = pendingByName.get(label)?.[0];
+            const opaque = ACP_OPAQUE_CALL_ID_RE.test(label);
+            if (opaque && (st === "in_progress" || st === "pending") && pendingQueue.length) {
+              return;
+            }
+            const existing = pendingByName.get(label)?.[0]
+              || (/^kill\s+call-/i.test(label) ? pendingByName.get("kill_command_or_subagent")?.[0] : null)
+              || (opaque && (st === "completed" || st === "failed") ? pendingQueue[0] : null);
             if (existing) {
               if (st === "completed" || st === "failed") {
                 existing.state = st === "failed" ? "error" : "done";
+                if (st === "failed" && !existing.errorText) existing.errorText = "执行失败";
                 removeFromPending(existing);
                 lastMatchedTool = existing;
               }
@@ -525,6 +705,48 @@ function pairRunTraceItems(events, runStatus = "") {
               type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: label, title: label,
               inputText: "", outputText: "", errorText: "", state: "running",
             });
+            return;
+          }
+          // 旧版 ACP 相邻两行:先裸工具名(run_terminal_command/read_file/grep 等),后紧跟详情行
+          if (!line.includes("\n") && LEGACY_BARE_TOOL_NAMES.has(line)) {
+            enqueueTool({
+              type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: line, title: line,
+              inputText: "", outputText: "", errorText: "", state: "running", _awaitDetail: true,
+            });
+            return;
+          }
+          const unwrapped = unwrapLegacyBacktickRecord(line);
+          if (unwrapped) {
+            const target = pendingQueue.find(
+              item => item._awaitDetail && LEGACY_TOOL_DETAIL_MATCHERS[item.name]?.(line)
+            );
+            const isPathVerb = ["Read", "Edit", "Write", "List"].includes(unwrapped.verb);
+            const titleText = isPathVerb
+              ? `${target ? target.name : unwrapped.verb} · ${shortPathTail(unwrapped.body)}`
+              : formatCommandSummary(target ? target.name : unwrapped.verb, unwrapped.body);
+            if (target) {
+              target.title = titleText;
+              target.inputText = unwrapped.body;
+              target._awaitDetail = false;
+              return;
+            }
+            enqueueTool({
+              type: "tool", key: `tool:${ev.id}:${idx}`, callId: "", name: unwrapped.verb,
+              title: titleText, inputText: unwrapped.body, outputText: "", errorText: "", state: "running",
+            });
+            return;
+          }
+          // 非反引号型详情行(如 grep 搜索词、Kill task: ... / Get task output: ...)归并到最近等待详情的裸工具
+          const detailTarget = pendingQueue.find(
+            item => item._awaitDetail && (
+              LEGACY_TOOL_DETAIL_MATCHERS[item.name]?.(line)
+              || (item.name === "grep" && !line.includes("\n") && !startsMultilineShellTool(line))
+            )
+          );
+          if (detailTarget) {
+            detailTarget.title = `${detailTarget.name} · ${firstLineClip(line, 68)}`;
+            detailTarget.inputText = line;
+            detailTarget._awaitDetail = false;
             return;
           }
           const parsed = parsePlainToolLine(line);

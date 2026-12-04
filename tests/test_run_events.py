@@ -1010,6 +1010,46 @@ assert.strictEqual(codexStructured[0].outputText, "1\n2");
 assert.strictEqual(codexStructured[0].errorText, "退出码 1");
 assert.strictEqual(codexStructured[0].state, "error");
 
+// 3d. Grok / ACP 结构化多行命令:同 call_id 的 tool_call + tool_call_update 原地合并为单卡片,
+//     多行命令以原文(非 JSON 转义 \n)展示并正确配对输出
+const grokStructured = context.pairRunTraceItems([
+  { id: 40, kind: "tool", content: JSON.stringify({ name: "run_terminal_command", call_id: "call-a-0", input: { command: "echo line1\necho line2", description: "Echo two lines" } }) },
+  { id: 41, kind: "tool", content: JSON.stringify({ name: "run_terminal_command", call_id: "call-a-0", summary: "Execute `echo line1` (+1 行)", input: { variant: "Bash", command: "echo line1\necho line2", description: "Echo two lines", is_background: false } }) },
+  { id: 42, kind: "tool_result", content: JSON.stringify({ name: "run_terminal_command", call_id: "call-a-0", output: "line1\nline2\n" }) },
+], "running");
+assert.strictEqual(grokStructured.length, 1);
+assert.strictEqual(grokStructured[0].name, "run_terminal_command");
+assert.strictEqual(grokStructured[0].title, "Execute `echo line1` (+1 行)");
+assert.ok(grokStructured[0].inputText.startsWith("echo line1\necho line2"));
+assert.ok(!grokStructured[0].inputText.includes("\\n"));
+assert.strictEqual(grokStructured[0].outputText, "line1\nline2\n");
+assert.strictEqual(grokStructured[0].state, "done");
+
+// 3e. Grok 历史纯文本多行命令(Execute `...` 含内嵌反引号/空行、[bg] 收尾、并行工具与 call-uuid completed)
+//     保持每个工具调用一张卡片,不把多行命令每行拆成独立命令
+const grokLegacy = context.pairRunTraceItems([
+  { id: 50, kind: "tool", content: "run_terminal_command\nExecute `python3 << 'PY'\nold1 = \"合入 `main` 遵循人类指示\"\n\nprint(old1)\nPY`\n" },
+  { id: 51, kind: "tool", content: "call-d4a048d7-a738-4562-9e5a-acffe68b0746-47 completed\n" },
+  { id: 52, kind: "tool", content: "grep\nautomation\\.save|enabled\nrun_terminal_command\nExecute `export NO_COLOR=1\necho two`\n" },
+  { id: 53, kind: "tool", content: "call-d4a048d7-a738-4562-9e5a-acffe68b0746-48 completed\n[bg] export NO_COLOR=1\necho two (call-978) completed\n" },
+  { id: 54, kind: "tool", content: "read_file\nRead `/repo/docs/guide.md`\n" },
+  { id: 55, kind: "tool", content: "call-d4a048d7-a738-4562-9e5a-acffe68b0746-49 completed\n" },
+], "running");
+assert.strictEqual(grokLegacy.length, 4);
+assert.strictEqual(grokLegacy[0].name, "run_terminal_command");
+assert.ok(grokLegacy[0].title.includes("python3 << 'PY'") && grokLegacy[0].title.includes("(+3 行)"));
+assert.ok(grokLegacy[0].inputText.includes("合入 `main`") && grokLegacy[0].inputText.endsWith("PY"));
+assert.strictEqual(grokLegacy[0].state, "done");
+assert.strictEqual(grokLegacy[1].name, "grep");
+assert.strictEqual(grokLegacy[1].inputText, "automation\\.save|enabled");
+assert.strictEqual(grokLegacy[1].state, "done");
+assert.strictEqual(grokLegacy[2].name, "run_terminal_command");
+assert.strictEqual(grokLegacy[2].inputText, "export NO_COLOR=1\necho two");
+assert.strictEqual(grokLegacy[2].state, "done");
+assert.strictEqual(grokLegacy[3].name, "read_file");
+assert.strictEqual(grokLegacy[3].title, "read_file · docs/guide.md");
+assert.strictEqual(grokLegacy[3].state, "done");
+
 // 4. 运行结束 -> 移除动态气泡
 card.runStatus = "done";
 context.syncRunLiveOutput({ ...run, status: "done" }, card, pane, evs2, "done", plan2, usage2);

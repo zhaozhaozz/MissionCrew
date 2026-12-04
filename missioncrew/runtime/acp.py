@@ -198,6 +198,107 @@ def _task_fields(value: Any) -> tuple[str, str]:
     return task_id, fields.get("status", "").lower()
 
 
+_TOOL_INPUT_LIMIT = 8000
+_TOOL_OUTPUT_LIMIT = 4000
+
+
+def _single_line_title(title: str, limit: int = 100) -> str:
+    """把可能含换行的 ACP tool title 规整为单行摘要,保留多行行数提示。"""
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    if "\n" not in raw and "\r" not in raw:
+        return raw if len(raw) <= limit else raw[:limit - 1] + "…"
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) > 1 and lines[-1] == "`":
+        lines.pop()
+    if not lines:
+        return ""
+    first = lines[0]
+    rest_count = len(lines) - 1
+    if first.endswith("`") and first.count("`") % 2 == 1 and rest_count > 0:
+        first = first + lines[1]
+        rest_count -= 1
+    if first.count("`") % 2 == 1 and raw.rstrip().endswith("`"):
+        first = first + "`"
+    suffix = f" (+{rest_count} 行)" if rest_count > 0 else ""
+    head_limit = max(16, limit - len(suffix))
+    if len(first) > head_limit:
+        first = first[:head_limit - 1] + "…"
+    return first + suffix
+
+
+def _acp_content_text(content: Any) -> tuple[bool, str]:
+    """从 ACP ToolCallContent 列表提取可读文本,并返回是否明确携带了内容块。"""
+    if isinstance(content, str):
+        return True, content
+    if not isinstance(content, list) or not content:
+        return False, ""
+    parts: list[str] = []
+    has_block = False
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type == "content":
+            inner = item.get("content")
+            if isinstance(inner, dict) and inner.get("type") == "text":
+                has_block = True
+                text = inner.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+        elif item_type == "text":
+            has_block = True
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        elif item_type == "diff":
+            path = str(item.get("path") or "").strip()
+            if path:
+                has_block = True
+                parts.append(f"diff: {path}")
+    return has_block, "\n".join(parts)
+
+
+def _acp_raw_output_text(raw_output: Any) -> str:
+    if raw_output is None:
+        return ""
+    if isinstance(raw_output, str):
+        return raw_output
+    if isinstance(raw_output, dict):
+        for key in ("output", "text", "message", "error", "stdout"):
+            value = raw_output.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+        return json.dumps(raw_output, ensure_ascii=False, default=str)
+    return json.dumps(raw_output, ensure_ascii=False, default=str)
+
+
+def _acp_exit_code(raw_output: Any) -> Optional[int]:
+    if not isinstance(raw_output, dict):
+        return None
+    for key in ("exit_code", "exitCode"):
+        value = raw_output.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _acp_sanitize_input(raw_input: Any, limit: int = _TOOL_INPUT_LIMIT) -> Any:
+    """裁剪超大工具参数,同时保留多行命令的原始换行结构。"""
+    if raw_input is None:
+        return None
+    if isinstance(raw_input, str):
+        return raw_input if len(raw_input) <= limit else raw_input[:limit] + "\n…(已截断)"
+    if isinstance(raw_input, dict):
+        return {
+            key: (value if not isinstance(value, str) or len(value) <= limit
+                  else value[:limit] + "\n…(已截断)")
+            for key, value in raw_input.items()
+        }
+    return raw_input
+
+
 def _new_assembler():
     """延迟导入 OutputAssembler,避免 acp <-> adapters <-> native 初始化环。"""
     from .native import OutputAssembler
@@ -249,6 +350,7 @@ class _AcpClient:
         self._write_lock = threading.Lock()
         self._detached_lock = threading.Lock()
         self._tool_inputs: dict[str, dict] = {}
+        self._tool_calls: dict[str, dict] = {}
         self._detached_launchers: set[str] = set()
         self._detached_tasks: dict[str, str] = {}
         # 客户端终端与自唤醒缓冲。_turn_active 默认 True:一次性调用与
@@ -298,6 +400,7 @@ class _AcpClient:
         self._raw_emit = emit or (lambda kind, text: None)
         with self._detached_lock:
             self._tool_inputs = {}
+            self._tool_calls = {}
             self._detached_launchers = set()
             self._detached_tasks = {}
 
@@ -404,25 +507,131 @@ class _AcpClient:
                 if kind == "tool_call" and not from_subagent:
                     self.finish_message()
                 self._record_tool_update(update)
-                label = update.get("title") or update.get("toolCallId") or ""
-                status = update.get("status") or ""
-                if label or status:
-                    self.emit("tool", f"{label} {status}".strip() + "\n")
+                for ev_kind, ev_text in self._format_tool_events(kind, update):
+                    self.emit(ev_kind, ev_text)
+
+    def _format_tool_events(self, kind: str, update: dict) -> list[tuple[str, str]]:
+        """把 ACP tool_call / tool_call_update 归一为结构化 JSON tool/tool_result 事件。
+
+        按 toolCallId 跟踪同一调用的生命周期:
+        - tool_call / 携带新标题或新 rawInput 的 tool_call_update 发结构化 tool 事件,
+          多行标题在源头规整为单行 summary,完整多行命令留在 input;
+        - 无新信息的中间状态心跳(如重复 in_progress)去重不刷屏;
+        - completed / failed 终态发结构化 tool_result,按 call_id 精确收口并展示输出/错误。
+        """
+        call_id = str(update.get("toolCallId") or "").strip()
+        title = str(update.get("title") or "").strip()
+        tool_kind = str(update.get("kind") or "").strip()
+        status = str(update.get("status") or "").strip().lower()
+        raw_input = update.get("rawInput")
+        has_input = raw_input is not None and raw_input != {} and raw_input != ""
+        is_terminal = status in ("completed", "failed")
+
+        if not call_id and not title and not status and not has_input:
+            return []
+
+        with self._detached_lock:
+            entry = self._tool_calls.get(call_id) if call_id else None
+            if entry is None:
+                if (title and "\n" not in title and "\r" not in title
+                        and not any(ch.isspace() for ch in title)
+                        and len(title) <= 48):
+                    name = title
+                elif tool_kind:
+                    name = tool_kind
+                elif (title and "\n" not in title and "\r" not in title
+                        and len(title) <= 48):
+                    name = title
+                else:
+                    name = "tool"
+                entry = {
+                    "name": name,
+                    "title": title,
+                    "input": None,
+                    "emitted_sig": None,
+                    "emitted_tool": False,
+                }
+                if call_id and not is_terminal:
+                    self._tool_calls[call_id] = entry
+            else:
+                if entry["name"] == "tool" and tool_kind:
+                    entry["name"] = tool_kind
+                if title:
+                    entry["title"] = title
+
+            if has_input:
+                entry["input"] = _acp_sanitize_input(raw_input)
+            elif (entry["input"] is None and entry["title"]
+                  and ("\n" in entry["title"] or "\r" in entry["title"]
+                       or len(entry["title"]) > 72)):
+                entry["input"] = _acp_sanitize_input(entry["title"])
+
+            name = entry["name"]
+            summary = _single_line_title(entry["title"]) if entry["title"] else ""
+            input_val = entry["input"]
+
+            events: list[tuple[str, str]] = []
+            should_emit_tool = (
+                kind == "tool_call"
+                or (not is_terminal and (bool(title) or has_input))
+            )
+            if should_emit_tool:
+                tool_payload: dict[str, Any] = {"name": name}
+                if call_id:
+                    tool_payload["call_id"] = call_id
+                if summary and summary != name:
+                    tool_payload["summary"] = summary
+                if input_val is not None:
+                    tool_payload["input"] = input_val
+                encoded = json.dumps(tool_payload, ensure_ascii=False)
+                if encoded != entry["emitted_sig"]:
+                    entry["emitted_sig"] = encoded
+                    entry["emitted_tool"] = True
+                    events.append(("tool", encoded))
+
+            if is_terminal:
+                if call_id:
+                    self._tool_calls.pop(call_id, None)
+                has_content, content_text = _acp_content_text(update.get("content"))
+                raw_output = update.get("rawOutput")
+                out_text = (content_text if has_content
+                            else _acp_raw_output_text(raw_output))
+                if not out_text and title and title != name and kind == "tool_call_update":
+                    out_text = _single_line_title(title, limit=200)
+                out_text = out_text[:_TOOL_OUTPUT_LIMIT]
+                exit_code = _acp_exit_code(raw_output)
+                result_payload: dict[str, Any] = {
+                    "name": name,
+                    "output": out_text,
+                }
+                if call_id:
+                    result_payload["call_id"] = call_id
+                if status == "failed":
+                    err_text = (out_text or _acp_raw_output_text(raw_output)
+                                or "执行失败")[:_TOOL_OUTPUT_LIMIT]
+                    result_payload["error"] = err_text
+                    if result_payload["output"] == err_text:
+                        result_payload["output"] = ""
+                elif exit_code is not None and exit_code != 0:
+                    result_payload["error"] = f"退出码 {exit_code}"
+                events.append(("tool_result",
+                               json.dumps(result_payload, ensure_ascii=False)))
+
+            return events
 
     def _buffer_wake_update(self, kind: str, content: dict, update: dict,
                             from_subagent: bool = False) -> None:
         text = (str(content.get("text") or "")
                 if isinstance(content, dict) else "")
+        events: list[tuple[str, str]] = []
         if kind == "agent_message_chunk" and text:
-            event = ("text", text)
+            events = [("text", text)]
         elif kind == "agent_thought_chunk" and text:
-            event = ("thinking", text)
+            events = [("thinking", text)]
         elif kind in ("tool_call", "tool_call_update"):
-            label = update.get("title") or update.get("toolCallId") or ""
-            status = update.get("status") or ""
-            if not label and not status:
+            events = self._format_tool_events(kind, update)
+            if not events and not update.get("toolCallId"):
                 return
-            event = ("tool", f"{label} {status}".strip() + "\n")
         else:
             return
         # 主代理的模型输出说明自发 turn 已经开始:先落成运行、签发令牌,
@@ -436,7 +645,7 @@ class _AcpClient:
                 if not emitted:
                     self._touch_wake_locked()
                     return
-                event = ("text", emitted)
+                events = [("text", emitted)]
                 self._wake_chunks.append(emitted)
             elif kind == "tool_call" and not from_subagent:
                 self._wake_assembler.finish_message()
@@ -446,13 +655,15 @@ class _AcpClient:
                     self._wake_open_tools.discard(call_id)
                 else:
                     self._wake_open_tools.add(call_id)
-            self._wake_last_kind = event[0]
+            if events:
+                self._wake_last_kind = events[-1][0]
             emit = self._wake_emit
-            if emit is None:
-                self._wake_events.append(event)
+            if emit is None and events:
+                self._wake_events.extend(events)
             self._touch_wake_locked()
-        if emit is not None:
-            self._emit_wake(emit, *event)
+        if emit is not None and events:
+            for ev_kind, ev_text in events:
+                self._emit_wake(emit, ev_kind, ev_text)
 
     def _touch_wake_locked(self) -> None:
         """记一次自发 turn 活动并确保有静默看门狗;调用方持有 _wake_lock。"""
