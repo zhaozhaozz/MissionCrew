@@ -509,6 +509,9 @@ function switchTab(tab, options = {}) {
   }
   currentTab = tab;
   if (previousTab !== tab) configChatSelection = null;
+  if (previousTab === "repos" && tab !== "repos" && typeof closeRepoRemotesPopover === "function") {
+    closeRepoRemotesPopover("page");
+  }
   // 看板自己取数;任务列表(直链详情等用)不参与其他页面的轮询,进入看板时拉一次
   if (tab === "board" && previousTab !== "board") {
     renderBoard();

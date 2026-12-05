@@ -1170,6 +1170,105 @@ def test_repo_browser_git_fetch_uses_project_github_env_and_redacts_secrets(seed
     assert "GIT_CONFIG_COUNT" in captured_env
     assert secret not in resp.json()["detail"]
 
+    # /git/remotes 与 /overview 中的远程 URL 同样不能泄漏内嵌 token
+    rem_resp = client.get(f"/api/projects/webshop/resources/{rid}/git/remotes")
+    assert rem_resp.status_code == 200
+    assert secret not in rem_resp.text
+    assert "***@" in rem_resp.json()["remotes"][0]["url"]
+
+    ov_resp = client.get(f"/api/projects/webshop/resources/{rid}/overview")
+    assert ov_resp.status_code == 200
+    assert secret not in ov_resp.text
+
+
+def test_repo_browser_git_remotes_list_and_single_remote_fetch(seeded, tmp_path):
+    client = _client(seeded)
+
+    # 准备两个独立裸仓: origin 与 upstream
+    bare_origin = tmp_path / "origin.git"
+    bare_upstream = tmp_path / "upstream.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare_origin)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare_upstream)], check=True)
+
+    pusher = tmp_path / "pusher"
+    _init_git_repo(pusher, branch="main")
+    _git(pusher, "remote", "add", "origin", str(bare_origin))
+    _git(pusher, "remote", "add", "upstream", str(bare_upstream))
+    _commit_file(pusher, "README.md", "# Base\n", "base")
+    _git(pusher, "push", "-q", "-u", "origin", "main")
+    _git(pusher, "push", "-q", "upstream", "main")
+
+    # 本地仓从 origin 克隆,再添加 upstream 并设置不同的 push url
+    local = tmp_path / "multi-remote-repo"
+    subprocess.run(["git", "clone", "-q", str(bare_origin), str(local)], check=True)
+    _git(local, "remote", "add", "upstream", str(bare_upstream))
+    _git(local, "remote", "set-url", "--push", "upstream", "git@example.com:push-only/upstream.git")
+    _git(local, "fetch", "-q", "upstream")
+
+    rid = client.post("/api/projects/webshop/resources", json={"target": str(local)}).json()["id"]
+
+    # 1. GET /git/remotes 列出全部远端、分支数、上游标记及不同的 push_url
+    r_list = client.get(f"/api/projects/webshop/resources/{rid}/git/remotes")
+    assert r_list.status_code == 200
+    data = r_list.json()
+    assert data["branch"] == "main"
+    assert data["upstream_remote"] == "origin"
+    by_name = {item["name"]: item for item in data["remotes"]}
+    assert list(by_name.keys()) == ["origin", "upstream"]
+    assert by_name["origin"]["is_upstream"] is True
+    assert by_name["origin"]["branch_count"] == 1
+    assert by_name["origin"]["push_url"] == ""
+    assert by_name["upstream"]["is_upstream"] is False
+    assert by_name["upstream"]["branch_count"] == 1
+    assert by_name["upstream"]["push_url"] == "git@example.com:push-only/upstream.git"
+
+    # 2. 分别向 origin 和 upstream 推送不同的新分支
+    _git(pusher, "checkout", "-q", "-b", "feat/origin-only")
+    _commit_file(pusher, "orig.txt", "from origin\n", "origin branch")
+    _git(pusher, "push", "-q", "origin", "feat/origin-only")
+
+    _git(pusher, "checkout", "-q", "main")
+    _git(pusher, "checkout", "-q", "-b", "feat/upstream-only")
+    _commit_file(pusher, "up.txt", "from upstream\n", "upstream branch")
+    _git(pusher, "push", "-q", "upstream", "feat/upstream-only")
+
+    # 3. 仅 fetch upstream -> 拉到 upstream/feat/upstream-only,不会拉取 origin/feat/origin-only
+    r_up = client.post(
+        f"/api/projects/webshop/resources/{rid}/git/fetch",
+        json={"remote": "upstream"},
+    )
+    assert r_up.status_code == 200
+    d_up = r_up.json()
+    assert d_up["remotes"] == ["upstream"]
+    assert any(u["local_ref"] == "upstream/feat/upstream-only" for u in d_up["updated_refs"])
+
+    ok_up = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": "up.txt", "revision": "upstream/feat/upstream-only"},
+    )
+    assert ok_up.status_code == 200
+    assert ok_up.json()["file"]["content"] == "from upstream\n"
+
+    missing_orig = client.get(
+        f"/api/projects/webshop/resources/{rid}/inspect",
+        params={"path": "orig.txt", "revision": "origin/feat/origin-only"},
+    )
+    assert missing_orig.status_code == 404
+
+    # /git/remotes 的 branch_count 实时更新(upstream 变为 2,origin 仍为 1)
+    r_list2 = client.get(f"/api/projects/webshop/resources/{rid}/git/remotes").json()
+    by_name2 = {item["name"]: item for item in r_list2["remotes"]}
+    assert by_name2["upstream"]["branch_count"] == 2
+    assert by_name2["origin"]["branch_count"] == 1
+
+    # 4. 无远程的仓库调用 GET /git/remotes 返回空列表(200)
+    no_remote = _init_git_repo(tmp_path / "no-rem-list", branch="main")
+    _commit_file(no_remote, "a.txt", "x\n", "init")
+    rid_no = client.post("/api/projects/webshop/resources", json={"target": str(no_remote)}).json()["id"]
+    r_empty = client.get(f"/api/projects/webshop/resources/{rid_no}/git/remotes")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["remotes"] == []
+
 
 def test_repo_browser_fetch_ui_actions_and_drawer_retry():
     web_js = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js"
@@ -1180,12 +1279,17 @@ const assert = require("assert");
 
 const apiCalls = [];
 const toasts = [];
+const docListeners = {};
 let drawerInspectCalls = 0;
 const elements = {};
 function makeEl(id = "") {
+  const attrs = {};
   return {
     id, hidden: false, innerHTML: "", value: "", style: {},
     dataset: {}, disabled: false, textContent: "",
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    getBoundingClientRect() { return { top: 40, bottom: 72, left: 900, right: 1020, width: 120, height: 32 }; },
     querySelectorAll() { return []; },
     querySelector() { return null; },
     classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
@@ -1194,6 +1298,8 @@ function makeEl(id = "") {
 elements["repo-view"] = makeEl("repo-view");
 elements["repo-drawer"] = makeEl("repo-drawer");
 elements["repo-drawer-backdrop"] = makeEl("repo-drawer-backdrop");
+elements["repo-remotes-pop"] = makeEl("repo-remotes-pop");
+elements["repo-remotes-pop"].hidden = true;
 
 const context = {
   console, setTimeout, clearTimeout, URLSearchParams, Map, Set, Number, Math, Date, JSON, Promise,
@@ -1204,9 +1310,9 @@ const context = {
     getElementById(id) { return elements[id] || null; },
     querySelectorAll() { return []; },
     querySelector() { return null; },
-    addEventListener() {},
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
   },
-  window: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} },
+  window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
   history: { pushState() {}, replaceState() {} },
   overview: { projects: [{ id: "webshop", repos: [{ id: "app", name: "app", kind: "git", path: "/tmp/app" }] }] },
   currentProject: "webshop",
@@ -1229,23 +1335,51 @@ const context = {
   renderGitGraphSvg: () => "",
   async api(method, url, body) {
     apiCalls.push([method, url, body || null]);
+    if (url.includes("/git/remotes")) {
+      return {
+        git_repo: "",
+        repo_name: "app",
+        branch: "main",
+        upstream_remote: "origin",
+        remotes: [
+          { name: "origin", url: "https://github.com/acme/app.git", push_url: "", branch_count: 3, is_upstream: true },
+          { name: "upstream", url: "https://github.com/upstream/app.git", push_url: "", branch_count: 2, is_upstream: false },
+        ],
+      };
+    }
     if (url.endsWith("/git/fetch")) {
+      const target = body && body.remote ? body.remote : "";
+      if (target === "upstream") {
+        return {
+          ok: true, up_to_date: false, updated_count: 1,
+          remotes: ["upstream"],
+          updated_refs: [{ local_ref: "upstream/feat-x", kind: "new" }],
+        };
+      }
+      if (target === "origin") {
+        return {
+          ok: true, up_to_date: true, updated_count: 0,
+          remotes: ["origin"],
+          updated_refs: [],
+        };
+      }
       return {
         ok: true, up_to_date: false, updated_count: 1,
+        remotes: ["origin", "upstream"],
         updated_refs: [{ local_ref: "origin/feat-x", kind: "new" }],
       };
     }
     if (url.includes("/inspect?")) {
       drawerInspectCalls += 1;
       if (drawerInspectCalls === 1) {
-        const err = new Error("在分支/提交 origin/feat-x 中找不到路径: src/a.py");
+        const err = new Error("在分支/提交 upstream/feat-x 中找不到路径: src/a.py");
         err.detail = err.message;
         throw err;
       }
       return {
         kind: "file",
         resource: { id: "app", name: "app", kind: "git", path: "/tmp/app" },
-        revision: "origin/feat-x",
+        revision: "upstream/feat-x",
         git_repo: "",
         file: { path: "src/a.py", name: "a.py", kind: "text", content: "print(1)\n", size: 9, lines: 1, language: "python", git_repo: "" },
       };
@@ -1253,7 +1387,14 @@ const context = {
     if (url.includes("/overview")) {
       return {
         path_exists: true, remote_only: false, browse_root: "/tmp/app", main_root: "/tmp/app",
-        git_repos: [{ rel_path: "", name: "app", branch: "main", ahead: 0, behind: 1, remotes: [{ name: "origin", url: "https://x" }], status_counts: { total: 0 } }],
+        git_repos: [{
+          rel_path: "", name: "app", branch: "main", upstream: "origin/main", ahead: 0, behind: 1,
+          remotes: [
+            { name: "origin", url: "https://github.com/acme/app.git" },
+            { name: "upstream", url: "https://github.com/upstream/app.git" },
+          ],
+          status_counts: { total: 0 },
+        }],
         worktrees: [], readme_path: null,
       };
     }
@@ -1265,25 +1406,59 @@ vm.createContext(context);
 vm.runInContext(fs.readFileSync(process.argv[1] + "/repo-browser.js", "utf8"), context);
 
 (async () => {
-  // 1. 抽屉打开一个本地尚无的远程分支文件 -> 失败后呈现 Fetch 按钮 -> 点击 fetchRepoDrawerGit 后自动重试成功
+  // 1. 抽屉打开一个本地尚无的远程分支文件 -> 顶栏渲染 Remotes 按钮,错误区仍保留 Fetch 后重试
   await context.openRepoPreviewDrawer({
-    projectId: "webshop", repoId: "app", path: "src/a.py", revision: "origin/feat-x",
+    projectId: "webshop", repoId: "app", path: "src/a.py", revision: "upstream/feat-x",
   });
-  assert.ok(elements["repo-drawer"].innerHTML.includes("fetchRepoDrawerGit"));
+  assert.ok(elements["repo-drawer"].innerHTML.includes("toggleRepoRemotesPopover('drawer')"));
+  assert.ok(elements["repo-drawer"].innerHTML.includes("Remotes"));
   assert.ok(elements["repo-drawer"].innerHTML.includes("Fetch 后重试"));
 
-  await context.fetchRepoDrawerGit();
-  assert.ok(apiCalls.some(([m, u, b]) => m === "POST" && u.endsWith("/resources/app/git/fetch") && b.path === "src/a.py"));
-  assert.ok(toasts.some(([msg, t]) => t === "success" && msg.includes("origin/feat-x")));
+  // 打开抽屉的 Remotes 小弹窗 -> 加载并展示所有远端 + Fetch 全部按钮
+  await context.toggleRepoRemotesPopover("drawer");
+  assert.strictEqual(elements["repo-remotes-pop"].hidden, false);
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("origin"));
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("upstream"));
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("Fetch 全部"));
+  assert.ok(apiCalls.some(([m, u]) => m === "GET" && u.includes("/resources/app/git/remotes") && u.includes("path=src%2Fa.py")));
+
+  // 点击 upstream 远端单独 fetch -> 带 remote:"upstream" 发起请求并自动重试打开预览成功
+  await context.fetchRepoRemote("upstream");
+  assert.ok(apiCalls.some(([m, u, b]) => m === "POST" && u.endsWith("/resources/app/git/fetch") && b.path === "src/a.py" && b.remote === "upstream"));
+  assert.ok(toasts.some(([msg, t]) => t === "success" && msg.includes("upstream") && msg.includes("upstream/feat-x")));
   assert.strictEqual(drawerInspectCalls, 2);
   assert.ok(elements["repo-drawer"].innerHTML.includes("print(1)"));
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("已更新 upstream/feat-x"));
 
-  // 2. 正式代码仓页顶栏渲染 ↓ Fetch 按钮并可触发 fetch + refresh
+  // 按一次 Escape 只关闭 Remotes 弹窗,不关闭抽屉
+  for (const fn of (docListeners.keydown || [])) fn({ key: "Escape" });
+  assert.strictEqual(elements["repo-remotes-pop"].hidden, true);
+  assert.strictEqual(elements["repo-drawer"].hidden, false);
+
+  // 2. 正式代码仓页顶栏渲染 Remotes 按钮并可在弹窗中按单个远端或全部 fetch
   vm.runInContext('repoState.projectId = "webshop"; repoState.repoId = "app";', context);
   await context.loadRepoBrowserData();
-  assert.ok(elements["repo-view"].innerHTML.includes("fetchRepoGit()"));
-  await context.fetchRepoGit();
-  assert.strictEqual(apiCalls.filter(([m, u]) => m === "POST" && u.endsWith("/git/fetch")).length, 2);
+  assert.ok(elements["repo-view"].innerHTML.includes("toggleRepoRemotesPopover('page')"));
+  assert.ok(elements["repo-view"].innerHTML.includes("Remotes"));
+  assert.ok(!elements["repo-view"].innerHTML.includes("onclick=\"fetchRepoGit()\""));
+
+  await context.toggleRepoRemotesPopover("page");
+  assert.strictEqual(elements["repo-remotes-pop"].hidden, false);
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("https://github.com/acme/app.git"));
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("https://github.com/upstream/app.git"));
+
+  // 点击 origin 单独 fetch
+  await context.fetchRepoRemote("origin");
+  assert.ok(apiCalls.some(([m, u, b]) => m === "POST" && u.endsWith("/git/fetch") && b.remote === "origin"));
+  assert.ok(elements["repo-remotes-pop"].innerHTML.includes("已是最新"));
+
+  // 点击 Fetch 全部 -> 不带 remote
+  await context.fetchRepoRemote("");
+  assert.ok(apiCalls.some(([m, u, b]) => m === "POST" && u.endsWith("/git/fetch") && !b.remote));
+
+  // 再次点击 Remotes 按钮收起弹窗
+  await context.toggleRepoRemotesPopover("page");
+  assert.strictEqual(elements["repo-remotes-pop"].hidden, true);
 
   console.log("FETCH_UI_OK");
 })().catch(e => { console.error(e); process.exit(1); });

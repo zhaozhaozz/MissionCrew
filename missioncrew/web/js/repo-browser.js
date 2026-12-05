@@ -112,6 +112,7 @@ function resetRepoBrowserState() {
   repoState.commitDetail = null;
   repoState.selectedCommitFile = null;
   repoState.commitFileDiff = null;
+  closeRepoRemotesPopover("page");
 }
 
 function buildRepoResourceUrl(projectId, repoId, relPath = "", { worktree = "", rev = "", lines = null } = {}) {
@@ -235,6 +236,7 @@ async function openRepoBrowser(repoId, options = {}) {
     || (options.worktree !== undefined && options.worktree !== repoState.worktree);
 
   if (switchingRepo) {
+    closeRepoRemotesPopover("page");
     repoState.projectId = currentProject;
     repoState.repoId = repoId;
     repoState.worktree = options.worktree ?? "";
@@ -317,9 +319,22 @@ async function refreshRepoBrowser() {
   await loadRepoBrowserData(true);
 }
 
+function _formatFetchRefSummary(refs, totalCount) {
+  const names = (refs || [])
+    .map(item => item.local_ref || item.remote_ref || "")
+    .filter(Boolean);
+  if (!names.length && !totalCount) return "已是最新";
+  const count = totalCount || names.length;
+  const preview = names.slice(0, 2).join("、");
+  return preview
+    ? `已更新 ${preview}${names.length > 2 ? ` 等 ${count} 项` : ""}`
+    : `已更新 ${count} 项引用`;
+}
+
 function _formatGitFetchToast(res) {
+  const remLabel = (res?.remotes || []).length === 1 ? ` (${res.remotes[0]})` : "";
   if (!res || res.up_to_date || !res.updated_count) {
-    return "Git Fetch 完成：远程已是最新";
+    return `Git Fetch${remLabel} 完成：远程已是最新`;
   }
   const refs = (res.updated_refs || [])
     .map(item => item.local_ref || item.remote_ref || "")
@@ -328,7 +343,7 @@ function _formatGitFetchToast(res) {
   const suffix = preview
     ? `（${preview}${refs.length > 2 ? ` 等 ${res.updated_count} 项` : ""}）`
     : `（${res.updated_count} 项引用更新）`;
-  return `Git Fetch 完成${suffix}`;
+  return `Git Fetch${remLabel} 完成${suffix}`;
 }
 
 function _syncRepoFetchButtons() {
@@ -340,24 +355,28 @@ function _syncRepoFetchButtons() {
   });
 }
 
-async function fetchRepoGit({ useRevInput = false } = {}) {
+async function fetchRepoGit({ remote = "", useRevInput = false } = {}) {
   if (!currentProject || !repoState.repoId || repoState.gitFetching) return;
   const projectId = currentProject;
   const repoId = repoState.repoId;
   const gitRepo = repoState.selectedGitRepo || "";
   const worktree = repoState.worktree || "";
+  const targetRemote = String(remote || "").trim();
   if (useRevInput) {
     const revInput = document.getElementById("repo-file-rev-input");
     if (revInput) repoState.selectedFileRev = String(revInput.value || "").trim();
   }
   repoState.gitFetching = true;
   _syncRepoFetchButtons();
+  _syncRepoRemotesTriggerState();
   let ok = false;
   try {
+    const payload = { git_repo: gitRepo, worktree };
+    if (targetRemote) payload.remote = targetRemote;
     const res = await api(
       "POST",
       `${repoBaseApiUrl(projectId, repoId)}/git/fetch`,
-      { git_repo: gitRepo, worktree },
+      payload,
     );
     toast(_formatGitFetchToast(res), "success", 4000);
     ok = true;
@@ -366,10 +385,457 @@ async function fetchRepoGit({ useRevInput = false } = {}) {
   } finally {
     repoState.gitFetching = false;
     _syncRepoFetchButtons();
+    _syncRepoRemotesTriggerState();
   }
   if (ok && currentProject === projectId && repoState.repoId === repoId) {
     await refreshRepoBrowser();
   }
+}
+
+/* ---- Remotes 小弹窗(代码仓页与预览侧栏共用) ---- */
+const repoRemotesPop = {
+  open: false,
+  source: "",           // "page" | "drawer"
+  projectId: null,
+  repoId: null,
+  gitRepo: "",
+  worktree: "",
+  path: "",
+  repoName: "",
+  branch: "",
+  remotes: [],          // [{ name, url, push_url, branch_count, is_upstream }]
+  loading: false,
+  error: "",
+  fetchingRemote: null, // null | "__all__" | "<remote-name>"
+  results: {},          // { [remoteName]: { ok, text } }
+  _token: 0,
+};
+
+function _repoRemotesTargetKey(ctx) {
+  return JSON.stringify([
+    ctx?.projectId || "",
+    ctx?.repoId || "",
+    ctx?.gitRepo || "",
+    ctx?.worktree || "",
+    ctx?.path || "",
+  ]);
+}
+
+function _getRepoRemotesTriggerEl(source = repoRemotesPop.source) {
+  if (source === "page") return document.getElementById("repo-remotes-btn");
+  if (source === "drawer") return document.getElementById("repo-drawer-remotes-btn");
+  return null;
+}
+
+function _repoRemotesTriggerLabel(count, busy) {
+  if (busy) return "Remotes · 拉取中…";
+  return count > 0
+    ? `Remotes<span class="repo-remotes-badge">${count}</span>`
+    : "Remotes";
+}
+
+function _syncRepoRemotesTriggerState() {
+  const pageBtn = document.getElementById("repo-remotes-btn");
+  if (pageBtn) {
+    const active = repoRemotesPop.open && repoRemotesPop.source === "page";
+    const busy = repoState.gitFetching
+      || (repoRemotesPop.source === "page" && repoRemotesPop.fetchingRemote !== null);
+    const count = (activeGitRepoObj()?.remotes || []).length;
+    pageBtn.classList.toggle("active", active);
+    pageBtn.setAttribute?.("aria-expanded", String(active));
+    pageBtn.innerHTML = _repoRemotesTriggerLabel(count, busy);
+  }
+  const drawerBtn = document.getElementById("repo-drawer-remotes-btn");
+  if (drawerBtn) {
+    const active = repoRemotesPop.open && repoRemotesPop.source === "drawer";
+    const busy = repoDrawer.fetching
+      || (repoRemotesPop.source === "drawer" && repoRemotesPop.fetchingRemote !== null);
+    const sameDrawer = repoRemotesPop.source === "drawer"
+      && repoRemotesPop.projectId === repoDrawer.projectId
+      && repoRemotesPop.repoId === repoDrawer.repoId;
+    const count = sameDrawer ? repoRemotesPop.remotes.length : 0;
+    drawerBtn.classList.toggle("active", active);
+    drawerBtn.setAttribute?.("aria-expanded", String(active));
+    drawerBtn.innerHTML = _repoRemotesTriggerLabel(count, busy);
+  }
+  if (repoRemotesPop.open) {
+    positionRepoRemotesPopover();
+  }
+}
+
+function positionRepoRemotesPopover() {
+  const pop = document.getElementById("repo-remotes-pop");
+  const btn = _getRepoRemotesTriggerEl();
+  if (!pop || !btn || !repoRemotesPop.open || typeof btn.getBoundingClientRect !== "function") return;
+  const rect = btn.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0 && rect.bottom === 0 && rect.right === 0)) return;
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const popWidth = Math.min(380, Math.max(240, vw - 24));
+  const rawRight = Math.max(8, Math.round(vw - rect.right));
+  const maxRight = Math.max(8, vw - popWidth - 12);
+  const right = Math.min(rawRight, maxRight);
+  pop.style.top = `${Math.round(rect.bottom + 6)}px`;
+  pop.style.right = `${right}px`;
+  pop.style.maxHeight = `${Math.max(160, Math.round(vh - rect.bottom - 18))}px`;
+}
+
+function closeRepoRemotesPopover(onlySource = "") {
+  if (!repoRemotesPop.open) return;
+  if (onlySource && repoRemotesPop.source !== onlySource) return;
+  repoRemotesPop.open = false;
+  repoRemotesPop._token += 1;
+  const pop = document.getElementById("repo-remotes-pop");
+  if (pop) {
+    pop.hidden = true;
+    pop.innerHTML = "";
+  }
+  _syncRepoRemotesTriggerState();
+}
+
+async function toggleRepoRemotesPopover(source = "page") {
+  if (repoRemotesPop.open && repoRemotesPop.source === source) {
+    closeRepoRemotesPopover();
+    return;
+  }
+  let ctx = null;
+  let seedRemotes = [];
+  let seedRepoName = "";
+  let seedBranch = "";
+  let hasSeed = false;
+
+  if (source === "page") {
+    if (!currentProject || !repoState.repoId) return;
+    const activeGit = activeGitRepoObj();
+    ctx = {
+      projectId: currentProject,
+      repoId: repoState.repoId,
+      gitRepo: repoState.selectedGitRepo || "",
+      worktree: repoState.worktree || "",
+      path: "",
+    };
+    if (activeGit) {
+      hasSeed = true;
+      const upRem = activeGit.upstream ? String(activeGit.upstream).split("/")[0] : "";
+      seedRemotes = (activeGit.remotes || []).map(r => ({
+        name: r.name,
+        url: r.url || "",
+        push_url: r.push_url || "",
+        branch_count: typeof r.branch_count === "number" ? r.branch_count : null,
+        is_upstream: Boolean(r.is_upstream || (upRem && r.name === upRem)),
+      }));
+      seedRepoName = activeGit.name || "";
+      seedBranch = activeGit.branch || "";
+    }
+  } else if (source === "drawer") {
+    if (!repoDrawer.open || !repoDrawer.projectId || !repoDrawer.repoId) return;
+    ctx = {
+      projectId: repoDrawer.projectId,
+      repoId: repoDrawer.repoId,
+      gitRepo: repoDrawer.data?.git_repo || repoDrawer.data?.file?.git_repo || "",
+      worktree: repoDrawer.worktree || "",
+      path: repoDrawer.path || "",
+    };
+    if (repoState.overview && repoState.projectId === ctx.projectId
+        && repoState.repoId === ctx.repoId && repoState.worktree === ctx.worktree) {
+      const repos = repoState.overview.git_repos || [];
+      const match = ctx.gitRepo
+        ? repos.find(r => r.rel_path === ctx.gitRepo)
+        : (repos.length === 1 ? repos[0] : null);
+      if (match) {
+        hasSeed = true;
+        const upRem = match.upstream ? String(match.upstream).split("/")[0] : "";
+        seedRemotes = (match.remotes || []).map(r => ({
+          name: r.name,
+          url: r.url || "",
+          push_url: r.push_url || "",
+          branch_count: typeof r.branch_count === "number" ? r.branch_count : null,
+          is_upstream: Boolean(r.is_upstream || (upRem && r.name === upRem)),
+        }));
+        seedRepoName = match.name || "";
+        seedBranch = match.branch || "";
+      }
+    }
+  } else {
+    return;
+  }
+
+  const prevKey = _repoRemotesTargetKey(repoRemotesPop);
+  const nextKey = _repoRemotesTargetKey(ctx);
+  const changed = prevKey !== nextKey || repoRemotesPop.source !== source;
+
+  repoRemotesPop.open = true;
+  repoRemotesPop.source = source;
+  repoRemotesPop.projectId = ctx.projectId;
+  repoRemotesPop.repoId = ctx.repoId;
+  repoRemotesPop.gitRepo = ctx.gitRepo;
+  repoRemotesPop.worktree = ctx.worktree;
+  repoRemotesPop.path = ctx.path;
+  repoRemotesPop.repoName = seedRepoName;
+  repoRemotesPop.branch = seedBranch;
+  repoRemotesPop.error = "";
+  if (changed) {
+    repoRemotesPop.results = {};
+  }
+  if (hasSeed) {
+    repoRemotesPop.remotes = seedRemotes;
+    repoRemotesPop.loading = false;
+  } else if (changed) {
+    repoRemotesPop.remotes = [];
+    repoRemotesPop.loading = true;
+  }
+
+  renderRepoRemotesPopover();
+  _syncRepoRemotesTriggerState();
+  await loadRepoRemotesList({ silent: hasSeed });
+}
+
+async function loadRepoRemotesList({ silent = false } = {}) {
+  if (!repoRemotesPop.open || !repoRemotesPop.projectId || !repoRemotesPop.repoId) return;
+  const token = ++repoRemotesPop._token;
+  const { projectId, repoId, gitRepo, worktree, path } = repoRemotesPop;
+  if (!silent) {
+    repoRemotesPop.loading = true;
+    repoRemotesPop.error = "";
+    renderRepoRemotesPopover();
+  }
+  try {
+    const params = new URLSearchParams();
+    if (gitRepo) params.set("git_repo", gitRepo);
+    if (worktree) params.set("worktree", worktree);
+    if (path) params.set("path", path);
+    const qs = params.toString();
+    const data = await api(
+      "GET",
+      `${repoBaseApiUrl(projectId, repoId)}/git/remotes${qs ? `?${qs}` : ""}`,
+    );
+    if (token !== repoRemotesPop._token || !repoRemotesPop.open) return;
+    repoRemotesPop.loading = false;
+    repoRemotesPop.error = "";
+    repoRemotesPop.remotes = Array.isArray(data?.remotes) ? data.remotes : [];
+    if (data?.git_repo !== undefined) repoRemotesPop.gitRepo = data.git_repo;
+    if (data?.repo_name) repoRemotesPop.repoName = data.repo_name;
+    if (data?.branch !== undefined) repoRemotesPop.branch = data.branch;
+    if (repoRemotesPop.source === "page") {
+      const activeGit = activeGitRepoObj();
+      if (activeGit && activeGit.rel_path === repoRemotesPop.gitRepo) {
+        activeGit.remotes = repoRemotesPop.remotes;
+      }
+    }
+    renderRepoRemotesPopover();
+    _syncRepoRemotesTriggerState();
+  } catch (err) {
+    if (token !== repoRemotesPop._token || !repoRemotesPop.open) return;
+    repoRemotesPop.loading = false;
+    if (!silent || !repoRemotesPop.remotes.length) {
+      repoRemotesPop.error = err?.detail || err?.message || "读取远程仓库列表失败";
+    }
+    renderRepoRemotesPopover();
+  }
+}
+
+async function fetchRepoRemote(remoteName = "") {
+  const targetRemote = String(remoteName || "").trim();
+  const source = repoRemotesPop.source;
+  const projectId = repoRemotesPop.projectId;
+  const repoId = repoRemotesPop.repoId;
+  if (!projectId || !repoId || !source) return;
+  if (repoRemotesPop.fetchingRemote !== null) return;
+  if (source === "page" && repoState.gitFetching) return;
+  if (source === "drawer" && repoDrawer.fetching) return;
+
+  const gitRepo = repoRemotesPop.gitRepo || "";
+  const worktree = repoRemotesPop.worktree || "";
+  const path = repoRemotesPop.path || "";
+  const targetKey = _repoRemotesTargetKey(repoRemotesPop);
+
+  // 若在错误重试态输入了分支/提交,同步读取以便拉取后立即按新输入重试
+  let drawerRev = repoDrawer.revision || "";
+  if (source === "page" && repoState.fileError) {
+    const revInput = document.getElementById("repo-file-rev-input");
+    if (revInput) repoState.selectedFileRev = String(revInput.value || "").trim();
+  } else if (source === "drawer" && repoDrawer.error) {
+    const revInput = document.getElementById("repo-drawer-rev-input");
+    if (revInput) drawerRev = String(revInput.value || "").trim();
+  }
+
+  repoRemotesPop.fetchingRemote = targetRemote || "__all__";
+  repoRemotesPop.error = "";
+  if (targetRemote) delete repoRemotesPop.results[targetRemote];
+  else repoRemotesPop.results = {};
+  if (source === "page") repoState.gitFetching = true;
+  else if (source === "drawer") repoDrawer.fetching = true;
+  _syncRepoFetchButtons();
+  _syncRepoDrawerFetchButtons();
+  _syncRepoRemotesTriggerState();
+  renderRepoRemotesPopover();
+
+  const payload = { git_repo: gitRepo, worktree };
+  if (path) payload.path = path;
+  if (targetRemote) payload.remote = targetRemote;
+
+  let ok = false;
+  try {
+    const res = await api(
+      "POST",
+      `${repoBaseApiUrl(projectId, repoId)}/git/fetch`,
+      payload,
+    );
+    toast(_formatGitFetchToast(res), "success", 4000);
+    ok = true;
+    if (_repoRemotesTargetKey(repoRemotesPop) === targetKey) {
+      if (targetRemote) {
+        repoRemotesPop.results[targetRemote] = {
+          ok: true,
+          text: res.up_to_date
+            ? "已是最新"
+            : _formatFetchRefSummary(res.updated_refs, res.updated_count),
+        };
+      } else {
+        const allRefs = res.updated_refs || [];
+        const fetchedNames = (res.remotes && res.remotes.length)
+          ? res.remotes
+          : repoRemotesPop.remotes.map(r => r.name);
+        let matchedAny = false;
+        for (const name of fetchedNames) {
+          const matched = allRefs.filter(item =>
+            String(item.local_ref || "").startsWith(`${name}/`));
+          if (matched.length) matchedAny = true;
+          repoRemotesPop.results[name] = {
+            ok: true,
+            text: matched.length
+              ? _formatFetchRefSummary(matched, matched.length)
+              : "已是最新",
+          };
+        }
+        if (!matchedAny && allRefs.length && fetchedNames.length) {
+          const summary = _formatFetchRefSummary(allRefs, res.updated_count);
+          for (const name of fetchedNames) {
+            repoRemotesPop.results[name] = { ok: true, text: summary };
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (_repoRemotesTargetKey(repoRemotesPop) === targetKey) {
+      const msg = err?.detail || err?.message || "拉取失败";
+      if (targetRemote) {
+        repoRemotesPop.results[targetRemote] = { ok: false, text: msg };
+      } else {
+        repoRemotesPop.error = msg;
+      }
+    }
+  } finally {
+    repoRemotesPop.fetchingRemote = null;
+    if (source === "page") repoState.gitFetching = false;
+    else if (source === "drawer") repoDrawer.fetching = false;
+    _syncRepoFetchButtons();
+    _syncRepoDrawerFetchButtons();
+    _syncRepoRemotesTriggerState();
+    renderRepoRemotesPopover();
+  }
+
+  if (!ok) return;
+  if (source === "page") {
+    if (currentProject === projectId && repoState.repoId === repoId) {
+      await refreshRepoBrowser();
+    }
+  } else if (source === "drawer") {
+    if (repoDrawer.open && repoDrawer.projectId === projectId && repoDrawer.repoId === repoId) {
+      await openRepoPreviewDrawer({
+        projectId, repoId, path, worktree, revision: drawerRev, lines: repoDrawer.lines,
+      });
+    }
+    if (repoState.projectId === projectId && repoState.repoId === repoId && repoState.overview) {
+      void refreshRepoBrowser();
+    }
+  }
+  if (repoRemotesPop.open && _repoRemotesTargetKey(repoRemotesPop) === targetKey) {
+    void loadRepoRemotesList({ silent: true });
+  }
+}
+
+function renderRepoRemotesPopover() {
+  const pop = document.getElementById("repo-remotes-pop");
+  if (!pop) return;
+  if (!repoRemotesPop.open) {
+    pop.hidden = true;
+    pop.innerHTML = "";
+    return;
+  }
+  const remotes = repoRemotesPop.remotes || [];
+  const busy = repoRemotesPop.fetchingRemote !== null
+    || (repoRemotesPop.source === "page" && repoState.gitFetching)
+    || (repoRemotesPop.source === "drawer" && repoDrawer.fetching);
+  const fetchingAll = repoRemotesPop.fetchingRemote === "__all__";
+  const subrepoLabel = repoRemotesPop.gitRepo
+    ? `<div class="repo-remotes-subrepo" title="${esc(repoRemotesPop.gitRepo)}">${GIT_ICON_SVG} <span>${esc(repoRemotesPop.gitRepo)}</span></div>`
+    : "";
+  const fetchAllBtn = remotes.length > 1
+    ? `<button type="button" class="ghost compact repo-remotes-fetch-all"
+         title="对全部远程仓库执行 git fetch --all --prune"
+         ${busy ? "disabled" : ""}
+         onclick="fetchRepoRemote('')">${fetchingAll ? "拉取中…" : "↓ Fetch 全部"}</button>`
+    : "";
+
+  let bodyHtml = "";
+  if (repoRemotesPop.loading && !remotes.length) {
+    bodyHtml = `<div class="repo-remotes-empty muted">正在读取远程仓库…</div>`;
+  } else if (repoRemotesPop.error && !remotes.length) {
+    bodyHtml = `<div class="repo-remotes-error">
+      <span>${esc(repoRemotesPop.error)}</span>
+      <button type="button" class="ghost compact" onclick="loadRepoRemotesList()">重试</button>
+    </div>`;
+  } else if (!remotes.length) {
+    bodyHtml = `<div class="repo-remotes-empty muted">当前 Git 仓库未配置远程仓库</div>`;
+  } else {
+    const errBanner = repoRemotesPop.error
+      ? `<div class="repo-remotes-inline-err">${esc(repoRemotesPop.error)}</div>` : "";
+    const rows = remotes.map(r => {
+      const isFetchingThis = repoRemotesPop.fetchingRemote === r.name || fetchingAll;
+      const resInfo = repoRemotesPop.results?.[r.name];
+      const statusHtml = resInfo
+        ? `<span class="repo-remote-status ${resInfo.ok ? "ok" : "err"}">${resInfo.ok ? "✓" : "✕"} ${esc(resInfo.text)}</span>`
+        : "";
+      const brMeta = typeof r.branch_count === "number" && r.branch_count > 0
+        ? `<span class="repo-remote-branches">${r.branch_count} 分支</span>` : "";
+      return `<li class="repo-remote-item${isFetchingThis ? " fetching" : ""}">
+        <button type="button" class="repo-remote-trigger"
+          data-remote="${esc(r.name)}"
+          title="点击从远程 ${esc(r.name)} 执行 git fetch --prune"
+          ${busy ? "disabled" : ""}
+          onclick="fetchRepoRemote(this.dataset.remote)">
+          <span class="repo-remote-head">
+            <span class="repo-remote-name">${esc(r.name)}</span>
+            ${r.is_upstream ? `<span class="repo-remote-tag">上游</span>` : ""}
+            ${brMeta}
+            <span class="repo-remote-fetch-tag">${isFetchingThis ? "拉取中…" : "↓ Fetch"}</span>
+          </span>
+          <span class="repo-remote-url" title="${esc(r.url || "")}">${esc(r.url || "(无地址)")}</span>
+          ${r.push_url ? `<span class="repo-remote-url repo-remote-push" title="Push: ${esc(r.push_url)}">push: ${esc(r.push_url)}</span>` : ""}
+          ${statusHtml}
+        </button>
+      </li>`;
+    }).join("");
+    bodyHtml = `${errBanner}<ul class="repo-remotes-list">${rows}</ul>`;
+  }
+
+  pop.innerHTML = `
+    <div class="repo-remotes-pop-head">
+      <div class="repo-remotes-title">
+        <b>Remotes</b>
+        ${remotes.length ? `<span class="repo-remotes-count">${remotes.length} 个</span>` : ""}
+      </div>
+      <div class="repo-remotes-head-actions">
+        ${fetchAllBtn}
+        <button type="button" class="repo-remotes-close" aria-label="关闭"
+          onclick="closeRepoRemotesPopover()">×</button>
+      </div>
+    </div>
+    ${subrepoLabel}
+    ${bodyHtml}`;
+  pop.hidden = false;
+  positionRepoRemotesPopover();
 }
 
 async function loadRepoBrowserData(keepExpanded = false) {
@@ -493,6 +959,7 @@ async function setRepoBrowserMode(mode) {
 }
 
 async function selectRepoGitSubrepo(relPath) {
+  closeRepoRemotesPopover("page");
   repoState.selectedGitRepo = relPath;
   repoState.statusData = null;
   repoState.selectedChange = null;
@@ -512,6 +979,7 @@ async function selectRepoGitSubrepo(relPath) {
 }
 
 async function switchRepoWorktree(wtPath, targetMode = null) {
+  closeRepoRemotesPopover("page");
   const nextWt = wtPath === repoState.overview?.main_root ? "" : wtPath;
   repoState.worktree = nextWt;
   repoState.treeCache.clear();
@@ -1154,6 +1622,7 @@ function renderRepoViewShell() {
   }
 
   if (ov?.remote_only) {
+    closeRepoRemotesPopover("page");
     root.innerHTML = `${repoTopbarHtml(resource, ov)}
       <div class="repo-empty-page">
         <h3>${esc(resource.name || resource.id)}</h3>
@@ -1165,6 +1634,7 @@ function renderRepoViewShell() {
   }
 
   if (ov && !ov.path_exists) {
+    closeRepoRemotesPopover("page");
     root.innerHTML = `${repoTopbarHtml(resource, ov)}
       <div class="repo-empty-page">
         <h3>本地目录不存在</h3>
@@ -1175,6 +1645,7 @@ function renderRepoViewShell() {
   }
 
   if (repoState.overviewError && !ov) {
+    closeRepoRemotesPopover("page");
     root.innerHTML = `${repoTopbarHtml(resource, null)}
       <div class="repo-empty-page">
         <p class="muted">${esc(repoState.overviewError)}</p>
@@ -1219,6 +1690,8 @@ function renderRepoViewShell() {
   }
 
   root.innerHTML = `${repoTopbarHtml(resource, ov)}<div class="repo-body">${bodyHtml}</div>`;
+  if (ov && !(ov.git_repos || []).length) closeRepoRemotesPopover("page");
+  _syncRepoRemotesTriggerState();
   if (repoState.mode === "files") {
     postProcessRepoPreview();
   }
@@ -1262,9 +1735,11 @@ function repoTopbarHtml(resource, ov) {
   const modeDisabled = !ov?.path_exists || ov?.remote_only;
   const noGit = !gitRepos.length;
   const activeRemotes = activeGit?.remotes || [];
-  const hasRemotes = activeRemotes.length > 0;
+  const remoteCount = activeRemotes.length;
   const remoteNames = activeRemotes.map(r => r.name).join(", ");
-  const fetchBaseDisabled = modeDisabled || !hasRemotes;
+  const remotesActive = repoRemotesPop.open && repoRemotesPop.source === "page";
+  const remotesBusy = repoState.gitFetching
+    || (repoRemotesPop.source === "page" && repoRemotesPop.fetchingRemote !== null);
 
   return `<div class="repo-topbar">
     <div class="repo-topbar-main">
@@ -1291,11 +1766,13 @@ function repoTopbarHtml(resource, ov) {
             Worktree${totalWorktrees ? `<span class="repo-tab-badge">${totalWorktrees}</span>` : ""}
           </button>
         </div>
-        ${!noGit ? `<button class="ghost compact repo-fetch-btn" type="button"
-          data-idle-label="↓ Fetch" data-base-disabled="${fetchBaseDisabled ? "1" : "0"}"
-          title="${hasRemotes ? `执行 git fetch --all --prune（远程：${esc(remoteNames)}）` : "当前 Git 仓库未配置远程仓库"}"
-          ${fetchBaseDisabled || repoState.gitFetching ? "disabled" : ""}
-          onclick="fetchRepoGit()">${repoState.gitFetching ? "拉取中…" : "↓ Fetch"}</button>` : ""}
+        ${!noGit ? `<button id="repo-remotes-btn"
+          class="ghost compact repo-remotes-btn${remotesActive ? " active" : ""}" type="button"
+          aria-haspopup="dialog" aria-controls="repo-remotes-pop"
+          aria-expanded="${remotesActive ? "true" : "false"}"
+          title="${remoteCount ? `查看远程仓库并执行 git fetch（${esc(remoteNames)}）` : "查看远程仓库"}"
+          ${modeDisabled ? "disabled" : ""}
+          onclick="event.stopPropagation();toggleRepoRemotesPopover('page')">${_repoRemotesTriggerLabel(remoteCount, remotesBusy)}</button>` : ""}
         <button class="ghost compact" type="button" title="刷新代码仓与 Git 状态"
           onclick="refreshRepoBrowser()">↻ 刷新</button>
         <button class="ghost compact" type="button" title="管理项目代码仓"
@@ -2186,6 +2663,7 @@ function _syncRepoDrawerVisibility() {
 
 function closeRepoPreviewDrawer() {
   if (!repoDrawer.open) return;
+  closeRepoRemotesPopover("drawer");
   repoDrawer.open = false;
   repoDrawer.fetching = false;
   repoDrawer._token += 1;
@@ -2218,13 +2696,14 @@ function _syncRepoDrawerFetchButtons() {
   });
 }
 
-async function fetchRepoDrawerGit({ useRevInput = false } = {}) {
+async function fetchRepoDrawerGit({ remote = "", useRevInput = false } = {}) {
   if (!repoDrawer.open || !repoDrawer.projectId || !repoDrawer.repoId || repoDrawer.fetching) return;
   const projectId = repoDrawer.projectId;
   const repoId = repoDrawer.repoId;
   const path = repoDrawer.path || "";
   const worktree = repoDrawer.worktree || "";
   const lines = repoDrawer.lines || null;
+  const targetRemote = String(remote || "").trim();
   let revision = repoDrawer.revision || "";
   if (useRevInput) {
     const revInput = document.getElementById("repo-drawer-rev-input");
@@ -2234,12 +2713,15 @@ async function fetchRepoDrawerGit({ useRevInput = false } = {}) {
 
   repoDrawer.fetching = true;
   _syncRepoDrawerFetchButtons();
+  _syncRepoRemotesTriggerState();
   let ok = false;
   try {
+    const payload = { git_repo: gitRepo, worktree, path };
+    if (targetRemote) payload.remote = targetRemote;
     const res = await api(
       "POST",
       `${repoBaseApiUrl(projectId, repoId)}/git/fetch`,
-      { git_repo: gitRepo, worktree, path },
+      payload,
     );
     toast(_formatGitFetchToast(res), "success", 4000);
     ok = true;
@@ -2248,6 +2730,7 @@ async function fetchRepoDrawerGit({ useRevInput = false } = {}) {
   } finally {
     repoDrawer.fetching = false;
     _syncRepoDrawerFetchButtons();
+    _syncRepoRemotesTriggerState();
   }
   if (!ok) return;
   if (repoDrawer.open && repoDrawer.projectId === projectId && repoDrawer.repoId === repoId) {
@@ -2283,6 +2766,12 @@ async function openRepoPreviewDrawer(source, options = {}) {
   if (typeof dlg !== "undefined" && dlg?.open && typeof closeTaskDialog === "function") {
     closeTaskDialog(false);
   }
+
+  const switchingDrawerTarget = repoDrawer.projectId !== projectId
+    || repoDrawer.repoId !== repoId
+    || repoDrawer.worktree !== worktree
+    || repoDrawer.path !== path;
+  if (switchingDrawerTarget) closeRepoRemotesPopover("drawer");
 
   repoDrawer.open = true;
   repoDrawer.projectId = projectId;
@@ -2421,6 +2910,9 @@ function startRepoDrawerResize(event) {
     const maxW = Math.min(960, Math.floor(window.innerWidth * 0.78));
     repoDrawer.width = Math.max(320, Math.min(startWidth + (startX - ev.clientX), maxW));
     drawer.style.width = `${repoDrawer.width}px`;
+    if (repoRemotesPop.open && repoRemotesPop.source === "drawer") {
+      positionRepoRemotesPopover();
+    }
   };
   const stop = () => {
     document.body.style.cursor = "";
@@ -2484,6 +2976,14 @@ function renderRepoDrawer() {
   }
 
   const canFetch = _drawerCanFetch();
+  if (!canFetch) closeRepoRemotesPopover("drawer");
+  const drawerRemotesActive = repoRemotesPop.open && repoRemotesPop.source === "drawer";
+  const drawerRemotesBusy = repoDrawer.fetching
+    || (repoRemotesPop.source === "drawer" && repoRemotesPop.fetchingRemote !== null);
+  const sameDrawerRemotes = repoRemotesPop.source === "drawer"
+    && repoRemotesPop.projectId === repoDrawer.projectId
+    && repoRemotesPop.repoId === repoDrawer.repoId;
+  const drawerRemoteCount = sameDrawerRemotes ? repoRemotesPop.remotes.length : 0;
   const headHtml = `<div class="repo-drawer-resizer" onpointerdown="startRepoDrawerResize(event)"
       ondblclick="resetRepoDrawerWidth()" title="拖动调整侧栏宽度，双击恢复默认"></div>
     <div class="repo-drawer-head">
@@ -2492,11 +2992,13 @@ function renderRepoDrawer() {
         <div class="repo-file-crumbs">${crumbItems.join("")}</div>
       </div>
       <div class="repo-drawer-actions">
-        ${canFetch ? `<button type="button" class="ghost compact repo-drawer-fetch-btn"
-          data-idle-label="↓ Fetch" data-base-disabled="${repoDrawer.loading ? "1" : "0"}"
-          title="执行 git fetch --all --prune 并刷新当前预览"
-          ${repoDrawer.fetching || repoDrawer.loading ? "disabled" : ""}
-          onclick="fetchRepoDrawerGit()">${repoDrawer.fetching ? "拉取中…" : "↓ Fetch"}</button>` : ""}
+        ${canFetch ? `<button id="repo-drawer-remotes-btn" type="button"
+          class="ghost compact repo-remotes-btn${drawerRemotesActive ? " active" : ""}"
+          aria-haspopup="dialog" aria-controls="repo-remotes-pop"
+          aria-expanded="${drawerRemotesActive ? "true" : "false"}"
+          title="查看远程仓库并执行 git fetch"
+          ${repoDrawer.loading ? "disabled" : ""}
+          onclick="event.stopPropagation();toggleRepoRemotesPopover('drawer')">${_repoRemotesTriggerLabel(drawerRemoteCount, drawerRemotesBusy)}</button>` : ""}
         <button type="button" class="action compact" title="在正式代码仓阅览页面打开"
           onclick="openRepoDrawerInFullPage()">完整页 ↗</button>
         <button type="button" class="ghost compact" title="关闭预览侧栏 (Esc)"
@@ -2517,6 +3019,7 @@ function renderRepoDrawer() {
 
   if (repoDrawer.loading) {
     root.innerHTML = `${headHtml}${wtBanner}${revBanner}<div class="viewer-loading" role="status" aria-label="正在加载预览"><i></i></div>`;
+    _syncRepoRemotesTriggerState();
     return;
   }
   if (repoDrawer.error || !repoDrawer.data) {
@@ -2545,6 +3048,7 @@ function renderRepoDrawer() {
         </div>
         <button type="button" class="ghost compact" onclick="openRepoDrawerInFullPage()">前往代码仓页查看</button>
       </div>`;
+    _syncRepoRemotesTriggerState();
     return;
   }
 
@@ -2687,13 +3191,32 @@ function renderRepoDrawer() {
   }
 
   root.innerHTML = `${headHtml}${wtBanner}${revBanner}${bodyHtml}`;
+  _syncRepoRemotesTriggerState();
   postProcessRepoPreview(root);
 }
 
 if (typeof document !== "undefined") {
+  document.addEventListener("click", event => {
+    if (!repoRemotesPop.open) return;
+    const pop = document.getElementById("repo-remotes-pop");
+    if (pop && event.composedPath?.().includes(pop)) return;
+    if (event.target?.closest?.("#repo-remotes-pop, #repo-remotes-btn, #repo-drawer-remotes-btn")) return;
+    closeRepoRemotesPopover();
+  });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && repoDrawer.open && !document.querySelector("dialog[open]")) {
-      closeRepoPreviewDrawer();
+    if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
+      if (repoRemotesPop.open) {
+        closeRepoRemotesPopover();
+        return;
+      }
+      if (repoDrawer.open) {
+        closeRepoPreviewDrawer();
+      }
     }
+  });
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("resize", () => {
+    if (repoRemotesPop.open) positionRepoRemotesPopover();
   });
 }

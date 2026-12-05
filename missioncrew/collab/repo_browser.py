@@ -500,19 +500,97 @@ def resolve_browse_root(resource_path: str, worktree: str = "") -> tuple[Path, O
     raise RepoBrowserError("拒绝访问未关联到当前代码仓的 Worktree 路径", 403)
 
 
-def _git_remotes(repo_path: Path) -> list[dict[str, str]]:
+def _git_remotes(repo_path: Path, *,
+                 redact: Optional[Callable[[str], str]] = None) -> list[dict[str, str]]:
     proc = _run_git(repo_path, ["remote", "-v"])
     if proc.returncode != 0:
         return []
-    seen: dict[str, str] = {}
+
+    def clean_url(url: str) -> str:
+        scrubbed = _scrub_url_credentials(url)
+        return redact(scrubbed) if redact else scrubbed
+
+    remotes: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        name, sep, rest = line.partition("\t")
+        kind = ""
+        if sep:
+            rest = rest.strip()
+            if rest.endswith(" (fetch)"):
+                url, kind = rest[:-8].strip(), "fetch"
+            elif rest.endswith(" (push)"):
+                url, kind = rest[:-7].strip(), "push"
+            else:
+                url = rest
+        else:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name, url = parts[0], parts[1]
+            if len(parts) >= 3:
+                kind = parts[2].strip("()")
+        if not name or not url:
+            continue
+        safe_url = clean_url(url)
+        entry = remotes.get(name)
+        if entry is None:
+            entry = {"name": name, "url": safe_url, "push_url": ""}
+            remotes[name] = entry
+            order.append(name)
+        if kind == "fetch":
+            entry["url"] = safe_url
+        elif kind == "push":
+            entry["push_url"] = safe_url
+
+    result: list[dict[str, str]] = []
+    for name in order:
+        entry = remotes[name]
+        if entry["push_url"] == entry["url"]:
+            entry["push_url"] = ""
+        result.append(entry)
+    return result
+
+
+def _remote_branch_counts(repo_path: Path) -> dict[str, int]:
+    """统计各远程在本地已缓存的远程追踪分支数量(不含 HEAD 符号引用)。"""
+    proc = _run_git(
+        repo_path,
+        ["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    )
+    if proc.returncode != 0:
+        return {}
+    counts: dict[str, int] = {}
     for line in proc.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] not in seen:
-            seen[parts[0]] = parts[1]
-    return [{"name": k, "url": v} for k, v in seen.items()]
+        ref = line.strip()
+        if not ref.startswith("refs/remotes/"):
+            continue
+        rest = ref[len("refs/remotes/"):]
+        remote_name, sep, branch_name = rest.partition("/")
+        if not sep or not remote_name or branch_name == "HEAD":
+            continue
+        counts[remote_name] = counts.get(remote_name, 0) + 1
+    return counts
 
 
-def get_git_status(repo: DiscoveredGitRepo) -> dict[str, Any]:
+def _current_upstream_remote(repo_path: Path) -> tuple[str, str]:
+    """返回 (当前分支名, 当前分支追踪的上游远程名)。"""
+    br_proc = _run_git(repo_path, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    branch = br_proc.stdout.strip() if br_proc.returncode == 0 else ""
+    if not branch:
+        return "", ""
+    rem_proc = _run_git(repo_path, ["config", "--get", f"branch.{branch}.remote"])
+    upstream_remote = rem_proc.stdout.strip() if rem_proc.returncode == 0 else ""
+    if upstream_remote == ".":
+        upstream_remote = ""
+    return branch, upstream_remote
+
+
+def get_git_status(repo: DiscoveredGitRepo, *,
+                   redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
     """解析 ``git status --porcelain=v2 --branch -z -uall`` 为结构化状态与文件表。"""
     proc = _run_git(repo.toplevel, ["status", "--porcelain=v2", "--branch", "-z", "-uall"])
     if proc.returncode != 0:
@@ -711,7 +789,7 @@ def get_git_status(repo: DiscoveredGitRepo) -> dict[str, Any]:
             "upstream": upstream,
             "ahead": ahead,
             "behind": behind,
-            "remotes": _git_remotes(repo.toplevel),
+            "remotes": _git_remotes(repo.toplevel, redact=redact),
         },
         "staged": staged,
         "unstaged": unstaged,
@@ -802,12 +880,17 @@ def _aggregate_dir_statuses(by_path: dict[str, dict[str, Any]]) -> dict[str, str
     return dir_status
 
 
-def build_repo_overview(resource: dict[str, Any], worktree: str = "") -> dict[str, Any]:
+def build_repo_overview(resource: dict[str, Any], worktree: str = "", *,
+                        redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
     """代码仓总览:全部检测到的 Git 仓(含子目录仓)、状态计数、Worktree 清单与 README。"""
-    resource_path = str(resource.get("path") or "")
+    safe_resource = dict(resource)
+    if safe_resource.get("remote"):
+        scrubbed_remote = _scrub_url_credentials(str(safe_resource["remote"]))
+        safe_resource["remote"] = redact(scrubbed_remote) if redact else scrubbed_remote
+    resource_path = str(safe_resource.get("path") or "")
     if not resource_path:
         return {
-            "resource": resource,
+            "resource": safe_resource,
             "browse_root": "",
             "active_worktree": None,
             "is_worktree_view": False,
@@ -821,7 +904,7 @@ def build_repo_overview(resource: dict[str, Any], worktree: str = "") -> dict[st
     main_root = Path(resource_path).expanduser()
     if not main_root.is_dir():
         return {
-            "resource": resource,
+            "resource": safe_resource,
             "browse_root": str(main_root),
             "active_worktree": None,
             "is_worktree_view": False,
@@ -843,7 +926,7 @@ def build_repo_overview(resource: dict[str, Any], worktree: str = "") -> dict[st
 
     for repo in repos:
         try:
-            st = get_git_status(repo)
+            st = get_git_status(repo, redact=redact)
         except RepoBrowserError:
             continue
         common_key = repo.common_dir or str(repo.toplevel)
@@ -881,7 +964,7 @@ def build_repo_overview(resource: dict[str, Any], worktree: str = "") -> dict[st
             break
 
     return {
-        "resource": resource,
+        "resource": safe_resource,
         "main_root": str(main_root.resolve()),
         "browse_root": str(browse_root),
         "active_worktree": active_wt,
@@ -2047,11 +2130,12 @@ def inspect_repo_path(resource_path: str, rel_path: str = "", *,
 
 def get_repo_git_status(resource_path: str, *,
                         git_repo: str = "",
-                        worktree: str = "") -> dict[str, Any]:
+                        worktree: str = "",
+                        redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
     """返回指定(或默认)Git 仓的完整状态分组清单(不含内部索引字典)。"""
     browse_root, _ = resolve_browse_root(resource_path, worktree)
     repo = _select_git_repo(browse_root, git_repo)
-    result = get_git_status(repo)
+    result = get_git_status(repo, redact=redact)
     result.pop("by_path", None)
     return result
 
@@ -2138,15 +2222,13 @@ def _parse_git_fetch_output(output: str) -> list[dict[str, str]]:
     return updates
 
 
-def fetch_repo_git(resource_path: str, *,
-                   git_repo: str = "",
-                   worktree: str = "",
-                   rel_path: str = "",
-                   remote: str = "",
-                   prune: bool = True,
-                   extra_env: Optional[dict[str, str]] = None,
-                   redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
-    """对已绑定本地代码仓执行只更新远程追踪引用的 ``git fetch``（不改动工作区和本地分支）。"""
+def _resolve_target_git_repo(
+    resource_path: str, *,
+    git_repo: str = "",
+    worktree: str = "",
+    rel_path: str = "",
+) -> tuple[Path, DiscoveredGitRepo]:
+    """按 git_repo 或文件相对路径解析出要操作的目标本地 Git 仓。"""
     browse_root, _ = resolve_browse_root(resource_path, worktree)
     if git_repo:
         repo = _select_git_repo(browse_root, git_repo)
@@ -2156,8 +2238,50 @@ def fetch_repo_git(resource_path: str, *,
         repo = _find_owning_git_repo(norm, repos) or _select_git_repo(browse_root, "")
     else:
         repo = _select_git_repo(browse_root, "")
+    return browse_root, repo
 
-    remotes = _git_remotes(repo.toplevel)
+
+def get_repo_git_remotes(resource_path: str, *,
+                         git_repo: str = "",
+                         worktree: str = "",
+                         rel_path: str = "",
+                         redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
+    """列出已绑定本地代码仓(或按路径归属的子仓)的全部远程仓库。"""
+    _, repo = _resolve_target_git_repo(
+        resource_path, git_repo=git_repo, worktree=worktree, rel_path=rel_path)
+    remotes = _git_remotes(repo.toplevel, redact=redact)
+    branch_counts = _remote_branch_counts(repo.toplevel)
+    branch, upstream_remote = _current_upstream_remote(repo.toplevel)
+    enriched = [
+        {
+            **item,
+            "branch_count": branch_counts.get(item["name"], 0),
+            "is_upstream": bool(upstream_remote and item["name"] == upstream_remote),
+        }
+        for item in remotes
+    ]
+    return {
+        "git_repo": repo.rel_path,
+        "repo_name": repo.abs_path.name,
+        "branch": branch,
+        "upstream_remote": upstream_remote,
+        "remotes": enriched,
+    }
+
+
+def fetch_repo_git(resource_path: str, *,
+                   git_repo: str = "",
+                   worktree: str = "",
+                   rel_path: str = "",
+                   remote: str = "",
+                   prune: bool = True,
+                   extra_env: Optional[dict[str, str]] = None,
+                   redact: Optional[Callable[[str], str]] = None) -> dict[str, Any]:
+    """对已绑定本地代码仓执行只更新远程追踪引用的 ``git fetch``（不改动工作区和本地分支）。"""
+    _, repo = _resolve_target_git_repo(
+        resource_path, git_repo=git_repo, worktree=worktree, rel_path=rel_path)
+
+    remotes = _git_remotes(repo.toplevel, redact=redact)
     if not remotes:
         raise RepoBrowserError("当前 Git 仓库未配置远程仓库，无法执行 git fetch", 400)
     remote_names = [item["name"] for item in remotes]

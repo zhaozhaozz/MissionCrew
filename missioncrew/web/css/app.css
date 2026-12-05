@@ -2854,6 +2854,72 @@ dialog.dlg-wide .dlg-body.form { max-width: none; }
   #repo-drawer-backdrop, .repo-drawer { position: absolute; }
 }
 
+/* ---- 代码仓 Remotes 按钮与远程拉取小弹窗 ---- */
+.repo-remotes-btn { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.repo-remotes-btn.active { border-color: var(--accent); color: var(--accent);
+  background: var(--accent-soft); }
+.repo-remotes-badge { display: inline-flex; align-items: center; justify-content: center;
+  min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 700; }
+.repo-remotes-pop { position: fixed; z-index: 52; display: flex; flex-direction: column;
+  width: min(380px, calc(100vw - 24px)); border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--card); color: var(--text);
+  box-shadow: var(--shadow-lg); overflow: hidden; font-size: 12.5px; }
+.repo-remotes-pop[hidden] { display: none; }
+.repo-remotes-pop-head { flex: none; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 8px 8px 7px 12px; border-bottom: 1px solid var(--line);
+  background: var(--card-2); }
+.repo-remotes-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.repo-remotes-title b { font-size: 13px; }
+.repo-remotes-count { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.repo-remotes-head-actions { flex: none; display: flex; align-items: center; gap: 4px; }
+.repo-remotes-fetch-all { font-size: 11.5px; padding: 3px 8px; }
+.repo-remotes-close { width: 24px; height: 24px; padding: 0; border: none; border-radius: 6px;
+  background: transparent; color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; }
+.repo-remotes-close:hover { background: var(--accent-soft); color: var(--accent); }
+.repo-remotes-subrepo { flex: none; display: flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-bottom: 1px solid var(--line); background: var(--bg-soft);
+  color: var(--muted); font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.repo-remotes-subrepo span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo-remotes-empty { padding: 16px 12px; text-align: center; font-size: 12.5px; }
+.repo-remotes-error { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px; color: var(--bad); font-size: 12px; line-height: 1.5; }
+.repo-remotes-inline-err { flex: none; padding: 7px 12px; border-bottom: 1px solid var(--line);
+  background: var(--bad-soft); color: var(--bad); font-size: 11.5px; line-height: 1.45;
+  overflow-wrap: anywhere; }
+.repo-remotes-list { flex: 1; min-height: 0; margin: 0; padding: 6px; overflow-y: auto;
+  list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.repo-remote-item { list-style: none; }
+.repo-remote-trigger { width: 100%; display: flex; flex-direction: column; align-items: stretch;
+  gap: 3px; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  transition: background .15s, border-color .15s; }
+.repo-remote-trigger:hover:not(:disabled) { background: var(--card-2); border-color: var(--line); }
+.repo-remote-trigger:disabled { opacity: .65; cursor: wait; }
+.repo-remote-item.fetching .repo-remote-trigger { background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.repo-remote-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.repo-remote-name { font-weight: 600; font-size: 13px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo-remote-tag { flex: none; padding: 0 6px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 600;
+  line-height: 1.65; }
+.repo-remote-branches { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.repo-remote-fetch-tag { flex: none; margin-left: auto; padding: 2px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text-2);
+  font-size: 11.5px; font-weight: 500; white-space: nowrap; transition: all .15s; }
+.repo-remote-trigger:hover:not(:disabled) .repo-remote-fetch-tag,
+.repo-remote-item.fetching .repo-remote-fetch-tag {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.repo-remote-url { color: var(--muted); font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: anywhere; word-break: break-all; }
+.repo-remote-push { opacity: .82; }
+.repo-remote-status { margin-top: 2px; font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.repo-remote-status.ok { color: var(--ok); }
+.repo-remote-status.err { color: var(--bad); }
+
 /* ---- 消息与 Markdown 链接前置类型图标(Task / Channel / 文档 / 本地文件 / GitHub / 外部网页等) ----
    沿用 .channel-icon / .markdown-copy 的 CSS mask 方案:不增加 DOM 节点,复制正文不混入图标字符,
    自动跟随明暗主题与文本基线。 */

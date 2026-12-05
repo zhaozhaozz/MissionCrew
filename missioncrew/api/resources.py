@@ -16,11 +16,13 @@ from ..collab.resource_urls import repo_resource_url
 from ..collab.repo_browser import (
     RepoBrowserError,
     _git_env,
+    _scrub_url_credentials,
     build_repo_overview,
     fetch_repo_git,
     get_git_commit_detail,
     get_git_diff,
     get_git_log,
+    get_repo_git_remotes,
     get_repo_git_status,
     get_repo_worktrees,
     inspect_repo_path,
@@ -47,7 +49,7 @@ def _git_remotes(path: Path) -> list[dict]:
     for line in proc.stdout.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] not in seen:
-            seen[parts[0]] = parts[1]
+            seen[parts[0]] = _scrub_url_credentials(parts[1])
     return [{"name": k, "url": v} for k, v in seen.items()]
 
 
@@ -162,7 +164,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
     def resource_overview(project_id: str, resource_id: str, worktree: str = ""):
         res = _must_resource(project_id, resource_id)
         try:
-            return build_repo_overview(res.__dict__, worktree=worktree)
+            return build_repo_overview(
+                res.__dict__, worktree=worktree, redact=store.redact_credentials)
         except RepoBrowserError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
 
@@ -244,7 +247,9 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                             git_repo: str = "", worktree: str = ""):
         res = _must_resource(project_id, resource_id)
         try:
-            return get_repo_git_status(res.path, git_repo=git_repo, worktree=worktree)
+            return get_repo_git_status(
+                res.path, git_repo=git_repo, worktree=worktree,
+                redact=store.redact_credentials)
         except RepoBrowserError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
 
@@ -291,6 +296,23 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         res = _must_resource(project_id, resource_id)
         try:
             return get_repo_worktrees(res.path, worktree=worktree)
+        except RepoBrowserError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/resources/{resource_id}/git/remotes")
+    def resource_git_remotes(project_id: str, resource_id: str,
+                             git_repo: str = "", worktree: str = "",
+                             path: str = ""):
+        """列出本地代码仓(或按路径归属子仓)的全部 Git 远程仓库。"""
+        res = _must_resource(project_id, resource_id)
+        try:
+            return get_repo_git_remotes(
+                res.path,
+                git_repo=git_repo,
+                worktree=worktree,
+                rel_path=path,
+                redact=store.redact_credentials,
+            )
         except RepoBrowserError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
 
