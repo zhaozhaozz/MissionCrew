@@ -52,7 +52,7 @@ An orchestrator's turn:
   the platform regenerates both views every turn; `project.md` project summary and repositories; `channel-history.json` full channel history
   (executors get a redacted view); `temp/` temporary directory when the project has no convention;
   `manual.md` this manual; `platform-docs/` read-only copy of MissionCrew's own documentation
-  (`README.md` there lists every document); `credentials/` secrets and settings humans saved for the project
+  (`README.md` there lists every document); `credentials/` secrets and settings saved for the project
   (section 12).
 - Do not read or print `.agent-tool-token`; the Agent Tool CLI reads the token file itself.
 
@@ -442,16 +442,17 @@ An orchestrator's turn:
 
 ## 12. Credentials (credential.*)
 
-- Humans save secrets and settings (tokens, passwords, keys, addresses, user names) in project
-  settings or global settings; you never receive secrets in chat. They are kept as
+- Secrets and settings (tokens, passwords, keys, addresses, user names) are saved in project
+  settings or global settings (by humans, or by agents for this project via `credential.save` /
+  `credential.request`); you never ask for secrets in chat. They are kept as
   environments: a named group of variables that are used together. Each environment available
   to this project is a directory `$MISSIONCREW_CREDENTIALS_DIR/<ENVIRONMENT>/` (the workspace's
   `credentials/`) with one file per variable, such as `STAGING_ADMIN/URL`,
   `STAGING_ADMIN/USERNAME`, `STAGING_ADMIN/PASSWORD`, or just `SENTRY/TOKEN`. `index.json`
   there lists every environment with its purpose, scope (a project environment replaces a
   global one with the same name as a whole) and `variables`: each variable says whether it is
-  `secret` and whether it is `available` (already has a value). Files change as soon as a
-  human edits an environment, so read the file at the moment you use it.
+  `secret` and whether it is `available` (already has a value). Files change as soon as an
+  environment is saved or edited, so read the file at the moment you use it.
 - Variables with `secret: false` are plain configuration: the value is also in `index.json`
   and you may quote it. Read a `secret: true` variable only inline in the command that needs
   it, for example `NPM_TOKEN="$(cat "$MISSIONCREW_CREDENTIALS_DIR/NPM/TOKEN")" npm publish`,
@@ -471,19 +472,31 @@ An orchestrator's turn:
   Without it `gh` and git use the login of the user running MissionCrew. `gh api user` shows
   which account you are; a 403 or 404 from GitHub usually means the token lacks that
   permission or repository, so report it instead of trying another account.
-- When the task needs a value that is not in `index.json`, call `credential.request` with an
+- When you already know the values (including `secret: true` values, such as a token, password
+  or key you just generated or obtained, a pending variable you can now fill in, or an existing
+  secret that needs updating/rotating), call `credential.save` with an upper-case environment
+  `name`, an optional `description`, and `variables`: a non-empty list of `{name, secret, value}`
+  where every entry carries a non-empty `value`. Unmentioned variables of an existing project
+  environment are left untouched; omitting `secret` keeps an existing variable's setting (and
+  defaults to `true` for a new variable). Global environments are never modified: saving with
+  the name of an inherited global environment creates a project override only when you supply
+  all of its variables so none are lost. When a command or file produced the secret, pipe the
+  JSON through `--arguments-file -` instead of printing the secret first. Secret values are
+  never returned in results or channel receipts.
+- When the task needs values you do not know, call `credential.request` with an
   upper-case environment `name`, a `description` of what it is for and the minimal
   permissions it needs, and `variables`: a list of `{name, secret, value}`, required even for
   a single value (`[{"name": "TOKEN"}]`). Group values that go together into one environment
   instead of requesting them separately. Mark everything that must stay private as
-  `secret: true` (the default) and leave its value out, a human fills it in; for
-  `secret: false` variables pass the value if you already know it (a user name from the
-  repository's docs, a base URL). Requesting variables an environment of this project lacks
-  adds them to it. The platform asks the human with a link to the form. When you mention the
-  form yourself, link it as `__PROJECT_URL__/settings/credentials` (the result's
-  `resource_url`), not as a page address you made up. Never ask humans to paste a secret into
-  chat. Then report in your final reply that the work is waiting for those variables, and
-  continue once their files exist.
+  `secret: true` (the default); leave `value` out for variables a human must fill in, and pass
+  `value` for any variable (plain or secret) you already know so it becomes available right
+  away. For an environment this project already has, missing variables are added and pending
+  ones can be filled, while already-available variables are not overwritten (use
+  `credential.save` to update them). The platform asks the human with a link to the form. When
+  you mention the form yourself, link it as `__PROJECT_URL__/settings/credentials` (the
+  result's `resource_url`), not as a page address you made up. Never ask humans to paste a
+  secret into chat. Then report in your final reply that the work is waiting for those
+  variables, and continue once their files exist.
 - The platform replaces any saved secret value it finds in messages, run logs, Agent Tool
   arguments and published documents with `[credential:<ENVIRONMENT>.<VARIABLE>]`. That is a
   safety net for mistakes, not a way to use secrets: a value written anywhere is still a leak

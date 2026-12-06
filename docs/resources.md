@@ -37,7 +37,7 @@ MissionCrew 资源分为两个互相关联但用途不同的层级：
 | 项目文档 | `/resources/<project>/documents/<relative-path>` | 文档库内相对路径 | 对应版本化文档页 |
 | 本地代码仓 / 文件 / 目录 | `/resources/<project>/repos/<repo-id>[/<relative-path>][?wt=<worktree>][&rev=<分支或提交>][#L<起行>[-L<止行>]]` | 项目内代码仓 ID 与仓内相对路径 | 直接打开时进入本地代码仓阅览页；在消息或页面内点击时从右侧弹出文件/目录预览侧栏，可一键跳转到正式阅览页；带 `rev` 时按指定 Git 分支/标签/提交只读预览（无需切换本地工作区）；支持通过阅览页与预览侧栏的 Remotes 弹层查看全部远程仓库，并按单个远端或全部执行 `git fetch` 拉取远程分支和提交（自动复用项目 `GITHUB` 凭据，不改动本地工作区） |
 | 项目回收站 | `/resources/<project>/recycle-bin` | 项目 ID | 全部可恢复项目资源的统一列表 |
-| 项目设置 | `/resources/<project>/settings[/<section>]` | 项目 ID；可选分区 `info`、`notify`、`res`、`roles`、`credentials` | 项目设置页，带分区时滚到该分区（`settings/credentials` 是凭据表单，`credential.request` 的回执用它） |
+| 项目设置 | `/resources/<project>/settings[/<section>]` | 项目 ID；可选分区 `info`、`notify`、`res`、`roles`、`credentials` | 项目设置页，带分区时滚到该分区（`settings/credentials` 是凭据表单，`credential.save` / `credential.request` 的回执用它） |
 | 自动化 | `/resources/<project>/automations/<automation-id>` | 项目内自动化短 ID | 对应自动化详情页 |
 
 例如：

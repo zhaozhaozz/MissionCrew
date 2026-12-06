@@ -1,5 +1,5 @@
-"""凭据:人类保存、Agent 按文件读取的密钥与配置,以环境为单位,分全局共享与项目
-独有两层。
+"""凭据:人类或 Agent 保存、Agent 按文件读取的密钥与配置,以环境为单位,分全局共享
+与项目独有两层。
 
 一个环境是一组配套使用的变量(地址 + 用户名 + 密码,或只有一个 token),每个变量
 各自标记是否 secret。项目可用的环境 = 全局环境 + 本项目环境,同名时项目的整份覆盖
@@ -26,6 +26,7 @@ from typing import Optional
 from ..core.config import projects_dir
 from ..core.models import (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE, Credential,
                            CredentialVariable, credential_fingerprint)
+from ..core.redaction import redact_text, redaction_pairs
 from ..core.store import Store
 from .github import remove_github_cli_config, sync_github_cli_config
 
@@ -67,10 +68,15 @@ def _check_scope(store: Store, project_id: str) -> None:
         raise LookupError(f"项目不存在: {project_id}")
 
 
-def _variable_specs(environment: str, variables, *, requesting: bool = False) -> list[dict]:
-    """校验一组变量声明,返回 [{name, secret, value}];value 为 None 表示没给。
+def _check_github_token_secret(environment: str, variable: str, secret: bool) -> None:
+    # 这个变量是 GitHub 身份:平台拿它登录 gh、git 并写进 gh 配置,不能当明文配置存
+    if (environment, variable) == (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE) and not secret:
+        raise ValueError(
+            f"{GITHUB_ENVIRONMENT} 环境的 {GITHUB_TOKEN_VARIABLE} 是 GitHub 身份,必须是 secret")
 
-    requesting=True 是 Agent 登记:secret 变量不能带值,保密值只由人在页面上填。"""
+
+def _variable_specs(environment: str, variables) -> list[dict]:
+    """校验一组变量声明,返回 [{name, secret, secret_explicit, value}];value 为 None 表示没给。"""
     if not isinstance(variables, list) or not variables:
         raise ValueError("环境至少要有一个变量")
     if len(variables) > MAX_VARIABLES:
@@ -80,6 +86,7 @@ def _variable_specs(environment: str, variables, *, requesting: bool = False) ->
         if not isinstance(item, dict):
             raise ValueError("variables 的每一项是 {name, secret, value} 对象")
         name = str(item.get("name") or "").strip()
+        secret_explicit = "secret" in item
         secret = item.get("secret", True)
         if not isinstance(secret, bool):
             raise ValueError(f"变量 {name} 的 secret 只能是 true 或 false")
@@ -91,14 +98,21 @@ def _variable_specs(environment: str, variables, *, requesting: bool = False) ->
             raise ValueError(f"变量 {name} 的值必须是字符串")
         if value is not None and not value.strip():
             value = None
-        if requesting and secret and value is not None:
-            raise ValueError(f"变量 {name} 是 secret,值只能由人在页面上填写,不要经参数传递")
-        # 这个变量是 GitHub 身份:平台拿它登录 gh、git 并写进 gh 配置,不能当明文配置存
-        if (environment, name) == (GITHUB_ENVIRONMENT, GITHUB_TOKEN_VARIABLE) and not secret:
-            raise ValueError(
-                f"{GITHUB_ENVIRONMENT} 环境的 {GITHUB_TOKEN_VARIABLE} 是 GitHub 身份,必须是 secret")
-        specs.append({"name": name, "secret": secret, "value": value})
+        if secret_explicit:
+            _check_github_token_secret(environment, name, secret)
+        specs.append({
+            "name": name, "secret": secret, "secret_explicit": secret_explicit,
+            "value": value,
+        })
     return specs
+
+
+def _redact_plain_value(store: Store, text: str, extra_pairs: list[tuple[str, str]]) -> str:
+    """脱敏非 secret 字段(description、普通变量值):同时覆盖既有 secret 和本轮刚写入的 secret。"""
+    if not text:
+        return text
+    cleaned = store.redact_credentials(text)
+    return redact_text(cleaned, extra_pairs) if extra_pairs else cleaned
 
 
 def save_environment(store: Store, *, project_id: str, name: str,
@@ -125,6 +139,7 @@ def save_environment(store: Store, *, project_id: str, name: str,
     secrets: dict[str, str] = {}
     for spec in _variable_specs(name, variables):
         key, secret, value = spec["name"], spec["secret"], spec["value"]
+        _check_github_token_secret(name, key, secret)
         old = credential.variable(key)
         if value is not None:
             value = _normalize_value(value, label=f"变量 {key} 的值", plain=not secret)
@@ -154,18 +169,112 @@ def save_environment(store: Store, *, project_id: str, name: str,
     return credential, created
 
 
+def upsert_environment(store: Store, *, project_id: str, name: str,
+                       variables: list, description: Optional[str] = None,
+                       actor: str) -> tuple[Credential, bool, list[str]]:
+    """Agent 创建环境或按变量合并更新已有项目环境,返回 (环境, 是否新建, 本次写入的变量名)。
+
+    与人用的 save_environment 不同:只更新本次传入的变量,不删除未提及的旧变量;
+    每个传入的变量都必须带非空值(secret 与普通变量均可)。未显式指定 secret 时,
+    已有变量沿用原 secret 标记(新建变量默认 True)。全局环境不会被改动:若项目
+    尚无同名环境但存在同名全局环境,必须给出全局环境的全部变量才能在本项目创建
+    整份覆盖,避免遗漏全局原有变量。"""
+    _check_scope(store, project_id)
+    name = str(name or "").strip()
+    Credential(name=name, project_id=project_id)    # 先校验环境名
+    specs = _variable_specs(name, variables)
+    for spec in specs:
+        if spec["value"] is None:
+            raise ValueError(
+                f"请填写变量 {spec['name']} 的值;需要由人填写的变量请使用 credential.request")
+    existing = store.get_credential(project_id, name)
+    inherited = store.get_credential("", name) if (project_id and existing is None) else None
+    if inherited is not None:
+        global_names = [item.name for item in inherited.variables]
+        given_names = {spec["name"] for spec in specs}
+        missing_global = [item for item in global_names if item not in given_names]
+        if missing_global:
+            raise ValueError(
+                f"{name} 是全局环境(包含变量 {'、'.join(global_names)})。"
+                "项目同名环境会整份覆盖全局环境,不能只更新部分变量;"
+                f"请同时提供 {'、'.join(missing_global)} 以在本项目整份覆盖,"
+                "或换一个环境名,或请人在全局设置里修改")
+    created = existing is None
+    credential = existing or Credential(name=name, project_id=project_id)
+    secrets = store.credential_secrets(project_id, name) if existing else {}
+    by_name = {item.name: idx for idx, item in enumerate(credential.variables)}
+    merged = list(credential.variables)
+    new_secret_items: list[tuple[str, str]] = []
+    touched_plain_indices: list[int] = []
+    updated_names: list[str] = []
+    for spec in specs:
+        key = spec["name"]
+        idx = by_name.get(key)
+        old = merged[idx] if idx is not None else None
+        if spec["secret_explicit"]:
+            secret = spec["secret"]
+        elif old is not None:
+            secret = old.secret
+        elif inherited is not None and inherited.variable(key) is not None:
+            secret = inherited.variable(key).secret
+        else:
+            secret = True
+        _check_github_token_secret(name, key, secret)
+        value = _normalize_value(spec["value"], label=f"变量 {key} 的值", plain=not secret)
+        if secret:
+            secrets[key] = value
+            new_secret_items.append((f"{name}.{key}", value))
+            entry = CredentialVariable(name=key, secret=True, has_value=True,
+                                       fingerprint=credential_fingerprint(value))
+        else:
+            secrets.pop(key, None)
+            entry = CredentialVariable(name=key, secret=False, has_value=True, value=value)
+        if idx is not None:
+            merged[idx] = entry
+            target_idx = idx
+        else:
+            target_idx = len(merged)
+            by_name[key] = target_idx
+            merged.append(entry)
+        if not secret:
+            touched_plain_indices.append(target_idx)
+        updated_names.append(key)
+    if len(merged) > MAX_VARIABLES:
+        raise ValueError(f"一个环境最多 {MAX_VARIABLES} 个变量")
+    extra_pairs = redaction_pairs(new_secret_items)
+    for target_idx in touched_plain_indices:
+        merged[target_idx].value = _redact_plain_value(
+            store, merged[target_idx].value, extra_pairs)
+    if description is not None and str(description).strip():
+        credential.description = _redact_plain_value(
+            store, str(description).strip(), extra_pairs)
+    elif created and inherited is not None and inherited.description:
+        credential.description = inherited.description
+    credential.variables = merged
+    credential.has_value = all(item.has_value for item in credential.variables)
+    if credential.has_value:
+        credential.requested_by = ""
+    store.put_credential(credential, secrets)
+    store.audit(actor, "credential_saved",
+                detail=(f"scope={credential.scope} project={project_id} name={name} "
+                        f"updated={','.join(updated_names)}"))
+    refresh_credential_contexts(store, project_id)
+    return credential, created, updated_names
+
+
 def request_environment(store: Store, *, project_id: str, name: str,
                         description: str, variables: list,
                         actor: str) -> tuple[Credential, bool]:
-    """Agent 登记一个环境,或给本项目已有的环境补登记变量,返回 (环境, 是否新登记)。
+    """Agent 登记一个环境,或给本项目已有的环境补登记/补填待填变量,返回 (环境, 是否新登记)。
 
-    Agent 只能新增变量:普通变量可以直接带上它已知的值(如用户名),secret 变量留给
-    人填;已有变量的值和是否 secret 都不动。要的变量都已有值时抛 FileExistsError。
-    继承来的全局环境不能由项目补变量(项目同名环境会整份盖住全局那份),抛
-    ValueError 让 Agent 换名字或请人处理。"""
+    已知值的变量(普通变量或 secret 均可)可以直接带 value 立即生效,未知的留给人填;
+    已有且已可用变量的值和是否 secret 都不动(更新已有变量请用 upsert_environment)。
+    要的变量都已有值时抛 FileExistsError。继承来的全局环境不能由项目补变量(项目同名
+    环境会整份盖住全局那份),抛 ValueError 让 Agent 换名字或请人处理。"""
     _check_scope(store, project_id)
     name = str(name or "").strip()
-    specs = _variable_specs(name, variables, requesting=True)
+    Credential(name=name, project_id=project_id)    # 先校验环境名
+    specs = _variable_specs(name, variables)
     current = next((item for item in effective_credentials(store, project_id)
                     if item.name == name), None)
     missing = [spec["name"] for spec in specs
@@ -179,28 +288,74 @@ def request_environment(store: Store, *, project_id: str, name: str,
             "请换一个环境名,或请人在全局设置里补上")
     created = current is None
     credential = current or Credential(name=name, project_id=project_id)
-    # 已有环境的用途说明可能是人写的,补登记变量时不覆盖
-    if description and not credential.description:
-        credential.description = str(description).strip()
+    secrets = store.credential_secrets(project_id, name) if not created else {}
+    by_name = {item.name: idx for idx, item in enumerate(credential.variables)}
+    merged = list(credential.variables)
+    new_secret_items: list[tuple[str, str]] = []
+    touched_plain_indices: list[int] = []
     for spec in specs:
-        if credential.variable(spec["name"]) is not None:
+        key = spec["name"]
+        idx = by_name.get(key)
+        existing_var = merged[idx] if idx is not None else None
+        if existing_var is not None:
+            # 已有且已可用的变量不动;仅对仍待填写的变量允许补填已知值
+            if existing_var.has_value or spec["value"] is None:
+                continue
+            secret = spec["secret"] if spec["secret_explicit"] else existing_var.secret
+            _check_github_token_secret(name, key, secret)
+            value = _normalize_value(spec["value"], label=f"变量 {key} 的值", plain=not secret)
+            if secret:
+                secrets[key] = value
+                new_secret_items.append((f"{name}.{key}", value))
+                merged[idx] = CredentialVariable(
+                    name=key, secret=True, has_value=True,
+                    fingerprint=credential_fingerprint(value))
+            else:
+                secrets.pop(key, None)
+                merged[idx] = CredentialVariable(
+                    name=key, secret=False, has_value=True, value=value)
+                touched_plain_indices.append(idx)
             continue
+        secret = spec["secret"]
+        _check_github_token_secret(name, key, secret)
         value = spec["value"]
         if value is not None:
-            value = _normalize_value(value, label=f"变量 {spec['name']} 的值", plain=True)
-        credential.variables.append(CredentialVariable(
-            name=spec["name"], secret=spec["secret"], has_value=value is not None,
-            value=value or ""))
-    if len(credential.variables) > MAX_VARIABLES:
+            value = _normalize_value(value, label=f"变量 {key} 的值", plain=not secret)
+            if secret:
+                secrets[key] = value
+                new_secret_items.append((f"{name}.{key}", value))
+                entry = CredentialVariable(name=key, secret=True, has_value=True,
+                                           fingerprint=credential_fingerprint(value))
+            else:
+                entry = CredentialVariable(name=key, secret=False, has_value=True, value=value)
+        else:
+            entry = CredentialVariable(name=key, secret=secret, has_value=False)
+        target_idx = len(merged)
+        by_name[key] = target_idx
+        merged.append(entry)
+        if not secret and value is not None:
+            touched_plain_indices.append(target_idx)
+    if len(merged) > MAX_VARIABLES:
         raise ValueError(f"一个环境最多 {MAX_VARIABLES} 个变量")
+    extra_pairs = redaction_pairs(new_secret_items)
+    for target_idx in touched_plain_indices:
+        merged[target_idx].value = _redact_plain_value(
+            store, merged[target_idx].value, extra_pairs)
+    # 已有环境的用途说明可能是人写的,补登记变量时不覆盖
+    if description and not credential.description:
+        credential.description = _redact_plain_value(
+            store, str(description).strip(), extra_pairs)
+    credential.variables = merged
     credential.has_value = all(item.has_value for item in credential.variables)
-    if not credential.has_value:
+    if credential.has_value:
+        credential.requested_by = ""
+    else:
         credential.requested_by = actor
-    store.put_credential(credential)
+    store.put_credential(credential, secrets)
     store.audit(actor, "credential_requested",
                 detail=(f"project={project_id} name={name} new={created} "
                         f"missing={','.join(missing)}"))
-    # Agent 带来的普通变量值已经可用,连同"哪些变量还缺"一起写进凭据目录
+    # Agent 带来的已知值(普通变量或 secret)已经可用,连同"哪些变量还缺"一起写进凭据目录
     refresh_credential_contexts(store, project_id)
     return credential, created
 

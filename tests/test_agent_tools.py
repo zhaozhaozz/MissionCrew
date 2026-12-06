@@ -146,7 +146,8 @@ def test_agent_tool_api_returns_structured_results_and_permission_errors(seeded)
         "task.brief", "task.create", "task.update", "message.publish", "channel.create",
         "channel.list", "channel.history", "channel.update",
         "automation.list", "automation.save", "automation.run",
-        "credential.request", "callback.create", "callback.list", "callback.cancel",
+        "credential.save", "credential.request",
+        "callback.create", "callback.list", "callback.cancel",
         "webhook.history"}     # 执行角色登记事件回调前要对照历史,触发后要读事件全文
     # 执行角色看到的说明写明 mentions 只能是主控
     assert "@lead" in listed["message.publish"]["description"]

@@ -1331,15 +1331,16 @@ class ChatEngine:
             "are already signed in with it, so run them directly without passing the token."
             if GITHUB_TOKEN_VARIABLE in environments.get(GITHUB_ENVIRONMENT, []) else "")
         return (
-            "Credentials humans saved for this project, as environments (a group of "
+            "Credentials saved for this project, as environments (a group of "
             f"variables, one file each): {saved}. They are files "
             "`$MISSIONCREW_CREDENTIALS_DIR/<ENVIRONMENT>/<VARIABLE>`; `index.json` there "
             "gives purposes and which variables are secret. Use a secret only inline in the "
             "command that needs it, such as "
             "`TOKEN=\"$(cat \"$MISSIONCREW_CREDENTIALS_DIR/<ENVIRONMENT>/<VARIABLE>\")\" "
             "<command>`; never print it or write it into files, messages or documents, and "
-            "never ask for a secret in chat: call `credential.request` when one is missing "
-            "(manual.md section 12)." + github
+            "never ask for a secret in chat: call `credential.save` to save or update "
+            "variables (including secrets) you already know, or `credential.request` to "
+            "ask a human for missing ones (manual.md section 12)." + github
         )
 
     def _run_event_emitter(self, run_id: int, project, document_roots: list):

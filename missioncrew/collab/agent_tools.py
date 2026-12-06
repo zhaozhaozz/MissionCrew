@@ -24,7 +24,7 @@ from . import board_sources
 from .callbacks import CallbackService, public_callback, resolve_fire_at
 from . import channels as channel_ops
 from .content_channels import content_channel, rebind_content_channel
-from .credentials import request_environment
+from .credentials import request_environment, upsert_environment
 from .documents import (document_resource_url, library_for,
                         normalize_document_resource_urls, safe_relative_path)
 from .guidelines import (effective_guidelines, guideline_history,
@@ -579,19 +579,54 @@ ACTION_DEFINITIONS = {
         "automation_allowed": False,
         "arguments": {"id": "short script id"},
     },
+    "credential.save": {
+        "description": (
+            "Create a project credential environment or add/update variables (secret or plain) "
+            "when you already know the values, instead of asking a human to fill them in "
+            "(for example storing a token, password or key you just generated, filling in a "
+            "pending variable, or rotating an existing secret). Unmentioned variables of an "
+            "existing project environment are kept as they are; saved values appear immediately "
+            "as $MISSIONCREW_CREDENTIALS_DIR/<name>/<VARIABLE> (and GITHUB/TOKEN updates the "
+            "project's gh/git identity). Never modifies global environments: saving with the "
+            "name of an inherited global environment creates a project override only when you "
+            "provide all of its variables, since a project environment replaces a global one as "
+            "a whole. Secret values are never returned in results or receipts and are redacted "
+            "from logs; when a command or file produced the secret, pipe JSON via "
+            "--arguments-file - instead of printing it. To ask a human for values you do not "
+            "know, use credential.request"
+        ),
+        "orchestrator_only": False,
+        "arguments": {
+            "name": ("environment name in upper case letters, digits and underscores, e.g. "
+                     "STAGING_ADMIN or SENTRY; it becomes the directory name. GITHUB is "
+                     "reserved for the project's GitHub identity (variable TOKEN)"),
+            "description": ("optional: what this environment is for and its scope/permissions "
+                            "(recommended when creating a new environment; omitted on update "
+                            "keeps the existing description)"),
+            "variables": ("required non-empty list of {name, secret, value}, even for a single "
+                          "variable, e.g. [{\"name\": \"TOKEN\", \"value\": \"...\"}]. Every "
+                          "entry must provide a non-empty value. name is upper case like URL, "
+                          "USERNAME, PASSWORD, TOKEN. secret is optional: for a new variable it "
+                          "defaults to true (stored apart from metadata and redacted in logs); "
+                          "for an existing variable, omitting secret preserves its current "
+                          "secret/plain setting. GITHUB/TOKEN must be secret"),
+        },
+    },
     "credential.request": {
         "description": (
             "Ask a human to save secrets and settings (token, password, key, address, user "
             "name) the task needs instead of asking for them in chat. Credentials are kept "
             "as environments: a named group of variables that are used together, each one "
-            "either a secret or plain configuration. The platform posts a notice in the "
-            "current channel with a link to the form, and once a human fills it in each "
-            "variable appears as the file $MISSIONCREW_CREDENTIALS_DIR/<name>/<VARIABLE>, "
-            "readable from your next command on. Environments the project already has "
-            "(including global ones) are listed in index.json in that directory; asking "
-            "for variables that all have values returns already_exists. The result's "
-            "resource_url is the link to that form; use it as is when you point a human to "
-            "it"
+            "either a secret or plain configuration. You may pass values you already know "
+            "(for both secret and plain variables) alongside variables left blank for a human; "
+            "if you already know every value or want to update an existing variable, use "
+            "credential.save instead. The platform posts a notice in the current channel with "
+            "a link to the form, and once a variable has a value it appears as the file "
+            "$MISSIONCREW_CREDENTIALS_DIR/<name>/<VARIABLE>, readable from your next command "
+            "on. Environments the project already has (including global ones) are listed in "
+            "index.json in that directory; asking for variables that all already have values "
+            "returns already_exists. The result's resource_url is the link to that form; use "
+            "it as is when you point a human to it"
         ),
         "orchestrator_only": False,
         "automation_allowed": False,
@@ -603,12 +638,14 @@ ACTION_DEFINITIONS = {
                             "the human who fills it in"),
             "variables": ("required: a list of {name, secret, value}, even when you need a "
                           "single value, e.g. [{\"name\": \"TOKEN\"}]. name is upper case "
-                          "like URL, USERNAME, PASSWORD, TOKEN. secret defaults to true: a "
-                          "human fills the value and the platform redacts it; never pass a "
-                          "secret value here. With secret false the value is plain "
-                          "configuration, visible to everyone: give the value when you "
-                          "already know it, or leave it for the human. For an environment "
-                          "this project already has, only the variables it lacks are added"),
+                          "like URL, USERNAME, PASSWORD, TOKEN. secret defaults to true "
+                          "(stored apart from metadata and redacted in logs); with secret false "
+                          "the value is plain configuration, visible to everyone. Omit value "
+                          "for variables a human must fill in, or pass value when you already "
+                          "know it (for either secret or plain variables). For an environment "
+                          "this project already has, new variables are added and pending "
+                          "variables can be filled; already-available variables are not "
+                          "overwritten (use credential.save to update them)"),
         },
     },
     "callback.create": {
@@ -813,6 +850,7 @@ ACTION_ARGUMENTS = {
     "webhook.history": {"source", "id", "event", "action", "repository", "limit",
                         "before_id"},
     "automation.run": {"id"},
+    "credential.save": {"name", "description", "variables"},
     "credential.request": {"name", "description", "variables"},
     "callback.create": {"note", "delay_seconds", "at", "channel", "task",
                         "webhook_source", "event", "action", "repository", "filter"},
@@ -1241,7 +1279,11 @@ class AgentActionService:
             raise AgentToolError(
                 "permission_denied", f"{subject} 无权执行 {action}", 403,
             )
-        arguments = _redact_arguments(arguments, self.store.redact_credentials)
+        # credential.save / credential.request 的 secret 变量值必须原样入库(避免与
+        # 其他既有凭据同值时被替换成占位符);它们的 description 与普通变量值由 credentials.py
+        # 在落库前脱敏。其余动作的参数统一先脱敏再执行。
+        if action not in {"credential.save", "credential.request"}:
+            arguments = _redact_arguments(arguments, self.store.redact_credentials)
         handlers = {
             "task.create": self._create_task,
             "task.update": self._update_task,
@@ -1281,6 +1323,7 @@ class AgentActionService:
             "automation.list": self._list_automations,
             "webhook.history": self._webhook_history,
             "automation.run": self._run_automation,
+            "credential.save": self._save_credential,
             "credential.request": self._request_credential,
             "callback.create": self._create_callback,
             "callback.list": self._list_callbacks,
@@ -2395,8 +2438,54 @@ class AgentActionService:
             "resource_url": automation_resource_url(project.id, automation.id),
         }
 
+    def _save_credential(self, project: Project, identity: AgentIdentity,
+                         arguments: dict, context: AgentRunContext) -> dict:
+        name = str(arguments.get("name") or "").strip()
+        raw_description = arguments.get("description")
+        if raw_description is not None and not isinstance(raw_description, str):
+            raise AgentToolError("invalid_arguments", "description 必须是字符串")
+        if arguments.get("variables") is None:
+            raise AgentToolError(
+                "invalid_arguments",
+                "variables 必填:列出要保存或更新的变量及值,如 "
+                "[{\"name\": \"TOKEN\", \"value\": \"...\"}]")
+        settings_url = settings_resource_url(project.id, "credentials")
+        had_global = self.store.get_credential("", name) is not None if name else False
+        try:
+            credential, created, updated_names = upsert_environment(
+                self.store, project_id=project.id, name=name,
+                description=raw_description,
+                variables=arguments["variables"], actor=identity.actor)
+        except ValueError as exc:
+            raise AgentToolError("invalid_arguments", str(exc)) from exc
+        if context.run_id > 0:
+            self.store.redact_run_events(context.run_id)
+        listed = [{"name": item.name, "secret": item.secret,
+                   "status": "available" if item.has_value else "pending"}
+                  for item in credential.variables]
+        pending = [item["name"] for item in listed if item["status"] == "pending"]
+        saved_vars = "、".join(f"`{key}`" for key in updated_names)
+        override_note = "（已在本项目覆盖同名全局环境）" if (created and had_global) else ""
+        desc_note = f"({credential.description})" if credential.description else ""
+        action_verb = "已保存" if created else "已更新"
+        tail = (f"；仍有待填写变量 {'、'.join(f'`{key}`' for key in pending)}，"
+                f"请在[项目设置 → 凭据]({settings_url})中补充"
+                if pending else f"；可在[项目设置 → 凭据]({settings_url})中查看或调整")
+        return {
+            "summary": (f"{action_verb}环境 `{credential.name}`{desc_note}"
+                        f"的变量 {saved_vars}{override_note}{tail}"),
+            "created": created,
+            "updated_variables": updated_names,
+            "overrides_global": had_global,
+            "credential": {"name": credential.name, "description": credential.description,
+                           "scope": credential.scope,
+                           "status": "pending" if pending else "available",
+                           "variables": listed},
+            "resource_url": settings_url,
+        }
+
     def _request_credential(self, project: Project, identity: AgentIdentity,
-                            arguments: dict, _context: AgentRunContext) -> dict:
+                            arguments: dict, context: AgentRunContext) -> dict:
         self._require_chat_identity(identity)
         name = str(arguments.get("name") or "").strip()
         description = str(arguments.get("description") or "").strip()
@@ -2417,9 +2506,12 @@ class AgentActionService:
             raise AgentToolError(
                 "already_exists",
                 f"环境 {name} 里这些变量都已可用,直接读取 "
-                f"$MISSIONCREW_CREDENTIALS_DIR/{name}/<变量名>", 409) from exc
+                f"$MISSIONCREW_CREDENTIALS_DIR/{name}/<变量名>;"
+                "如需更新已有变量的值,请调用 credential.save", 409) from exc
         except ValueError as exc:
             raise AgentToolError("invalid_arguments", str(exc)) from exc
+        if context.run_id > 0:
+            self.store.redact_run_events(context.run_id)
         listed = [{"name": item.name, "secret": item.secret,
                    "status": "available" if item.has_value else "pending"}
                   for item in credential.variables]

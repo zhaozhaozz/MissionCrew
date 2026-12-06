@@ -89,7 +89,7 @@ MissionCrew 是本地多 Agent harness：它负责装配角色、Runtime/模型�
 
 人保存给 Agent 的凭据以**环境**为单位：一个环境是一组配套使用的变量（地址 + 用户名 + 密码，或只有一个 token），每个变量单独标记是否 secret。`credentials/` 链接到项目级凭据目录 `projects/<project>/runtime-context/credentials/`（目录权限 0700），每个环境是其中一个子目录（0700），每个有值的变量一个文件（0600），文件名就是变量名，如 `credentials/STAGING_ADMIN/PASSWORD`、`credentials/SENTRY/TOKEN`。文件内容是值本身：单行值不带结尾换行，多行值（如 PEM 私钥）保留结尾换行。`index.json` 列出每个环境的名字、用途、作用域（`global` / `project`）和变量表（`variables`：每个变量的 `name`、`secret`、`available`），不含保密值。
 
-项目可用的环境是全局环境加本项目环境，同名时项目的**整份**覆盖全局的：不逐变量合并，全局那个里有而项目这个里没有的变量在该项目读不到。人在全局设置或项目设置里保存、修改、删除环境后，平台立即重写受影响项目的目录（全局环境影响所有项目），长驻会话的下一条命令就能读到新值。
+项目可用的环境是全局环境加本项目环境，同名时项目的**整份**覆盖全局的：不逐变量合并，全局那个里有而项目这个里没有的变量在该项目读不到。人（在全局设置或项目设置里）或 Agent（经 `credential.save` / `credential.request` 在本项目里）保存、修改、删除环境后，平台立即重写受影响项目的目录（全局环境影响所有项目），长驻会话的下一条命令就能读到新值。
 
 两种变量的区别只在保密方式：
 
@@ -102,7 +102,7 @@ MissionCrew 是本地多 Agent harness：它负责装配角色、Runtime/模型�
 
 人保存环境时提交的是完整的变量列表，每个变量都要有值；把已保存的 secret 改成普通变量必须重新填值，否则等于把保密值显示出来。普通变量的值最长 4 KB，secret 的值最长 64 KB，一个环境最多 50 个变量。
 
-Agent 只在需要的那条命令里内联读取 secret 变量（如 `NPM_TOKEN="$(cat "$MISSIONCREW_CREDENTIALS_DIR/NPM/TOKEN")" npm publish`），不打印，也不复制进其他文件或消息；缺少变量时调用 `credential.request` 登记一个环境或给已有环境补变量，请人到项目设置里填写，不在聊天里索要。登记时普通变量可以直接带上已知的值，这些值立即出现在目录里；secret 变量等人填写，`index.json` 里以 `available: false` 标出，所有变量都没有值的环境不出现在目录里。secret 的值从不进入 Prompt、Agent Tool 结果或任何 Web 接口的返回值。消息、运行过程日志、自动化运行输出、Agent Tool 参数和 publish-file 发布的文本文件在落库前，平台会把其中出现的 secret 原文（以及它的 URL 编码形式）替换成 `[credential:<环境>.<变量>]`；短于 8 个字符的值不做替换，以免误伤正文。这只是防止无意泄漏的兜底：被拆开或重新编码过的值认不出来，它也不是针对恶意本地进程的隔离。
+Agent 只在需要的那条命令里内联读取 secret 变量（如 `NPM_TOKEN="$(cat "$MISSIONCREW_CREDENTIALS_DIR/NPM/TOKEN")" npm publish`），不打印，也不复制进其他文件或消息。Agent 自己已知的值（包括 secret 变量，如刚生成的 token/密钥、需要补填的待填变量或需轮换的已有 secret）可以直接调用 `credential.save` 写入或更新到本项目环境，未提及的原有变量保持不动；缺少且未知的变量则调用 `credential.request` 登记一个环境或给已有环境补变量，请人到项目设置里填写，不在聊天里索要（登记时已知的普通变量或 secret 也可以直接带上 `value` 立即生效）。还没有值的变量在 `index.json` 里以 `available: false` 标出，所有变量都没有值的环境不出现在目录里。secret 的值从不进入 Prompt、Agent Tool 结果或任何 Web 接口的返回值。消息、运行过程日志、自动化运行输出、Agent Tool 参数和 publish-file 发布的文本文件在落库前，平台会把其中出现的 secret 原文（以及它的 URL 编码形式）替换成 `[credential:<环境>.<变量>]`（通过 `credential.save` / `credential.request` 写入的新 secret 还会对当前运行已记录的过程事件补做一次脱敏）；短于 8 个字符的值不做替换，以免误伤正文。这只是防止无意泄漏的兜底：被拆开或重新编码过的值认不出来，它也不是针对恶意本地进程的隔离。
 
 **从旧版升级**：旧版的一份凭据是单个保密值，文件是 `credentials/<名称>`。服务启动时自动迁成环境：凭据 `NAME` 变成同名环境，原来的值放进 secret 变量 `VALUE`（读取路径从 `credentials/NAME` 变成 `credentials/NAME/VALUE`），名字、作用域、用途和待填写状态都不变；`GITHUB_TOKEN` 例外，它变成下面说的 `GITHUB` 环境的 `TOKEN`。迁移后可以在页面上把相关的几个环境重新整理成一个。自动化脚本里写死的旧路径需要按新路径修改。
 

@@ -1990,6 +1990,32 @@ class Store:
         pairs = self._redaction_pairs()
         return redact_text(text, pairs) if pairs and text else text
 
+    def redact_run_events(self, run_id: int) -> int:
+        """用当前凭据表对指定 run 已落库的事件再做一遍脱敏(例如 Agent 在本轮里刚
+        保存了新 secret,把之前已经记入工具调用日志的原文一并抹掉)。"""
+        if run_id <= 0:
+            return 0
+        with self._lock:
+            self._flush_run_events()
+            pairs = self._redaction_pairs()
+            if not pairs:
+                return 0
+            rows = self._conn.execute(
+                "SELECT id, content FROM run_events WHERE run_id=? ORDER BY id",
+                (run_id,)).fetchall()
+            updated = 0
+            for row in rows:
+                content = str(row["content"] or "")
+                cleaned = redact_text(content, pairs)
+                if cleaned != content:
+                    self._conn.execute(
+                        "UPDATE run_events SET content=? WHERE id=?",
+                        (cleaned, row["id"]))
+                    updated += 1
+            if updated:
+                self._conn.commit()
+            return updated
+
     def _redact_message(self, content: str,
                         spans: list[dict]) -> tuple[str, list[dict]]:
         """消息正文脱敏。提及范围是正文里的码点偏移,替换会改变长度,所以只替换

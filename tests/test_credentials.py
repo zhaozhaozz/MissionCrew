@@ -478,19 +478,246 @@ def test_credential_request_with_variables_registers_an_environment(seeded):
     assert not extended.has_value and extended.description == "登录本机 Bot 控制台"
     assert (directory / "PASSWORD").read_text() == BOT_PASSWORD
 
-    # secret 的值不能经参数传;继承的全局环境缺变量要求换做法
+    # 补填待填写的 secret 变量(credential.request 允许带已知 secret 值)
+    filled_by_agent = call("credential.request", {
+        "name": "LOCAL_BOT", "description": "补填 API key",
+        "variables": [{"name": "API_KEY", "value": "bot-api-secret-987654"}]})
+    assert filled_by_agent["credential"]["status"] == "available"
+    assert "bot-api-secret-987654" not in json.dumps(filled_by_agent, ensure_ascii=False)
+    assert (directory / "API_KEY").read_text() == "bot-api-secret-987654"
+    assert (directory / "PASSWORD").read_text() == BOT_PASSWORD     # 原有 secret 保留
+    assert seeded.get_credential("webshop", "LOCAL_BOT").requested_by == ""
+
+    # 新建环境时可同时带上已知的 secret 值与待人填写的 secret
+    mixed = call("credential.request", {
+        "name": "MIXED_ENV", "description": "部分已知的环境",
+        "variables": [{"name": "TOKEN", "value": "known-secret-12345678"},
+                      {"name": "ADMIN_PASS"}]})
+    assert mixed["credential"]["status"] == "pending"
+    assert mixed["credential"]["variables"] == [
+        {"name": "TOKEN", "secret": True, "status": "available"},
+        {"name": "ADMIN_PASS", "secret": True, "status": "pending"}]
+    assert "known-secret-12345678" not in json.dumps(mixed, ensure_ascii=False)
+    assert (directory.parent / "MIXED_ENV" / "TOKEN").read_text() == "known-secret-12345678"
+    assert not (directory.parent / "MIXED_ENV" / "ADMIN_PASS").exists()
+
+    # 继承的全局环境缺变量或空 variables 仍拒绝
     save_environment(seeded, project_id="", name="SHARED", variables=BOT_VARIABLES)
-    for arguments in ({"name": "OTHER", "variables": [{"name": "TOKEN", "value": "s" * 20}]},
-                      {"name": "SHARED", "variables": [{"name": "API_KEY"}]},
+    for arguments in ({"name": "SHARED", "variables": [{"name": "API_KEY"}]},
                       {"name": "OTHER", "variables": []}):
         with pytest.raises(Exception) as exc:
             call("credential.request", {"description": "x", **arguments})
         assert getattr(exc.value, "code", "") == "invalid_arguments", (arguments, exc.value)
-    with pytest.raises(Exception) as exc:      # 全局环境里已有的变量:直接用
+    with pytest.raises(Exception) as exc:      # 全局环境里已有的变量:直接用(并提示 credential.save)
         call("credential.request", {"name": "SHARED", "description": "x",
                                     "variables": [{"name": "PASSWORD"}]})
     assert getattr(exc.value, "code", "") == "already_exists", exc.value
+    assert "credential.save" in str(exc.value)
     assert seeded.get_credential("webshop", "SHARED") is None
+
+
+def test_credential_save_creates_fills_and_rotates_secrets(seeded):
+    chat = ChatEngine(seeded, max_workers=2)
+    config, call = _run(seeded, chat, "dev")
+    cred_dir = Path(config.env["MISSIONCREW_CREDENTIALS_DIR"])
+    token_v1 = "sntrys_" + "a1b2c3d4" * 4
+    token_v2 = "sntrys_" + "Z9y8X7w6" * 4
+
+    # 1. Agent 新建含 secret 与普通变量的环境:立即落盘 0600,返回值和频道回执均不含 secret
+    created = call("credential.save", {
+        "name": "SENTRY", "description": "Sentry 上报与查询",
+        "variables": [{"name": "URL", "secret": False, "value": "https://sentry.example.com"},
+                      {"name": "TOKEN", "value": token_v1}],
+    })
+    assert created["created"] is True
+    assert created["updated_variables"] == ["URL", "TOKEN"]
+    assert created["overrides_global"] is False
+    assert created["resource_url"] == "/resources/webshop/settings/credentials"
+    assert created["credential"] == {
+        "name": "SENTRY", "description": "Sentry 上报与查询", "scope": "project",
+        "status": "available",
+        "variables": [{"name": "URL", "secret": False, "status": "available"},
+                      {"name": "TOKEN", "secret": True, "status": "available"}],
+    }
+    assert token_v1 not in json.dumps(created, ensure_ascii=False)
+    receipt = seeded.list_messages("general")[-1]["content"]
+    assert "`credential.save`" in receipt and "`SENTRY`" in receipt and token_v1 not in receipt
+    assert (cred_dir / "SENTRY" / "TOKEN").read_text() == token_v1
+    assert (cred_dir / "SENTRY" / "TOKEN").stat().st_mode & 0o777 == 0o600
+    assert (cred_dir / "SENTRY" / "URL").read_text() == "https://sentry.example.com"
+    stored = seeded.get_credential("webshop", "SENTRY")
+    assert stored.has_value and stored.variable("TOKEN").fingerprint == "…" + token_v1[-4:]
+    assert token_v1 not in json.dumps(stored.to_dict(), ensure_ascii=False)
+    assert seeded.redact_credentials(f"auth {token_v1}") == "auth [credential:SENTRY.TOKEN]"
+
+    # 2. 轮换已有 secret:未提及的变量和原 description 保持不动,文件和指纹立即更新
+    rotated = call("credential.save", {
+        "name": "SENTRY",
+        "variables": [{"name": "TOKEN", "value": token_v2}],
+    })
+    assert rotated["created"] is False and rotated["updated_variables"] == ["TOKEN"]
+    assert (cred_dir / "SENTRY" / "TOKEN").read_text() == token_v2
+    assert (cred_dir / "SENTRY" / "URL").read_text() == "https://sentry.example.com"
+    stored = seeded.get_credential("webshop", "SENTRY")
+    assert stored.description == "Sentry 上报与查询"
+    assert stored.variable("TOKEN").fingerprint == "…" + token_v2[-4:]
+
+    # 3. 更新已有普通变量时省略 secret 保持为普通变量;显式改 secret 可升降级
+    call("credential.save", {
+        "name": "SENTRY",
+        "variables": [{"name": "URL", "value": "https://sentry2.example.com"}],
+    })
+    assert not seeded.get_credential("webshop", "SENTRY").variable("URL").secret
+    assert seeded.get_credential("webshop", "SENTRY").variable("URL").value == \
+        "https://sentry2.example.com"
+    assert (cred_dir / "SENTRY" / "TOKEN").read_text() == token_v2
+    call("credential.save", {
+        "name": "SENTRY",
+        "variables": [{"name": "URL", "secret": True, "value": "https://private-sentry.internal"}],
+    })
+    assert seeded.get_credential("webshop", "SENTRY").variable("URL").secret
+    assert seeded.get_credential("webshop", "SENTRY").variable("URL").value == ""
+    assert seeded.credential_secrets("webshop", "SENTRY")["URL"] == "https://private-sentry.internal"
+    call("credential.save", {
+        "name": "SENTRY",
+        "variables": [{"name": "URL", "secret": False, "value": "https://public.example.com"}],
+    })
+    assert not seeded.get_credential("webshop", "SENTRY").variable("URL").secret
+    assert "URL" not in seeded.credential_secrets("webshop", "SENTRY")
+
+    # 4. 补填经 credential.request 登记的待填 secret:部分填完保留 requested_by,全填完清空
+    call("credential.request", {
+        "name": "DEPLOY", "description": "部署账号",
+        "variables": [{"name": "KEY_A"}, {"name": "KEY_B"}],
+    })
+    part = call("credential.save", {
+        "name": "DEPLOY", "variables": [{"name": "KEY_A", "value": "deploy-key-aaaa1111"}],
+    })
+    assert part["credential"]["status"] == "pending"
+    assert seeded.get_credential("webshop", "DEPLOY").requested_by == "role:dev"
+    done = call("credential.save", {
+        "name": "DEPLOY", "variables": [{"name": "KEY_B", "value": "deploy-key-bbbb2222"}],
+    })
+    assert done["credential"]["status"] == "available"
+    assert seeded.get_credential("webshop", "DEPLOY").has_value
+    assert seeded.get_credential("webshop", "DEPLOY").requested_by == ""
+    assert (cred_dir / "DEPLOY" / "KEY_A").read_text() == "deploy-key-aaaa1111"
+    assert (cred_dir / "DEPLOY" / "KEY_B").read_text() == "deploy-key-bbbb2222"
+
+    # 5. GITHUB/TOKEN 更新同步 gh 配置,且拒绝存为普通变量
+    call("credential.save", {
+        "name": "GITHUB", "description": "项目 GitHub PAT",
+        "variables": [{"name": "TOKEN", "value": PROJECT_GITHUB}],
+    })
+    assert github_token(seeded, "webshop") == (PROJECT_GITHUB, "project")
+    assert (cred_dir / "GITHUB" / "TOKEN").read_text() == PROJECT_GITHUB
+
+    # 6. 参数校验错误
+    for bad_args in (
+            {"name": "SENTRY"},
+            {"name": "SENTRY", "variables": []},
+            {"name": "SENTRY", "variables": [{"name": "TOKEN"}]},
+            {"name": "SENTRY", "variables": [{"name": "TOKEN", "value": "   "}]},
+            {"name": "bad-name", "variables": [{"name": "TOKEN", "value": "x" * 12}]},
+            {"name": "SENTRY", "description": 123, "variables": [{"name": "TOKEN", "value": "x"}]},
+            {"name": "GITHUB", "variables": [{"name": "TOKEN", "secret": False, "value": GITHUB}]},
+            {"name": "SENTRY", "variables": [{"name": "BIG", "secret": False, "value": "x" * 5000}]}):
+        with pytest.raises(Exception) as exc:
+            call("credential.save", bad_args)
+        assert getattr(exc.value, "code", "") == "invalid_arguments", (bad_args, exc.value)
+
+
+def test_credential_save_global_override_and_redaction(seeded):
+    save_environment(seeded, project_id="", name="STAGING", description="全局预发",
+                     variables=BOT_VARIABLES)
+    _secret(seeded, "", "GITHUB", GITHUB)
+    chat = ChatEngine(seeded, max_workers=2)
+    config, call = _run(seeded, chat, "dev")
+    cred_dir = Path(config.env["MISSIONCREW_CREDENTIALS_DIR"])
+    run_id = seeded._query("SELECT id FROM chat_runs ORDER BY id DESC LIMIT 1")[0]["id"]
+
+    # 1. 全局环境不允许只更新部分变量(避免整份覆盖丢掉其他变量)
+    with pytest.raises(Exception) as exc:
+        call("credential.save", {
+            "name": "STAGING", "variables": [{"name": "PASSWORD", "value": "new-pass-123456"}]})
+    assert getattr(exc.value, "code", "") == "invalid_arguments"
+    assert seeded.get_credential("webshop", "STAGING") is None
+    assert (cred_dir / "STAGING" / "PASSWORD").read_text() == BOT_PASSWORD
+
+    # 2. 提供全局环境的全部变量即可在本项目创建覆盖,省略 secret/description 时沿用全局
+    override = call("credential.save", {
+        "name": "STAGING",
+        "variables": [{"name": "URL", "value": "http://127.0.0.1:9999"},
+                      {"name": "USERNAME", "value": "proj-admin"},
+                      {"name": "PASSWORD", "value": "proj-pass-999999"}],
+    })
+    assert override["created"] is True and override["overrides_global"] is True
+    assert "覆盖同名全局环境" in seeded.list_messages("general")[-1]["content"]
+    proj_env = seeded.get_credential("webshop", "STAGING")
+    assert proj_env.description == "全局预发"
+    assert not proj_env.variable("URL").secret and not proj_env.variable("USERNAME").secret
+    assert proj_env.variable("PASSWORD").secret
+    assert (cred_dir / "STAGING" / "PASSWORD").read_text() == "proj-pass-999999"
+    # 全局环境本身未被改动
+    assert seeded.credential_secrets("", "STAGING") == {"PASSWORD": BOT_PASSWORD}
+
+    # 3. 写入与已有凭据同值的 secret 不会被提前脱敏弄坏;而 description 和普通变量里的
+    # 既有或新写入 secret 都会被脱敏
+    fresh_secret = "fresh_secret_token_987654321"
+    seeded.append_run_event(run_id, "tool", f"call credential.save {fresh_secret}")
+    seeded.stream_run_event(run_id, "text", f"buffered {fresh_secret}")
+    call("credential.save", {
+        "name": "MIRROR",
+        "description": f"mirrors {GITHUB} and {fresh_secret}",
+        "variables": [{"name": "SAME_AS_GH", "secret": True, "value": GITHUB},
+                      {"name": "FRESH", "secret": True, "value": fresh_secret},
+                      {"name": "LEAK_TRY", "secret": False, "value": f"{GITHUB} / {fresh_secret}"}],
+    })
+    assert seeded.credential_secrets("webshop", "MIRROR") == {
+        "SAME_AS_GH": GITHUB, "FRESH": fresh_secret}
+    mirror = seeded.get_credential("webshop", "MIRROR")
+    assert GITHUB not in mirror.description and fresh_secret not in mirror.description
+    assert "[credential:GITHUB.TOKEN]" in mirror.description
+    assert "[credential:MIRROR.FRESH]" in mirror.description
+    leak_val = mirror.variable("LEAK_TRY").value
+    assert GITHUB not in leak_val and fresh_secret not in leak_val
+    assert "[credential:GITHUB.TOKEN]" in leak_val and "[credential:MIRROR.FRESH]" in leak_val
+    # 保存前已写入/在缓冲里的 run_events 均已补脱敏
+    events = seeded.run_events_page(run_id)["events"]
+    joined = "\n".join(row["content"] for row in events)
+    assert fresh_secret not in joined
+    assert "[credential:MIRROR.FRESH]" in joined
+
+
+def test_automation_can_opt_in_to_credential_save(seeded):
+    chat = ChatEngine(seeded, max_workers=2)
+    service = AutomationService(seeded, chat.agent_tools)
+    # 默认白名单不含 credential.save
+    default_auto, _ = save_automation(seeded, "webshop", id="no-cred", script="echo ok\n")
+    with pytest.raises(Exception) as exc:
+        chat.agent_tools.execute(
+            chat.agent_tools.authenticate(
+                chat.agent_tools.issue_automation_token(default_auto, 600)),
+            "credential.save",
+            {"name": "ROTATED", "variables": [{"name": "TOKEN", "value": "tok_1234567890"}]},
+            None, "auto-deny-1")
+    assert getattr(exc.value, "code", "") == "permission_denied", exc.value
+
+    # 显式授权 credential.save 后可轮换 secret,且新 secret 在脚本输出里会被脱敏
+    rotated_auto, _ = save_automation(
+        seeded, "webshop", id="rotator", actions=["credential.save"],
+        script="echo ok\n")
+    new_token = "rot_" + "AbCdEf1234" * 3
+    res = chat.agent_tools.execute(
+        chat.agent_tools.authenticate(
+            chat.agent_tools.issue_automation_token(rotated_auto, 600)),
+        "credential.save",
+        {"name": "ROTATED", "description": "自动轮换令牌",
+         "variables": [{"name": "TOKEN", "value": new_token}]},
+        None, "auto-ok-1")
+    assert res["created"] is True
+    assert (credential_context_dir("webshop") / "ROTATED" / "TOKEN").read_text() == new_token
+    assert seeded.redact_credentials(f"out {new_token}") == "out [credential:ROTATED.TOKEN]"
 
 
 def test_api_saves_environments_and_only_returns_plain_variable_values(seeded):
