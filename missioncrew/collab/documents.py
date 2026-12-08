@@ -1,6 +1,7 @@
 """项目版本文件库：普通目录作为工作树，独立 Git 仓库保存历史。"""
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -15,8 +16,26 @@ from .resource_urls import missioncrew_resource_url
 
 _PROJECT_ID_RE = re.compile(r"[\w-]+")
 _REVISION_RE = re.compile(r"[0-9a-fA-F]{7,40}")
+_TASK_DOCS_ROOT_RE = re.compile(
+    r"/?[^\s`\"'()<>\[\]]*?\.missioncrew/workspaces/"
+    r"[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
+)
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
+
+
+@lru_cache(maxsize=512)
+def _exact_root_re(root: str) -> re.Pattern[str]:
+    return re.compile(re.escape(root) + r"(?=$|[/\s`\"'()<>\[\]])")
+
+
+@lru_cache(maxsize=256)
+def _workspace_docs_root_re(project_id: str) -> re.Pattern[str]:
+    safe_project = re.escape(project_id)
+    return re.compile(
+        rf"/?[^\s`\"'()<>\[\]]*?\.missioncrew/agent-workspaces/"
+        rf"{safe_project}/[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
+    )
 
 
 def _project_lock(project_id: str) -> threading.RLock:
@@ -65,36 +84,35 @@ def normalize_document_resource_urls(text: str, project_id: str,
     数据目录当成 Web 链接发布。workspace 符号链接使用单独模式兼容。
     """
     normalized = str(text)
+    if not normalized or ("/" not in normalized and "\\" not in normalized):
+        return normalized
     resource_root = document_resource_url(project_id)
     roots: set[str] = set()
     for value in local_roots:
-        if not str(value):
+        raw = str(value)
+        if not raw:
             continue
-        path = Path(value).expanduser()
-        roots.add(str(path).rstrip("/"))
+        path = Path(raw).expanduser()
+        raw_root = str(path).rstrip("/")
+        if raw_root and raw_root in normalized:
+            roots.add(raw_root)
         try:
-            roots.add(str(path.resolve()).rstrip("/"))
+            resolved_root = str(path.resolve()).rstrip("/")
         except OSError:
-            pass
+            resolved_root = ""
+        if resolved_root and resolved_root in normalized:
+            roots.add(resolved_root)
     for root in sorted(roots, key=len, reverse=True):
-        if root:
-            normalized = re.sub(
-                re.escape(root) + r"(?=$|[/\s`\"'()<>\[\]])",
-                resource_root, normalized)
+        normalized = _exact_root_re(root).sub(resource_root, normalized)
 
     # Agent 常回显 harness 中的 documents 符号链接，而不是它解析后的真实
     # 文档库目录。只替换链接根；后续相对路径原样保留为资源 URL 路径。
-    safe_project = re.escape(project_id)
-    workspace_root = re.compile(
-        rf"/?[^\s`\"'()<>\[\]]*?\.missioncrew/agent-workspaces/"
-        rf"{safe_project}/[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
-    )
-    normalized = workspace_root.sub(resource_root, normalized)
-    task_root = re.compile(
-        r"/?[^\s`\"'()<>\[\]]*?\.missioncrew/workspaces/"
-        r"[^\s`\"'()<>\[\]]*?/\.missioncrew/documents"
-    )
-    return task_root.sub(resource_root, normalized)
+    if ".missioncrew/agent-workspaces/" in normalized:
+        normalized = _workspace_docs_root_re(project_id).sub(
+            resource_root, normalized)
+    if ".missioncrew/workspaces/" in normalized:
+        normalized = _TASK_DOCS_ROOT_RE.sub(resource_root, normalized)
+    return normalized
 
 
 class VersionedFileLibrary:

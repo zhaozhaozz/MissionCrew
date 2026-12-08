@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_channel_created
   ON messages(channel, created_at DESC);
+-- 频道消息分页、全量历史导出与最新消息 id 都按 (channel, id) 顺序读取,
+-- 没有此索引时每次都走 created_at 索引后再做临时 B-tree 排序
+CREATE INDEX IF NOT EXISTS idx_messages_channel_id
+  ON messages(channel, id);
 CREATE TABLE IF NOT EXISTS chat_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   channel TEXT NOT NULL, role_id TEXT NOT NULL, backend_id TEXT DEFAULT '',
@@ -1028,25 +1032,90 @@ class Store:
     def list_tasks(self, project_id: Optional[str] = None,
                    include_archived: bool = True,
                    source_id: Optional[str] = None) -> list[Task]:
-        ts = [Task.from_dict(d) for d in self._list("tasks")]
-        latest_briefs = {
-            row["task_id"]: float(row["latest"] or 0)
-            for row in self._query(
-                "SELECT task_id, MAX(created_at) AS latest "
-                "FROM task_briefs GROUP BY task_id")
-        }
-        for task in ts:
-            task.updated_at = max(
-                task.updated_at, latest_briefs.get(task.id, 0))
         if project_id is not None:
-            ts = [task for task in ts if task.project_id == project_id]
+            rows = self._query(
+                "SELECT data FROM tasks "
+                "WHERE json_extract(data, '$.project_id')=?",
+                (project_id,),
+            )
+            ts = [Task.from_dict(json.loads(row["data"])) for row in rows]
+        else:
+            ts = [Task.from_dict(d) for d in self._list("tasks")]
         if source_id is not None:
             ts = [task for task in ts if task.source_id == source_id]
         if not include_archived:
             ts = [task for task in ts if not task.archived]
+        if ts:
+            brief_stats = self.list_task_brief_stats(
+                [task.id for task in ts] if project_id is not None else None)
+            for task in ts:
+                stat = brief_stats.get(task.id)
+                if stat is not None:
+                    task.updated_at = max(task.updated_at, stat[2])
         return sorted(
             ts, key=lambda task: (
                 -task.updated_at, -task.created_at, task.id))
+
+    def list_task_brief_stats(
+            self, task_ids: Optional[Sequence[str]] = None
+    ) -> dict[str, tuple[int, int, float]]:
+        """批量统计任务简报的 (条数, 最大 id, 最新 created_at)，避免逐任务查库。"""
+        if task_ids is not None:
+            unique_ids = list(dict.fromkeys(task_ids))
+            if not unique_ids:
+                return {}
+            if len(unique_ids) <= 200:
+                marks = ",".join("?" * len(unique_ids))
+                rows = self._query(
+                    "SELECT task_id, COUNT(*) AS cnt, MAX(id) AS max_id, "
+                    "MAX(created_at) AS latest FROM task_briefs "
+                    f"WHERE task_id IN ({marks}) GROUP BY task_id",
+                    tuple(unique_ids),
+                )
+            else:
+                rows = self._query(
+                    "SELECT task_id, COUNT(*) AS cnt, MAX(id) AS max_id, "
+                    "MAX(created_at) AS latest FROM task_briefs GROUP BY task_id"
+                )
+        else:
+            rows = self._query(
+                "SELECT task_id, COUNT(*) AS cnt, MAX(id) AS max_id, "
+                "MAX(created_at) AS latest FROM task_briefs GROUP BY task_id"
+            )
+        return {
+            str(row["task_id"]): (
+                int(row["cnt"] or 0),
+                int(row["max_id"] or 0),
+                float(row["latest"] or 0.0),
+            )
+            for row in rows
+        }
+
+    def list_task_briefs_bulk(
+            self, task_ids: Sequence[str],
+            limit: Optional[int] = 200) -> dict[str, list[dict]]:
+        """按任务 id 批量拉取状态简报（每任务按 id 倒序、受 limit 约束）。"""
+        unique_ids = list(dict.fromkeys(task_ids))
+        if not unique_ids:
+            return {}
+        cap = None if limit is None else max(1, min(int(limit), 1000))
+        grouped: dict[str, list[dict]] = {tid: [] for tid in unique_ids}
+        chunk_size = 500
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start:start + chunk_size]
+            marks = ",".join("?" * len(chunk))
+            rows = self._query(
+                f"SELECT * FROM task_briefs WHERE task_id IN ({marks}) "
+                "ORDER BY task_id, id DESC",
+                tuple(chunk),
+            )
+            for row in rows:
+                bucket = grouped.get(str(row["task_id"]))
+                if bucket is None:
+                    continue
+                if cap is None or len(bucket) < cap:
+                    bucket.append(dict(row))
+        return grouped
 
     def delete_task(self, id: str) -> None:
         with self._lock, self._conn:

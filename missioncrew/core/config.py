@@ -10,6 +10,7 @@ MC_HOME 布局:
   projects/<id>/guidelines             项目准则 Markdown 普通目录
   projects/<id>/guideline-history.git  准则 Git 版本历史(与工作目录分离)
   projects/<id>/runtime-context/guidelines/*.md  Runtime 按需读取的准则全文
+  projects/<id>/runtime-context/tasks/*.md       项目活跃 Task 的共享只读 Markdown 视图
   projects/<id>/skills/<skill-id>/SKILL.md       项目完整 Skill 投放目录
   projects/<id>/skill-history.git                完整 Skill 包 Git 版本历史
   projects/<id>/runtime-context/skills/<skill-id> 已启用 Skill 的共享链接视图

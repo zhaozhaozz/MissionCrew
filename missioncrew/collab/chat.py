@@ -393,7 +393,9 @@ class ChatEngine:
             max_workers=self._max_workers, thread_name_prefix="chat-run")
         self._futures: list[Future] = []
         self._futures_lock = threading.Lock()
-        self._history_lock = threading.Lock()
+        # 频道历史写盘按频道串行:不同频道互不阻塞,且绝不在全局 _run_state_lock 内写盘
+        self._history_locks_guard = threading.Lock()
+        self._history_locks: dict[str, threading.Lock] = {}
         self._chain_run_lock = threading.Lock()
         # 执行位调度:排队运行只登记在 _waiting,不占执行池线程;拿到执行位的
         # channel×role 才提交到池里。执行位同时受全局上限(_max_workers)与角色
@@ -433,6 +435,10 @@ class ChatEngine:
             return f"{base}::context-{channel.context_start_message_id}"
         return base
 
+    def _channel_history_lock(self, channel_id: str) -> threading.Lock:
+        with self._history_locks_guard:
+            return self._history_locks.setdefault(channel_id, threading.Lock())
+
     def _slot_busy(self, channel_id: str, role_id: str) -> bool:
         """channel×role 是否持有执行位(正在装配或执行一轮,持有 Agent Tool 令牌)。"""
         with self._sched_lock:
@@ -469,7 +475,8 @@ class ChatEngine:
              mention_spans: Optional[list[dict]] = None,
              context: Optional[dict] = None,
              origin_run_id: Optional[int] = None,
-             kind: str = "message") -> int:
+             kind: str = "message",
+             *, _write_history: bool = True) -> int:
         """发布消息，并只按可信的结构化提及异步触发角色。
 
         Web 人类消息必须传选择器生成的 ``mention_spans``；省略该参数的
@@ -603,7 +610,6 @@ class ChatEngine:
                         "语法,已不再触发执行;派发请使用 message.publish 的"
                         " mentions 参数。", [], msg_id,
                         root_id if root_id is not None else msg_id, depth)
-            self._write_channel_history(channel)
             root = root_id if root_id is not None else msg_id
             for role_id in dispatch_targets:
                 # 角色订阅了本频道新消息、而这条消息本来就派发给该角色时,把回调
@@ -615,6 +621,8 @@ class ChatEngine:
                     channel, role_id, msg_id, root, depth,
                     callback_source=((author, author_type, content)
                                      if merge_channel_callbacks else None))
+        if _write_history:
+            self._write_channel_history(channel)
         return msg_id
 
     def _is_direct_human_dispatch(
@@ -798,10 +806,11 @@ class ChatEngine:
                         channel_id, "platform", "platform", content + "。", [],
                         kind="agent_stop",
                     )
-                    self._write_channel_history(channel)
         finally:
             with self._run_state_lock:
                 self._stopping_channels.discard(channel_id)
+        if marker_id:
+            self._write_channel_history(channel)
         if runs or stopped or runtime_errors or cancelled_callbacks:
             self.store.audit(
                 "human", "chat_agents_stopped",
@@ -881,6 +890,7 @@ class ChatEngine:
                     channel.id, "platform", "platform", content + "。", [],
                     kind="agent_stop",
                 )
+            if marker_id:
                 self._write_channel_history(channel)
         self.store.audit(
             actor, "chat_run_stopped",
@@ -981,7 +991,6 @@ class ChatEngine:
                 f"@{role_id} 不存在，本次不触发执行。",
                 [], msg_id, root_id, depth,
             )
-            self._write_channel_history(channel)
             return
         project = self.store.get_project(channel.project_id or "")
         max_runs = project.max_chain_runs if project else DEFAULT_MAX_CHAIN_RUNS
@@ -995,7 +1004,6 @@ class ChatEngine:
             self.store.add_message(channel.id, "platform", "platform",
                                    f"本条协作链执行数已达上限({max_runs}),"
                                    f"不再触发 @{role_id}。", [], msg_id, root_id, depth)
-            self._write_channel_history(channel)
             return
         if callback_source is not None:
             self._absorb_channel_callbacks(
@@ -1141,14 +1149,18 @@ class ChatEngine:
             if project:
                 error = normalize_document_resource_urls(
                     error, project.id, [library_for(project.id).root])
+            posted_failure = False
             with self._run_state_lock:
                 if not self.store.chat_run_is_active(run_id):
                     return
                 try:
                     self._post_failure(channel, role_id, msg_id, root_id, depth,
                                        f"@{role_id} 执行出错: {error}")
+                    posted_failure = True
                 finally:
                     self.store.update_chat_run(run_id, "failed", error=error)
+            if posted_failure:
+                self._write_channel_history(channel)
         finally:
             if channel.project_id:
                 self.agent_tools.deactivate_run_token(
@@ -1203,7 +1215,6 @@ class ChatEngine:
         failure_id = self.store.add_message(
             channel.id, "platform", "platform", content, [], msg_id, root_id,
             result_depth)
-        self._write_channel_history(channel)
         orchestrator = project.orchestrator_role_id if project else ""
         orchestrator_role = (
             self.store.get_role(channel.project_id or "", orchestrator)
@@ -1303,8 +1314,8 @@ class ChatEngine:
                 mention_spans=([{"role_id": role.id, "start": 0, "end": len(mention)}]
                                if content.startswith(mention) else []))
             self.store.set_chat_callback_message(callback_id, msg_id)
-            self._write_channel_history(channel)
             self._trigger(channel, role.id, msg_id, msg_id, 0)
+        self._write_channel_history(channel)
         return msg_id
 
     def _post_callback_notice(self, channel_id: str, content: str,
@@ -1488,6 +1499,7 @@ class ChatEngine:
                     error, project.id, [library_for(project.id).root])
             anchor, root, depth = self._wake_reply_anchor(
                 project, role.id, trigger_id, tasks)
+            posted_failure = False
             with self._run_state_lock:
                 if not self.store.chat_run_is_active(run_id):
                     return
@@ -1496,9 +1508,12 @@ class ChatEngine:
                     self._post_failure(
                         channel, role.id, anchor, root, depth - 1,
                         f"@{role.id}(后端 {backend_id}){what}失败: {error}")
+                    posted_failure = True
                 finally:
                     self.store.update_chat_run(
                         run_id, "failed", backend_id=backend_id, error=error)
+            if posted_failure:
+                self._write_channel_history(channel)
         finally:
             if channel is not None and channel.project_id:
                 self.agent_tools.deactivate_run_token(
@@ -1540,6 +1555,7 @@ class ChatEngine:
                 reply, project.id, document_roots)
         reply_anchor, reply_root, reply_depth = self._wake_reply_anchor(
             project, role.id, trigger_id, tasks)
+        posted = False
         with self._run_state_lock:
             if not self.store.chat_run_is_active(run_id):
                 return
@@ -1548,8 +1564,11 @@ class ChatEngine:
                       reply_to=reply_anchor, root_id=reply_root,
                       depth=reply_depth, runtime_id=backend_id,
                       model=backend.model if backend else None,
-                      effort=role.effort or None)
+                      effort=role.effort or None, _write_history=False)
             self.store.update_chat_run(run_id, "done", backend_id=backend_id)
+            posted = True
+        if posted:
+            self._write_channel_history(channel)
         self.store.audit("platform", "chat_wake",
                          detail=f"channel={channel.id} role={role.id} "
                                 f"backend={backend_id} tasks={len(tasks)}")
@@ -1562,26 +1581,34 @@ class ChatEngine:
         其他触发消息,与 ``msg_id`` 一起写进本轮输入。"""
         role = self.store.get_role(channel.project_id or "", role_id)
         if role is None:
+            posted_failure = False
             with self._run_state_lock:
                 if not self.store.chat_run_is_active(run_id):
                     return
                 try:
                     self._post_failure(channel, role_id, msg_id, root_id, depth,
                                        f"@{role_id} 执行失败: 角色不存在")
+                    posted_failure = True
                 finally:
                     self.store.update_chat_run(run_id, "failed", error="角色不存在")
+            if posted_failure:
+                self._write_channel_history(channel)
             return
 
         backend, trace = self._pick_backend(channel, role)
         if backend is None:
+            posted_failure = False
             with self._run_state_lock:
                 if not self.store.chat_run_is_active(run_id):
                     return
                 try:
                     self._post_failure(channel, role_id, msg_id, root_id, depth,
                                        f"@{role_id} 无可用后端: {trace}")
+                    posted_failure = True
                 finally:
                     self.store.update_chat_run(run_id, "failed", error=trace)
+            if posted_failure:
+                self._write_channel_history(channel)
             return
 
         # 转入 running 时盖章执行组合(模型/推理力度),运行卡片实时展示
@@ -1632,6 +1659,7 @@ class ChatEngine:
             self.store.put_backend(stored)
         # 从处理 Runtime 结果到发布消息/控制动作必须和频道停止原子互斥。
         # 停止先发生则丢弃迟到结果；发布先发生则停止会捕获新调度的运行。
+        need_history = False
         with self._run_state_lock:
             if not self.store.chat_run_is_active(run_id):
                 return
@@ -1650,12 +1678,12 @@ class ChatEngine:
                 try:
                     self._post_failure(
                         channel, role_id, msg_id, root_id, depth, no_output)
+                    need_history = True
                 finally:
                     self.store.update_chat_run(
                         run_id, "failed", backend_id=backend.id,
                         error=f"Runtime {exit_kind}但未产生可回传输出")
-                return
-            if not result.success:
+            elif not result.success:
                 failure = result_summary or result_output
                 public_summary = (normalize_document_resource_urls(
                     failure, project.id, document_roots)
@@ -1664,37 +1692,41 @@ class ChatEngine:
                     self._post_failure(
                         channel, role_id, msg_id, root_id, depth,
                         f"@{role_id}(后端 {backend.id})执行失败: {public_summary}")
+                    need_history = True
                 finally:
                     self.store.update_chat_run(
                         run_id, "failed", backend_id=backend.id, error=public_summary)
-                return
-
-            reply = result_output or result_summary
-            if project and project.controls_platform(role.id):
-                reply = self._apply_orchestrator_actions(
-                    project, role.id, reply, root_id=root_id, depth=depth)
-            elif ACTION_RE.search(reply):
-                # 非主控回复中的控制动作:剥离并明示未执行,避免读者误以为已生效
-                reply = ACTION_RE.sub("", reply).strip()
-                reply += "\n\n(检测到平台控制动作,但只有项目主控可以执行,未生效)"
-            if project:
-                reply = normalize_document_resource_urls(
-                    reply, project.id, document_roots)
-                self.store.rewrite_run_events(
-                    run_id,
-                    lambda content: normalize_document_resource_urls(
-                        content, project.id, document_roots),
-                    {"text", "stdout", "stderr", "tool", "tool_result"},
-                )
-            # 运行中先实时展示模型输出；最终回复确定后，如果 text/stdout 与即将
-            # 发布的 Agent 消息完全一致，就移除重复事件。部分输出或带进度的输出保留。
-            self.store.remove_duplicate_reply_output(run_id, reply)
-            # 最终回复永不派发(派发只发生在运行中的 message.publish 显式命令);
-            # 执行结果是否返回主控取决于触发方。
-            self.post(channel.id, role_id, reply, author_type="agent",
-                      reply_to=msg_id, root_id=root_id, depth=depth + 1,
-                      runtime_id=backend.id, model=backend.model, effort=cfg.effort)
-            self.store.update_chat_run(run_id, "done", backend_id=backend.id)
+            else:
+                reply = result_output or result_summary
+                if project and project.controls_platform(role.id):
+                    reply = self._apply_orchestrator_actions(
+                        project, role.id, reply, root_id=root_id, depth=depth)
+                elif ACTION_RE.search(reply):
+                    # 非主控回复中的控制动作:剥离并明示未执行,避免读者误以为已生效
+                    reply = ACTION_RE.sub("", reply).strip()
+                    reply += "\n\n(检测到平台控制动作,但只有项目主控可以执行,未生效)"
+                if project:
+                    reply = normalize_document_resource_urls(
+                        reply, project.id, document_roots)
+                    self.store.rewrite_run_events(
+                        run_id,
+                        lambda content: normalize_document_resource_urls(
+                            content, project.id, document_roots),
+                        {"text", "stdout", "stderr", "tool", "tool_result"},
+                    )
+                # 运行中先实时展示模型输出；最终回复确定后，如果 text/stdout 与即将
+                # 发布的 Agent 消息完全一致，就移除重复事件。部分输出或带进度的输出保留。
+                self.store.remove_duplicate_reply_output(run_id, reply)
+                # 最终回复永不派发(派发只发生在运行中的 message.publish 显式命令);
+                # 执行结果是否返回主控取决于触发方。
+                self.post(channel.id, role_id, reply, author_type="agent",
+                          reply_to=msg_id, root_id=root_id, depth=depth + 1,
+                          runtime_id=backend.id, model=backend.model, effort=cfg.effort,
+                          _write_history=False)
+                self.store.update_chat_run(run_id, "done", backend_id=backend.id)
+                need_history = True
+        if need_history:
+            self._write_channel_history(channel)
 
     def _request_runtime_interaction(self, run_id: int, backend_id: str,
                                      kind: str, payload: dict,
@@ -2159,6 +2191,17 @@ class ChatEngine:
         """把 redacted 角色的 @role / @[role](旧派发语法作为字面文本同样会
         泄漏角色名)替换成匿名占位。keep_spans 时剔除匿名角色的范围并按替换
         造成的长度差平移其余范围,否则整体丢弃。"""
+        if not redacted or "@" not in content:
+            if not keep_spans:
+                return content, []
+            kept = [
+                span for span in mention_spans
+                if (span.get("role_id") not in redacted
+                    and type(span.get("start")) is int
+                    and type(span.get("end")) is int)
+            ]
+            return content, kept
+
         edits: list[tuple[int, int]] = []   # (原文结束位置, 长度差)
 
         def _sub(match: re.Match) -> str:
@@ -2184,7 +2227,8 @@ class ChatEngine:
 
     def _message_record(self, message: dict, role: Optional[Role] = None,
                         project=None,
-                        known_roles: Optional[dict[str, Role]] = None) -> dict:
+                        known_roles: Optional[dict[str, Role]] = None,
+                        *, document_roots: Optional[list[Path]] = None) -> dict:
         """把数据库消息转换为边界明确的 JSON 记录，并按执行角色脱敏。
 
         ``role`` 是读取视图的 Agent(None 即人类/平台的原始视图);``known_roles``
@@ -2204,19 +2248,20 @@ class ChatEngine:
         if not isinstance(message_context, dict):
             message_context = {}
         if project:
-            document_root = mc_home() / "projects" / project.id / "documents"
+            roots = (document_roots if document_roots is not None
+                     else [mc_home() / "projects" / project.id / "documents"])
             original_content = content
             content = normalize_document_resource_urls(
-                original_content, project.id, [document_root])
+                original_content, project.id, roots)
             if content != original_content:
                 for span in mention_spans:
                     start, end = span.get("start"), span.get("end")
                     if type(start) is not int or type(end) is not int:
                         continue
                     span["start"] = len(normalize_document_resource_urls(
-                        original_content[:start], project.id, [document_root]))
+                        original_content[:start], project.id, roots))
                     span["end"] = len(normalize_document_resource_urls(
-                        original_content[:end], project.id, [document_root]))
+                        original_content[:end], project.id, roots))
         orchestrator_id = project.orchestrator_role_id if project else ""
         if known_roles is None:
             known_roles = ({r.id: r for r in self.store.list_roles(project.id)}
@@ -2273,11 +2318,10 @@ class ChatEngine:
         return record
 
     @staticmethod
-    def _atomic_write_json(path: Path, payload: dict) -> None:
+    def _atomic_write_text(path: Path, content: str) -> None:
         # 临时文件名必须唯一:多个写者(例如不同 ChatEngine 实例)同时更新
         # 同一文件时,固定名字会让一方的 replace 抢走另一方刚写好的临时文件。
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         temporary: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -2290,6 +2334,11 @@ class ChatEngine:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    @classmethod
+    def _atomic_write_json(cls, path: Path, payload: dict) -> None:
+        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        cls._atomic_write_text(path, content)
 
     def _write_channel_history(self, channel: Channel,
                                role: Optional[Role] = None, project=None) -> Path:
@@ -2305,7 +2354,12 @@ class ChatEngine:
         visible_path = (chat_workspace_dir(project.id, channel.id, role.id)
                         / "channel-history.json"
                         if role and project else canonical)
-        known_roles: dict[str, Role] = {}
+        known_roles: dict[str, Role] = (
+            {r.id: r for r in self.store.list_roles(project.id)}
+            if project else {})
+        document_roots = (
+            [mc_home() / "projects" / project.id / "documents"]
+            if project else None)
 
         def hidden_peers(viewer: Role) -> bool:
             """主控/同权角色的视图本可直接用原始记录,但项目里有别的仅人工
@@ -2313,7 +2367,7 @@ class ChatEngine:
             return any(rid != viewer.id and self._manual_only_role(project, r)
                        for rid, r in known_roles.items())
 
-        with self._history_lock:
+        with self._channel_history_lock(channel.id):
             messages = self.store.all_messages(channel.id)
 
             def _payload(records: list[dict]) -> dict:
@@ -2332,19 +2386,27 @@ class ChatEngine:
                 }
 
             canonical_records = [
-                self._message_record(m, project=project) for m in messages]
-            self._atomic_write_json(canonical, _payload(canonical_records))
+                self._message_record(
+                    m, project=project, known_roles=known_roles,
+                    document_roots=document_roots)
+                for m in messages]
+            canonical_text = (
+                json.dumps(_payload(canonical_records), ensure_ascii=False, indent=2)
+                + "\n")
+            self._atomic_write_text(canonical, canonical_text)
             if visible_path != canonical:
-                known_roles = {r.id: r for r in self.store.list_roles(project.id)}
-                visible_records = (
-                    [self._message_record(m, role, project, known_roles)
-                     for m in messages]
-                    if scoped or hidden_peers(role) else canonical_records)
-                self._atomic_write_json(visible_path, _payload(visible_records))
+                if scoped or hidden_peers(role):
+                    visible_records = [
+                        self._message_record(
+                            m, role, project, known_roles,
+                            document_roots=document_roots)
+                        for m in messages]
+                    self._atomic_write_json(visible_path, _payload(visible_records))
+                else:
+                    self._atomic_write_text(visible_path, canonical_text)
             elif project:
                 # 新消息落库时刷新已经建立的角色视图；尚未执行过的角色不提前
                 # 创建 workspace，等首次装配时再生成。
-                known_roles = {r.id: r for r in self.store.list_roles(project.id)}
                 for target_role in known_roles.values():
                     target = (chat_workspace_dir(
                         project.id, channel.id, target_role.id)
@@ -2353,11 +2415,15 @@ class ChatEngine:
                         continue
                     target_scoped = (not project.controls_platform(target_role.id)
                                      or hidden_peers(target_role))
-                    records = (
-                        [self._message_record(m, target_role, project, known_roles)
-                         for m in messages]
-                        if target_scoped else canonical_records)
-                    self._atomic_write_json(target, _payload(records))
+                    if target_scoped:
+                        records = [
+                            self._message_record(
+                                m, target_role, project, known_roles,
+                                document_roots=document_roots)
+                            for m in messages]
+                        self._atomic_write_json(target, _payload(records))
+                    else:
+                        self._atomic_write_text(target, canonical_text)
         return visible_path
 
     def _orchestrator_section(self, project) -> str:

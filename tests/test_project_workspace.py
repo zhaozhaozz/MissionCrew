@@ -739,12 +739,15 @@ def test_all_project_directories_are_assembled_for_chat(seeded, tmp_path):
     skill_view = str(skill_context_dir(project))
     chat_workspace = str(Path(chat_cfg.env["MISSIONCREW_WORKSPACE"]).resolve())
     assert chat_cfg.timeout is None
+    from missioncrew.collab.project_context import task_context_dir
     platform_docs = str(platform_docs_dir().resolve())
+    task_view = str(task_context_dir("webshop"))
     credential_view = str(credential_context_dir("webshop"))
     channel_workdir = str(Path(chat_cfg.workdir).resolve())
     assert chat_cfg.allowed_dirs == [
         *shared, chat_workspace, guideline_view, skill_view, skill_root,
-        global_skill_root, credential_view, platform_docs, channel_workdir]
+        global_skill_root, task_view, credential_view, platform_docs,
+        channel_workdir]
     assert chat_cfg.runtime_policy.readable_paths == chat_cfg.allowed_dirs
     assert chat_cfg.runtime_policy.writable_paths == chat_cfg.allowed_dirs
     assert chat_cfg.runtime_policy.permissions.filesystem == "full-access"
@@ -2585,3 +2588,113 @@ def test_platform_docs_mirror_repo_docs_and_restore_edits(seeded):
     assert ((docs / "automation.md").read_bytes()
             == (SOURCE_DIR / "automation.md").read_bytes())
     assert not (docs / "stray.md").exists()
+
+
+def test_task_snapshots_use_shared_relative_link_and_skip_unchanged_files(
+        seeded, monkeypatch):
+    """tasks/ 指向项目级共享相对链接;热同步按 stat 缓存跳过未变文件且不漏检篡改。"""
+    import time
+    from missioncrew.collab import workspace as workspace_mod
+    from missioncrew.collab.project_context import task_context_dir
+    from missioncrew.collab.tasks import add_task_brief, create_task
+
+    first = create_task(seeded, "webshop", title="任务一", body="正文一", channel_ids=["general"])
+    second = create_task(seeded, "webshop", title="任务二", body="正文二", channel_ids=["general"])
+    chat = ChatEngine(seeded)
+    msg = seeded.add_message("general", "human", "human", "@dev 看任务", ["dev"])
+    cfg_dev = chat._assemble(seeded.get_channel("general"),
+                             seeded.get_role("webshop", "dev"),
+                             seeded.get_backend("std-1"), msg)
+    cfg_lead = chat._assemble(seeded.get_channel("general"),
+                              seeded.get_role("webshop", "lead"),
+                              seeded.get_backend("std-1"), msg)
+
+    shared = task_context_dir("webshop")
+    dev_tasks = Path(cfg_dev.env["MISSIONCREW_TASKS_DIR"])
+    lead_tasks = Path(cfg_lead.env["MISSIONCREW_TASKS_DIR"])
+    assert dev_tasks.is_symlink() and not os.path.isabs(os.readlink(dev_tasks))
+    assert lead_tasks.is_symlink() and not os.path.isabs(os.readlink(lead_tasks))
+    assert dev_tasks.resolve() == shared.resolve() == lead_tasks.resolve()
+
+    # 将缓存条目的 mtime 模拟推远超过粗时钟窗口,验证热刷新零 YAML/简报开销
+    old_ns = time.time_ns() - 10_000_000_000
+    for name in (f"{first.id}.md", f"{second.id}.md"):
+        os.utime(shared / name, ns=(old_ns, old_ns))
+    write_task_files(seeded, "webshop", shared)   # 用旧 mtime 刷新一次缓存基准
+
+    parse_calls = 0
+    bulk_calls = []
+    orig_parse = workspace_mod._parse_task_file
+    orig_bulk = seeded.list_task_briefs_bulk
+
+    def counting_parse(path):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(path)
+
+    def counting_bulk(task_ids, limit=200):
+        bulk_calls.append(list(task_ids))
+        return orig_bulk(task_ids, limit=limit)
+
+    monkeypatch.setattr(workspace_mod, "_parse_task_file", counting_parse)
+    monkeypatch.setattr(seeded, "list_task_briefs_bulk", counting_bulk)
+
+    write_task_files(seeded, "webshop", shared)
+    assert parse_calls == 0
+    assert bulk_calls == []
+
+    # 单个任务追加简报后,sync_task_file 已增量更新;再次全量同步也无需重扫其余任务
+    add_task_brief(seeded, first, content="已核对", status="处理中")
+    assert "已核对" in (dev_tasks / f"{first.id}.md").read_text(encoding="utf-8")
+    os.utime(shared / f"{first.id}.md", ns=(old_ns, old_ns))
+    write_task_files(seeded, "webshop", shared)   # 更新缓存里该任务的 mtime
+    bulk_calls.clear()
+    write_task_files(seeded, "webshop", shared)
+    assert bulk_calls == []
+
+    # 直接篡改磁盘文件:mtime/size 变化后全量同步必须重新覆盖回事实源
+    tampered = shared / f"{second.id}.md"
+    tampered.write_text(
+        tampered.read_text(encoding="utf-8").replace("任务二", "被篡改"),
+        encoding="utf-8",
+    )
+    write_task_files(seeded, "webshop", shared)
+    assert bulk_calls == [[second.id]]
+    assert "title: 任务二" in tampered.read_text(encoding="utf-8")
+    assert parse_calls == 0
+
+
+def test_agent_tool_task_brief_refreshes_only_target_task(seeded, monkeypatch):
+    """task.brief 只增量刷新目标 Task 快照,不得触发全量 write_task_files。"""
+    from missioncrew.collab import agent_tools as agent_tools_mod
+    from missioncrew.collab.tasks import create_task
+
+    first = create_task(seeded, "webshop", title="目标任务", channel_ids=["general"])
+    create_task(seeded, "webshop", title="其他任务", channel_ids=["general"])
+    chat = ChatEngine(seeded)
+    msg = seeded.add_message("general", "human", "human", "@dev 记简报", ["dev"])
+    cfg = chat._assemble(seeded.get_channel("general"),
+                         seeded.get_role("webshop", "dev"),
+                         seeded.get_backend("std-1"), msg)
+    token = Path(cfg.env["MISSIONCREW_AGENT_TOKEN_FILE"]).read_text(encoding="utf-8").strip()
+    run_id = seeded.add_chat_run("general", "dev", msg, msg, 0)
+    seeded.update_chat_run(run_id, "running", backend_id="std-1")
+    identity = chat.agent_tools.authenticate(token)
+    # 绑定到该活跃运行
+    identity = type(identity)(
+        token_id=identity.token_id, project_id=identity.project_id,
+        channel_id=identity.channel_id, role_id=identity.role_id,
+        issued_scopes=identity.issued_scopes, run_id=run_id,
+    )
+
+    def forbid_full_rewrite(*_args, **_kwargs):
+        raise AssertionError("task.brief 不应触发全量 write_task_files")
+
+    monkeypatch.setattr(agent_tools_mod, "write_task_files", forbid_full_rewrite)
+    chat.agent_tools.execute(
+        identity, "task.brief",
+        {"id": first.id, "status": "处理中", "content": "增量刷新验证"},
+        run_id=run_id, request_id="brief-incremental",
+    )
+    text = (Path(cfg.env["MISSIONCREW_TASKS_DIR"]) / f"{first.id}.md").read_text(encoding="utf-8")
+    assert "增量刷新验证" in text

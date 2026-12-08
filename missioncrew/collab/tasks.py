@@ -6,6 +6,7 @@ from typing import Optional
 
 from . import board_sources
 from .resource_urls import task_resource_url
+from .workspace import sync_task_file, task_context_dir
 from ..core import label_query
 from ..core.models import (BUILTIN_SOURCE_ID, Channel, Task, new_id,
                            normalize_labels, normalize_properties, status_of,
@@ -14,6 +15,13 @@ from ..core.store import Store
 
 DONE_STATUS = "已完成"
 DISPATCHED_STATUS = "处理中"
+
+
+def _refresh_shared_task_view(store: Store, project_id: str, task_id: str) -> None:
+    """项目已初始化共享 Task 视图时,增量刷新单条快照。"""
+    shared_dir = task_context_dir(project_id)
+    if shared_dir.is_dir():
+        sync_task_file(store, project_id, task_id, shared_dir)
 
 
 class TaskConflictError(ValueError):
@@ -129,6 +137,7 @@ def create_task(store: Store, project_id: str, *, title: object,
         external_id=external_id, external_updated_at=external_time,
     )
     store.put_task(task)
+    _refresh_shared_task_view(store, project_id, task.id)
     store.audit(actor, "task_created", task.id, f"project={project_id}"
                 + (f" source={source_id}" if source_id != BUILTIN_SOURCE_ID else "")
                 + (f" external_id={external_id}" if external_id else ""))
@@ -180,6 +189,7 @@ def update_task(store: Store, task: Task, *, snapshot_updated_at: object,
             task.channel_ids = [channel.id for channel in task_channels(
                 store, task.project_id, ids)]
     store.put_task(task)
+    _refresh_shared_task_view(store, task.project_id, task.id)
     store.audit(actor, "task_updated", task.id, f"project={task.project_id}")
     return task
 
@@ -198,6 +208,7 @@ def add_task_brief(store: Store, task: Task, *, content: object,
         status_text or status_of(task.labels))
     # 即使状态不变，新增进展也必须刷新最近活动时间和乐观锁版本。
     store.put_task(task)
+    _refresh_shared_task_view(store, task.project_id, task.id)
     store.audit(author, "task_brief_added", task.id,
                 f"project={task.project_id} "
                 f"status={status_text or status_of(task.labels)}")
@@ -454,6 +465,7 @@ def archive_task(store: Store, task: Task, *, actor: str = "human") -> Task:
         task.archived = True
         task.archived_at = time.time()
         store.put_task(task)
+        _refresh_shared_task_view(store, task.project_id, task.id)
         store.audit(
             actor, "task_archived", task.id, f"project={task.project_id}")
     return task
@@ -465,6 +477,7 @@ def restore_task(store: Store, task: Task, *, actor: str = "human") -> Task:
         task.archived = False
         task.archived_at = 0.0
         store.put_task(task)
+        _refresh_shared_task_view(store, task.project_id, task.id)
         store.audit(
             actor, "task_restored", task.id, f"project={task.project_id}")
     return task

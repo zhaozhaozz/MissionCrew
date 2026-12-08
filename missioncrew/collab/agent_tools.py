@@ -44,7 +44,8 @@ from .skills import (effective_skills, read_skill_version, save_project_skill,
                      save_project_skill_markdown, skill_history, skill_package,
                      sync_global_skill_library, sync_project_skill_library)
 from .webhooks import webhook_path
-from .workspace import chat_workspace_dir, write_task_files
+from .workspace import (chat_workspace_dir, sync_task_file,
+                        task_context_dir, write_task_files)
 from ..core.models import (AUTOMATION_DEFAULT_ACTIONS, BOARD_KINDS,
                            BOARD_WIDGET_TYPES, Board, BoardDataSource, BoardWidget,
                            Channel, Project, ProjectSkill,
@@ -1469,7 +1470,7 @@ class AgentActionService:
             )
         except TaskConflictError as exc:
             raise self._task_conflict(exc) from exc
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         self.store.audit(
             identity.actor, "agent_task_created", task.id,
             f"project={project.id}")
@@ -1510,7 +1511,7 @@ class AgentActionService:
         except ValueError as exc:
             if "重新读取" in str(exc):
                 # 刷新快照并带回当前版本,调用方核对后用新的 updated_at 当场重试
-                self._refresh_task_snapshot(project.id, identity)
+                self._refresh_task_snapshot(project.id, identity, task.id)
                 raise AgentToolError(
                     "version_conflict",
                     f"{exc}；tasks/ 快照已刷新，error.details.task 是当前版本，"
@@ -1519,7 +1520,7 @@ class AgentActionService:
             if "已归档" in str(exc):
                 raise AgentToolError("task_archived", str(exc), 409) from exc
             raise AgentToolError("invalid_arguments", str(exc), 400) from exc
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         self.store.audit(
             identity.actor, "agent_task_updated", task.id,
             f"project={project.id}")
@@ -1554,7 +1555,7 @@ class AgentActionService:
             if "已归档" in str(exc):
                 raise AgentToolError("task_archived", str(exc), 409) from exc
             raise AgentToolError("invalid_arguments", str(exc), 400) from exc
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         url = task_resource_url(project.id, task.id)
         return {
             "summary": f"已为任务 [{task.title}]({url}) 追加状态简报",
@@ -1566,7 +1567,7 @@ class AgentActionService:
         task = self._project_task(project, arguments)
         item = recycle_task(
             self.store, project, task, actor=identity.actor)
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         return {
             "summary": f"已将任务 {task.title} 移入项目回收站",
             "deleted": True,
@@ -1589,7 +1590,7 @@ class AgentActionService:
         task = self._project_task(project, arguments)
         was_archived = task.archived
         archive_task(self.store, task, actor=identity.actor)
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         url = task_resource_url(project.id, task.id)
         return {
             "summary": (f"任务 [{task.title}]({url}) 已是归档状态" if was_archived
@@ -1604,7 +1605,7 @@ class AgentActionService:
         task = self._project_task(project, arguments)
         was_archived = task.archived
         restore_task(self.store, task, actor=identity.actor)
-        self._refresh_task_snapshot(project.id, identity)
+        self._refresh_task_snapshot(project.id, identity, task.id)
         url = task_resource_url(project.id, task.id)
         return {
             "summary": (f"已恢复归档任务 [{task.title}]({url})" if was_archived
@@ -1613,12 +1614,26 @@ class AgentActionService:
         }
 
     def _refresh_task_snapshot(self, project_id: str,
-                               identity: AgentIdentity) -> None:
-        if identity.is_automation:
-            return   # 脚本没有聊天工作区;角色快照在其下一轮装配时刷新
-        tasks_dir = (chat_workspace_dir(
-            project_id, identity.channel_id, identity.role_id) / "tasks")
-        write_task_files(self.store, project_id, tasks_dir)
+                               identity: AgentIdentity,
+                               task_id: str = "") -> None:
+        shared_dir = task_context_dir(project_id)
+        targets: list[Path] = []
+        if shared_dir.is_dir():
+            targets.append(shared_dir)
+        if not identity.is_automation:
+            tasks_dir = (chat_workspace_dir(
+                project_id, identity.channel_id, identity.role_id) / "tasks")
+            if tasks_dir.exists() or tasks_dir.is_symlink():
+                resolved = tasks_dir.resolve()
+                if resolved not in targets:
+                    targets.append(resolved)
+            elif not targets:
+                targets.append(shared_dir)
+        for target in targets:
+            if task_id:
+                sync_task_file(self.store, project_id, task_id, target)
+            else:
+                write_task_files(self.store, project_id, target)
 
     def _publish_document(self, project: Project, identity: AgentIdentity,
                           arguments: dict, _context: AgentRunContext) -> dict:
@@ -2918,7 +2933,8 @@ class AgentActionService:
         except FileNotFoundError as exc:
             raise AgentToolError("not_found", str(exc), 404) from exc
         if item["resource_type"] == "task":
-            self._refresh_task_snapshot(project.id, identity)
+            self._refresh_task_snapshot(
+                project.id, identity, str(item.get("resource_id") or ""))
         return {
             "summary": f"已从项目回收站恢复 {item['name']}",
             "item": item,

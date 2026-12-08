@@ -39,6 +39,11 @@ def guideline_context_dir(project: Project) -> Path:
     return (projects_dir() / project.id / "runtime-context" / "guidelines").resolve()
 
 
+def task_context_dir(project_id: str) -> Path:
+    """返回项目级共享只读 Task 快照目录。"""
+    return (projects_dir() / project_id / "runtime-context" / "tasks").resolve()
+
+
 def _guideline_file_path(project: Project, doc: GuidelineDocument) -> Path:
     # API 会校验 name；哈希兜底旧持久化中的异常值，避免生成路径逃逸。
     filename = (doc.name if _GUIDELINE_FILE_NAME_RE.fullmatch(doc.name)
@@ -119,6 +124,7 @@ def project_allowed_dirs(project: Project, library: DocumentLibrary,
     if global_skills.is_dir():
         context_dirs.append(str(global_skills))
     if workspace_dir is not None:
+        context_dirs.append(str(task_context_dir(project.id)))         # 工作区 tasks/ 的链接目标
         context_dirs.append(str(credential_context_dir(project.id)))   # 工作区 credentials/ 的链接目标
         # 项目有 GitHub 身份时 gh 从这里读登录状态(GH_CONFIG_DIR);没有时目录不存在,下面自动跳过
         context_dirs.append(str(github_cli_dir(project.id)))

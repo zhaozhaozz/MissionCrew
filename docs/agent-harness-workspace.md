@@ -35,7 +35,7 @@ MissionCrew 是本地多 Agent harness：它负责装配角色、Runtime/模型�
 ├── project.md
 ├── platform-docs/          # MissionCrew 自身文档（仓库 docs/en/ 的只读副本）
 ├── documents/              # 项目版本化文档库入口
-├── tasks/                  # 项目任务的 Markdown 视图
+├── tasks/                  # 项目活跃任务的项目级共享只读 Markdown 视图
 ├── guidelines/             # 已启用准则的项目级共享实时视图
 ├── skills/                 # 已启用 Skill 的项目级共享实时视图
 ├── channel-history.json    # 仅聊天工作区；按角色隔离
@@ -130,7 +130,7 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 
 ### `tasks/`
 
-`tasks/` 只存放平台生成的项目 Task 快照，不是协作草稿或报告目录。快照只读；Agent 创建、编辑、追加简报或删除 Task 时必须显式调用 Agent Tool，文件修改不会同步回 Task。Task 包含 `title`、`summary`、正文、`labels`（状态是 `status: 文本` 标签）和可选 `channel_ids`；属于自定义数据源的任务在快照里另有 `source`；带了 `external_id`、`url`（原始条目链接）或 `meta` 的任务（同步来的，或创建时写了这些字段的）快照里也有对应字段。快照在每次装配工作区时刷新，调用角色自己的 `task.*` 动作成功后也会立即刷新。聊天角色新建 Task 使用 `task.create`，修改 Task 使用带 `snapshot_updated_at` 的 `task.update`；工具会立即报告版本冲突。追加状态简报使用 `task.brief`；项目主控删除 Task 使用 `task.delete`，Task 与简报会进入项目回收站。快照 frontmatter 中的 `status_briefs` 是只读历史。协作草稿和报告应通过 `document.publish` 放到文档库下合适的目录。
+`tasks/` 指向项目级共享只读视图（`projects/<project>/runtime-context/tasks/`），只存放平台生成的活跃 Task 快照，不是协作草稿或报告目录。快照只读；Agent 创建、编辑、追加简报或删除 Task 时必须显式调用 Agent Tool，文件修改不会同步回 Task。Task 包含 `title`、`summary`、正文、`labels`（状态是 `status: 文本` 标签）和可选 `channel_ids`；属于自定义数据源的任务在快照里另有 `source`；带了 `external_id`、`url`（原始条目链接）或 `meta` 的任务（同步来的，或创建时写了这些字段的）快照里也有对应字段。快照在每次装配工作区时增量同步，调用 `task.*` 动作或 Web API 修改单个 Task 成功后也会立即增量刷新对应文件。聊天角色新建 Task 使用 `task.create`，修改 Task 使用带 `snapshot_updated_at` 的 `task.update`；工具会立即报告版本冲突。追加状态简报使用 `task.brief`；项目主控删除 Task 使用 `task.delete`，Task 与简报会进入项目回收站。快照 frontmatter 中的 `status_briefs` 是只读历史。协作草稿和报告应通过 `document.publish` 放到文档库下合适的目录。
 
 状态是自由文本，内置看板默认用 `待处理`、`处理中`、`已阻塞`、`已完成`，人类、Agent 和脚本都可以直接修改。Agent Tool 使用 `snapshot_updated_at` 避免旧版本覆盖较新的内容，冲突时错误里带回当前任务。Channel 绑定可选；“处理 Task”就是在一个 Channel 中发一条派发消息：默认是首个绑定的 Channel，没有绑定时用项目的 `general` 频道，人类派发时可以改选其他频道。
 
@@ -147,7 +147,7 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 | 文档 | 项目文档工作树 + 独立 Git 历史 | 工作树目录链接 | 发布、覆盖或移入回收站已直接反映到所有工作区 |
 | 准则 | 准则工作树 + Git 历史 + Project 索引 | 项目级已启用准则实时视图 | 索引和原子镜像均已刷新；所有工作区读取同一版 |
 | Skill | 项目 Skill 包目录 + Git 历史 + Project 索引 | 项目级已启用 Skill 实时视图 | 包版本、内容和启用成员列表均已刷新 |
-| Task | SQLite Task + 状态简报记录 | 每次装配生成的角色工作区 Markdown | 工具修改会刷新调用角色的快照；内容编辑使用 `snapshot_updated_at`，简报追加不覆盖历史 |
+| Task | SQLite Task + 状态简报记录 | 项目级共享只读 Markdown 视图 | 工具修改会增量刷新对应快照；内容编辑使用 `snapshot_updated_at`，简报追加不覆盖历史 |
 | 凭据（环境） | SQLite 凭据表（保密值与元数据分列存放） | 项目级凭据目录 | 受影响项目（全局环境为所有项目）的凭据目录与索引均已重写 |
 
 这里的“成功返回”指 Agent Tool 或 Web API 已完成整个同步链。若 Git、索引或实时视图任一步失败，调用会返回结构化错误而不是成功；准则视图使用同目录临时文件替换，读取者只会看到完整旧版或完整新版，不会读到半写入正文。已经发送给 Runtime 的 Prompt 不会在回合中被反向修改，但 Prompt 给出的文件路径会实时指向新版；下一轮装配会重新计算公共上下文版本并把新摘要发给复用 session。
@@ -181,7 +181,7 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 | `MISSIONCREW_CHANNEL_HISTORY` | 当前角色可见的频道历史文件；仅聊天执行 |
 | `MISSIONCREW_CHANNEL_ID` | 当前频道 id |
 | `MISSIONCREW_SESSION_KEY` | 当前 channel×role 的 Runtime 会话键 |
-| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、准则/Skill 视图、项目与全局 Skill 投放目录、平台文档副本、频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
+| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、任务/准则/Skill 视图、项目与全局 Skill 投放目录、平台文档副本、频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
 | `MISSIONCREW_READABLE_DIRS` / `MISSIONCREW_WRITABLE_DIRS` | 统一策略解析后的只读 / 可写目录 JSON 数组 |
 | `MISSIONCREW_SKILL_DIRS` | 本次装配的 Skill 目录 JSON 数组 |
 | `MISSIONCREW_RUNTIME_PERMISSIONS` | approval / filesystem / network 权限意图 JSON |

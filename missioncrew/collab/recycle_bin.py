@@ -30,7 +30,8 @@ from .skills import (project_skill_library_dir, sync_project_skill_library,
 from .skill_versions import skill_version_library
 from .workspace import (channel_default_workdir, channel_workspace_root,
                         is_channel_default_workdir_exclusive,
-                        purge_channel_workspaces)
+                        purge_channel_workspaces, sync_task_file,
+                        task_context_dir)
 
 
 RESOURCE_TYPES = frozenset({
@@ -432,6 +433,9 @@ def recycle_task(store: Store, project: Project, task: Task, *, actor: str) -> d
     except Exception:
         _discard(project.id, manifest["id"])
         raise
+    shared_tasks = task_context_dir(project.id)
+    if shared_tasks.is_dir():
+        sync_task_file(store, project.id, task.id, shared_tasks)
     store.audit(
         actor, "task_recycled", task.id,
         f"project={project.id} task={task.id} item={manifest['id']}")
@@ -717,6 +721,9 @@ def _restore_snapshot(store: Store, project: Project, manifest: dict) -> str:
             raise RecycleConflictError(
                 f"数据源 {task.source_id} 已有同步条目 {task.external_id} 的 Task: {twin.id}")
         store.restore_task(task, briefs)
+        shared_tasks = task_context_dir(project.id)
+        if shared_tasks.is_dir():
+            sync_task_file(store, project.id, task.id, shared_tasks)
         return task_resource_url(project.id, task.id)
     if resource_type == "role":
         role = Role.from_dict(snapshot)

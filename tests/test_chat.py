@@ -1914,3 +1914,62 @@ def test_run_completions_skip_chain_merged_into_another_run(seeded):
                       params={"since": pending["now"]}).json()
     [chain] = done["completions"]
     assert (chain["root_id"], chain["runs"], chain["status"]) == (later, 1, "done")
+
+
+def test_channel_history_write_does_not_block_other_channels_posting(
+        seeded, monkeypatch):
+    """一个大频道写 channel-history.json 期间不得阻塞其他频道发消息。"""
+    import threading
+    from missioncrew.core.models import Channel
+
+    seeded.put_channel(Channel(id="webshop:other", name="other", project_id="webshop"))
+    chat = ChatEngine(seeded, max_workers=2)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_write_text = chat._atomic_write_text
+
+    def slow_general_write(path, content):
+        if "/channels/general/" in str(path) and not release.is_set():
+            entered.set()
+            assert release.wait(5)
+        return orig_write_text(path, content)
+
+    monkeypatch.setattr(chat, "_atomic_write_text", slow_general_write)
+
+    posted_general = {}
+
+    def post_general():
+        posted_general["id"] = chat.post(
+            "general", "platform", "大频道消息", author_type="platform")
+
+    thread = threading.Thread(target=post_general)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        # general 正在写盘时,向另一个频道发消息不能被 _run_state_lock 或全局历史锁挡住
+        other_id = chat.post(
+            "webshop:other", "platform", "其他频道消息", author_type="platform")
+        assert other_id > 0
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    assert posted_general["id"] > 0
+
+
+def test_write_channel_history_loads_roles_once_regardless_of_message_count(
+        seeded, monkeypatch):
+    """_write_channel_history 批量转换消息时只查一次 list_roles,不能按消息数 N+1 查库。"""
+    chat = ChatEngine(seeded)
+    for i in range(30):
+        seeded.add_message("general", "human", "human", f"第 {i} 条消息", [])
+    calls = 0
+    orig_list_roles = seeded.list_roles
+
+    def counting_list_roles(project_id=None):
+        nonlocal calls
+        calls += 1
+        return orig_list_roles(project_id)
+
+    monkeypatch.setattr(seeded, "list_roles", counting_list_roles)
+    chat._write_channel_history(seeded.get_channel("general"))
+    assert calls == 1
