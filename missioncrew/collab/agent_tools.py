@@ -1221,6 +1221,17 @@ class AgentActionService:
             receipt_context["message_id"] = int(result.get("message_id") or 0)
         elif action not in CONVERSATION_RECEIPT_ACTIONS:
             return
+        if (action in {"credential.request", "credential.save"}
+                and isinstance(result.get("credential"), dict)):
+            # 只带环境与变量元信息(绝不含 secret 值),供聊天页原地渲染凭据填写卡片
+            cred = result["credential"]
+            receipt_context["credential"] = {
+                "project_id": identity.project_id,
+                "name": str(cred.get("name") or ""),
+                "description": str(cred.get("description") or ""),
+                "status": str(cred.get("status") or ""),
+                "variables": list(cred.get("variables") or []),
+            }
         summary = str(result.get("summary") or f"已完成 {action}")
         content = (
             f"@{identity.role_id} 使用 MissionCrew Tool · `{action}`：{summary}"

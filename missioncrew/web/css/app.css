@@ -658,8 +658,14 @@
   .channel-tasks-btn:hover, .channel-tasks-btn.active { border-color: var(--accent);
                        background: var(--accent-soft); color: var(--accent); }
   .channel-tasks-btn:not([hidden]) ~ .channel-head-toggle { margin-left: 0; }
-  /* 频道回调:与 Task 按钮同款计数按钮,出现时由它承担右对齐 */
-  .channel-callbacks-btn:not([hidden]) ~ .channel-tasks-btn { margin-left: 0; }
+  /* 频道回调 / 凭据 / Task 按钮同款右对齐:首个可见按钮吃掉左侧弹性空间,后续按钮紧邻排列 */
+  .channel-tasks-btn:not([hidden]) ~ .channel-tasks-btn { margin-left: 0; }
+  .channel-credentials-btn.has-pending { border-color: var(--warn); background: var(--warn-soft);
+                                         color: var(--warn); }
+  .channel-credentials-btn.has-pending b { color: var(--warn); }
+  .channel-credentials-btn.has-pending:hover,
+  .channel-credentials-btn.has-pending.active { border-color: var(--warn);
+                                                background: var(--warn-soft); color: var(--warn); }
   .callback-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
   .callback-list li { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
   .callback-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -720,6 +726,77 @@
   .channel-task-title { min-width: 0; overflow: hidden; display: -webkit-box;
                         -webkit-line-clamp: 2; -webkit-box-orient: vertical;
                         line-height: 1.45; overflow-wrap: anywhere; }
+
+  /* ---- 对话区凭据:消息流内联填写卡片 + 频道顶栏凭据弹层 ---- */
+  .channel-credentials-pop { width: min(480px, calc(100vw - 24px)); }
+  .chat-cred-pop-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 10px;
+                        border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+  .chat-cred-pop-create { padding: 10px; border: 1px solid var(--accent); border-radius: 8px;
+                          background: var(--card-2); }
+  .chat-cred-pop-subhead { font-size: 12px; margin-bottom: 6px; }
+  .chat-cred-pop-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .chat-cred-pop-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+                        background: var(--card); }
+  .chat-cred-pop-item.is-pending { border-color: var(--warn); background: color-mix(in srgb, var(--warn-soft) 45%, var(--card)); }
+  .chat-cred-pop-item-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .chat-cred-pop-item-head code { font-size: 12.5px; font-weight: 600; }
+  .chat-cred-pop-item-head > button { margin-left: auto; }
+  .chat-cred-pop-chips { margin-top: 6px; }
+  .chat-cred-pop-inherited { padding-top: 6px; border-top: 1px dashed var(--line); }
+  .chat-cred-empty { padding: 14px 6px; text-align: center; }
+
+  .chat-cred-msg .chat-cred-avatar { font-size: 13px; }
+  .chat-cred-card { border: 1px solid var(--line); border-left: 3px solid var(--accent);
+                    border-radius: 10px; padding: 10px 12px; background: var(--card);
+                    max-width: 720px; }
+  .chat-cred-card.is-pending { border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+                               border-left: 3px solid var(--warn); }
+  .chat-cred-card.is-saved { border-left: 3px solid var(--ok); background: var(--bg-soft); }
+  .chat-cred-card.is-deleted { border-left: 3px solid var(--muted); background: var(--bg-soft); }
+  .chat-cred-head { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; }
+  .chat-cred-title { font-weight: 600; font-size: 13px; color: var(--text); }
+  .chat-cred-env { font-size: 12.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
+                   background: var(--card-2); }
+  .chat-cred-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .chat-cred-settings-link { font-size: 12px; color: var(--accent); text-decoration: none; }
+  .chat-cred-settings-link:hover { text-decoration: underline; }
+  .chat-cred-desc { margin-top: 4px; font-size: 12.5px; line-height: 1.45; }
+  .chat-cred-summary { margin-top: 8px; font-size: 12.5px; }
+  .chat-cred-saved-note { margin-top: 6px; font-size: 12px; color: var(--ok); }
+  .chat-cred-hint { margin: 6px 0 0; font-size: 12px; line-height: 1.45; }
+
+  .chat-cred-form { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .chat-cred-meta-fields { display: grid; gap: 6px; }
+  .chat-cred-meta-fields input { width: 100%; box-sizing: border-box; padding: 6px 8px;
+                                 border: 1px solid var(--line); border-radius: 6px;
+                                 background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; }
+  .chat-cred-meta-fields .chat-cred-env-name { font-family: var(--mono, ui-monospace, monospace); }
+  .chat-cred-rows { display: flex; flex-direction: column; gap: 8px; }
+  .chat-cred-row { display: flex; flex-direction: column; gap: 4px; padding: 7px 8px;
+                   border: 1px solid var(--line); border-radius: 7px; background: var(--card-2); }
+  .chat-cred-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .chat-cred-var-label { font-size: 12.5px; font-weight: 600; }
+  .chat-cred-row-head .chat-cred-var-name { flex: 1 1 130px; min-width: 110px; padding: 4px 7px;
+                                            border: 1px solid var(--line); border-radius: 5px;
+                                            background: var(--card); color: var(--text);
+                                            font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
+  .chat-cred-fp { font-size: 11.5px; }
+  .chat-cred-secret-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px;
+                             font-size: 12px; color: var(--text-2); user-select: none; cursor: pointer; }
+  .chat-cred-input-wrap { display: flex; align-items: flex-start; gap: 6px; }
+  .chat-cred-val { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--line);
+                   border-radius: 6px; background: var(--card); color: var(--text);
+                   font-family: var(--mono, ui-monospace, monospace); font-size: 12.5px; }
+  .chat-cred-val:focus { outline: none; border-color: var(--accent);
+                         box-shadow: 0 0 0 2px var(--accent-soft); }
+  .chat-cred-error { padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--bad) 12%, transparent);
+                     color: var(--bad); font-size: 12px; line-height: 1.4; }
+  .chat-cred-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .chat-cred-safe-note { font-size: 11.5px; margin-left: auto; }
+  @media (max-width: 640px) {
+    .chat-cred-safe-note { flex-basis: 100%; margin-left: 0; }
+    .chat-cred-head-actions { margin-left: 0; width: 100%; }
+  }
 
   #composer { flex: none; border-top: 1px solid var(--line); padding: 12px 24px 14px;
               background: var(--card); }

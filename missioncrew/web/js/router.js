@@ -552,7 +552,10 @@ function switchTab(tab, options = {}) {
   document.getElementById("sec-guides").classList.toggle("active", tab === "guidelines" && !isGlobalSub);
   document.getElementById("sec-skills").classList.toggle("active", tab === "skills" && !isGlobalSub);
   document.getElementById("sec-automations").classList.toggle("active", tab === "automations");
-  if (tab === "chat") void refreshChannelTasks();
+  if (tab === "chat") {
+    void refreshChannelTasks();
+    if (typeof refreshChatCredentials === "function") void refreshChatCredentials();
+  }
   if (tab === "proj") renderProjSettings();
   if (tab === "custom") renderCustomBoards(true);
   if (tab === "task-rules") renderTaskRulesPage(true);
@@ -590,6 +593,8 @@ async function loadProjectScope() {
     // 聊天页只拉当前频道绑定的 Task(服务端按频道过滤)
     currentTab === "board" ? refreshTasks() : null,
     currentTab === "chat" ? refreshChannelTasks() : null,
+    currentTab === "chat" && typeof refreshChatCredentials === "function"
+      ? refreshChatCredentials() : null,
   ]);
   if (!scope || project !== currentProject) return;
   overview.roles = scope.roles;

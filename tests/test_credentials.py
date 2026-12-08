@@ -901,3 +901,352 @@ def test_settings_links_in_chat_open_the_settings_page_not_a_document():
                                "calls": [["document", "/notes/proj"]]}
     assert document == {"handler": "openMarkdownDocumentLink",
                         "calls": [["document", "/webshop/proj/readme.md"]]}
+
+
+def test_credential_receipts_carry_metadata_without_secrets_for_chat_inline_cards(seeded):
+    """credential.request / credential.save 回执携带供对话区卡片直接填写的元信息,绝不含 secret 原文。"""
+    chat = ChatEngine(seeded, max_workers=2)
+    _config, call = _run(seeded, chat, "dev")
+    secret_val = "sntrys_" + "k9m8n7p6" * 4
+
+    call("credential.request", {
+        "name": "SENTRY",
+        "description": "错误追踪",
+        "variables": [
+            {"name": "BASE_URL", "secret": False, "value": "https://sentry.local"},
+            {"name": "TOKEN", "secret": True},
+        ],
+    })
+    client = TestClient(create_app())
+    messages = client.get("/api/chat/general/messages?tail=true").json()["messages"]
+    req_msg = messages[-1]
+    cred_meta = req_msg["context"]["agent_tool"]["credential"]
+    assert cred_meta == {
+        "project_id": "webshop",
+        "name": "SENTRY",
+        "description": "错误追踪",
+        "status": "pending",
+        "variables": [
+            {"name": "BASE_URL", "secret": False, "status": "available"},
+            {"name": "TOKEN", "secret": True, "status": "pending"},
+        ],
+    }
+
+    # Agent 通过 credential.save 补填 secret 后,回执仍只含元数据,不含 secret 原文
+    call("credential.save", {
+        "name": "SENTRY",
+        "variables": [{"name": "TOKEN", "value": secret_val}],
+    })
+    messages = client.get("/api/chat/general/messages?tail=true").json()["messages"]
+    save_msg = messages[-1]
+    assert secret_val not in json.dumps(save_msg, ensure_ascii=False)
+    assert save_msg["context"]["agent_tool"]["credential"]["status"] == "available"
+
+
+_CHAT_CREDENTIALS_INLINE_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function makeElement(tag = "div") {
+  const classes = new Set();
+  const attrs = {};
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    dataset: {},
+    style: {},
+    hidden: false,
+    innerHTML: "",
+    textContent: "",
+    title: "",
+    value: "",
+    type: "text",
+    checked: false,
+    disabled: false,
+    isConnected: true,
+    children: [],
+    classes,
+    attrs,
+    classList: {
+      add: (...names) => names.forEach(n => classes.add(n)),
+      remove: (...names) => names.forEach(n => classes.delete(n)),
+      toggle: (name, on) => {
+        if (on === undefined) { classes.has(name) ? classes.delete(name) : classes.add(name); }
+        else if (on) classes.add(name); else classes.delete(name);
+      },
+      contains: name => classes.has(name),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: k => attrs[k] ?? null,
+    getBoundingClientRect: () => ({ bottom: 42, right: 1120 }),
+    contains: () => false,
+    focus: () => {},
+    appendChild(child) { this.children.push(child); child.parentElement = this; return child; },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel.includes(".chat-cred-card") && cur.classes.has("chat-cred-card")) return cur;
+        if (sel.includes("#channel-credentials-pop") && cur.id === "channel-credentials-pop") return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelector(sel) {
+      if (sel === ".chat-cred-card") return this._card || null;
+      if (sel === ".chat-cred-error") return this._error || null;
+      if (sel === ".chat-cred-env-name") return this._envName || null;
+      if (sel === ".chat-cred-env-desc") return this._envDesc || null;
+      if (sel === ".chat-cred-submit") return this._submit || null;
+      if (sel === ".chat-cred-var-name") return this._varName || null;
+      if (sel === ".chat-cred-val") return this._val || null;
+      if (sel === ".chat-cred-var-secret") return this._secret || null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === ".chat-cred-row") return this._rows || [];
+      if (sel === ".chat-cred-card") return this._cards || [];
+      return [];
+    },
+  };
+  return el;
+}
+
+const credBtn = makeElement("button");
+credBtn.id = "channel-credentials-btn";
+const credPop = makeElement("div");
+credPop.id = "channel-credentials-pop";
+const pane = makeElement("div");
+const cardsList = [];
+const postedRequests = [];
+const toasts = [];
+const placed = [];
+
+const serverState = {
+  credentials: [{
+    id: "webshop:SENTRY", scope: "project", name: "SENTRY",
+    description: "上报错误", has_value: false, requested_by: "role:dev",
+    variables: [
+      { name: "BASE_URL", secret: false, has_value: true, value: "https://sentry.local" },
+      { name: "TOKEN", secret: true, has_value: false, fingerprint: "" },
+    ],
+  }],
+  inherited: [{
+    id: "GITHUB", scope: "global", name: "GITHUB",
+    description: "GitHub", has_value: true, overridden: false,
+    variables: [{ name: "TOKEN", secret: true, has_value: true, fingerprint: "…1234" }],
+  }],
+};
+
+const context = {
+  document: {
+    activeElement: null,
+    getElementById: id => ({
+      "channel-credentials-btn": credBtn,
+      "channel-credentials-pop": credPop,
+    })[id] || null,
+    createElement: tag => {
+      const el = makeElement(tag);
+      Object.defineProperty(el, "innerHTML", {
+        get() { return this._html || ""; },
+        set(val) {
+          this._html = String(val);
+          if (this._html.includes("chat-cred-card") && !this._card) {
+            const card = makeElement("div");
+            card.classes.add("chat-cred-card");
+            card.parentElement = this;
+            this._card = card;
+            cardsList.push(card);
+          }
+        },
+      });
+      return el;
+    },
+    querySelectorAll: sel => sel === ".chat-cred-card" ? cardsList : [],
+  },
+  currentProject: "webshop",
+  currentChan: "general",
+  currentTab: "chat",
+  roleColor: { dev: "#2563eb" },
+  esc: value => String(value ?? "").replace(/[&<>"]/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+  fmtMessageTime: () => "2026/12/08 09:50",
+  toast: (msg, kind) => toasts.push([msg, kind]),
+  placeChannelTasksPopover: (pop, btn) => placed.push([pop.id, btn.id]),
+  fetch: async (url, opts) => {
+    if (opts?.method === "POST") {
+      const body = JSON.parse(opts.body);
+      postedRequests.push({ url, body });
+      const saved = {
+        id: `webshop:${body.name}`, scope: "project", name: body.name,
+        description: body.description, has_value: true, requested_by: "",
+        variables: body.variables.map(v => v.secret
+          ? { name: v.name, secret: true, has_value: true, fingerprint: "…" + String(v.value || "kept").slice(-4) }
+          : { name: v.name, secret: false, has_value: true, value: v.value || "" }),
+      };
+      const idx = serverState.credentials.findIndex(item => item.name === saved.name);
+      if (idx >= 0) serverState.credentials[idx] = saved;
+      else serverState.credentials.push(saved);
+      return { ok: true, status: 200, text: async () => JSON.stringify(saved) };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => JSON.parse(JSON.stringify(serverState)),
+    };
+  },
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1] + "/settings-credentials.js", "utf8"), context);
+
+(async () => {
+  // 1. 待填写凭据:消息流识别并渲染内联填写表单,频道顶栏按钮显示"1 待填"
+  vm.runInContext(`
+    projectCredentialsProject = "webshop";
+    projectCredentials = {
+      credentials: [{
+        id: "webshop:SENTRY", scope: "project", name: "SENTRY",
+        description: "上报错误", has_value: false, requested_by: "role:dev",
+        variables: [
+          { name: "BASE_URL", secret: false, has_value: true, value: "https://sentry.local" },
+          { name: "TOKEN", secret: true, has_value: false, fingerprint: "" },
+        ],
+      }],
+      inherited: [{
+        id: "GITHUB", scope: "global", name: "GITHUB",
+        description: "GitHub", has_value: true, overridden: false,
+        variables: [{ name: "TOKEN", secret: true, has_value: true, fingerprint: "…1234" }],
+      }],
+    };
+  `, context);
+
+  const reqMessage = {
+    id: 101, created_at: 1796723400, author_type: "platform", kind: "agent_tool",
+    content: "@dev 使用 MissionCrew Tool · `credential.request`：请求环境 `SENTRY`。",
+    context: {
+      agent_tool: {
+        action: "credential.request", role_id: "dev", run_id: 7,
+        credential: {
+          project_id: "webshop", name: "SENTRY", description: "上报错误", status: "pending",
+          variables: [
+            { name: "BASE_URL", secret: false, status: "available" },
+            { name: "TOKEN", secret: true, status: "pending" },
+          ],
+        },
+      },
+    },
+  };
+  const legacyReqMessage = {
+    id: 102, created_at: 1796723401, author_type: "platform", kind: "agent_tool",
+    content: "@dev 使用 MissionCrew Tool · `credential.request`：请求环境 `SENTRY`(旧回执)。",
+    context: { agent_tool: { action: "credential.request", role_id: "dev", run_id: 7 } },
+  };
+  const savedMessage = {
+    id: 103, created_at: 1796723402, author_type: "platform", kind: "agent_tool",
+    content: "@dev 使用 MissionCrew Tool · `credential.save`：已保存环境 `DONE_ENV`。",
+    context: {
+      agent_tool: {
+        action: "credential.save", role_id: "dev", run_id: 7,
+        credential: { project_id: "webshop", name: "DONE_ENV", status: "available", variables: [] },
+      },
+    },
+  };
+
+  const isInlineReq = context.isInlineCredentialReceipt(reqMessage);
+  const isInlineLegacy = context.isInlineCredentialReceipt(legacyReqMessage);
+  const isInlineDoneSave = context.isInlineCredentialReceipt(savedMessage);
+
+  context.appendInlineCredentialCard(reqMessage, pane, new Date(1796723400 * 1000));
+  const card = cardsList[0];
+  const cardHtmlBefore = card.innerHTML;
+  const cardClassBefore = [...card.classes];
+
+  // 2. 频道顶栏按钮与弹层:打开时自动展开待填凭据
+  context.renderChannelCredentials();
+  const btnBefore = { hidden: credBtn.hidden, html: credBtn.innerHTML, hasPending: credBtn.classes.has("has-pending") };
+  context.toggleChannelCredentialsPopover({ stopPropagation() {} });
+  const popOpenedHtml = credPop.innerHTML;
+
+  // 3. 在内联卡片里直接填写 secret 并提交保存
+  const form = makeElement("form");
+  form.dataset = { projectId: "webshop", envName: "SENTRY", isNew: "", surface: "message" };
+  form.parentElement = card;
+  form._error = makeElement("div");
+  form._envDesc = makeElement("input");
+  form._envDesc.value = "上报错误";
+  form._submit = makeElement("button");
+  const rowUrl = makeElement("div");
+  rowUrl._varName = Object.assign(makeElement("input"), { value: "BASE_URL" });
+  rowUrl._val = Object.assign(makeElement("input"), { value: "https://sentry.local" });
+  rowUrl._secret = Object.assign(makeElement("input"), { checked: false });
+  const rowTok = makeElement("div");
+  rowTok._varName = Object.assign(makeElement("input"), { value: "TOKEN" });
+  rowTok._val = Object.assign(makeElement("input"), { value: "sntrys_super_secret_9876" });
+  rowTok._secret = Object.assign(makeElement("input"), { checked: true });
+  form._rows = [rowUrl, rowTok];
+
+  await context.submitInlineCredentialForm(form, { preventDefault() {} });
+
+  const secretClearedInDom = rowTok._val.value === "";
+  const cardHtmlAfter = card.innerHTML;
+  const cardClassAfter = [...card.classes];
+  const btnAfter = { html: credBtn.innerHTML, hasPending: credBtn.classes.has("has-pending") };
+
+  process.stdout.write(JSON.stringify({
+    isInlineReq, isInlineLegacy, isInlineDoneSave,
+    cardClassBefore, cardHasFormBefore: cardHtmlBefore.includes('class="chat-cred-form"'),
+    cardHasPasswordBefore: cardHtmlBefore.includes('type="password"'),
+    btnBefore,
+    popHasPendingForm: popOpenedHtml.includes('data-env-name="SENTRY"') && popOpenedHtml.includes('class="chat-cred-form"'),
+    popHasInherited: popOpenedHtml.includes("GITHUB") && popOpenedHtml.includes("项目覆盖"),
+    postedRequests,
+    secretClearedInDom,
+    cardClassAfter,
+    cardHasSavedPill: cardHtmlAfter.includes("已保存") && cardHtmlAfter.includes("…9876"),
+    cardHasNotifyBtn: cardHtmlAfter.includes("通知 @dev 继续"),
+    cardHasFormAfter: cardHtmlAfter.includes('class="chat-cred-form"'),
+    btnAfter,
+    toasts,
+    placed,
+  }));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+
+
+def test_chat_inline_credential_card_and_popover_save_directly_in_chat():
+    """对话区凭据卡片与频道顶栏弹层:直接展示待填凭据、原地填写保存、保存后清空 DOM 原文并切为已保存。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute settings-credentials.js")
+    result = subprocess.run(
+        [node, "-e", _CHAT_CREDENTIALS_INLINE_SCRIPT, str(WEB_JS)],
+        text=True, capture_output=True, check=True)
+    data = json.loads(result.stdout)
+
+    assert data["isInlineReq"] is True
+    assert data["isInlineLegacy"] is True
+    assert data["isInlineDoneSave"] is False
+    assert "is-pending" in data["cardClassBefore"]
+    assert data["cardHasFormBefore"] and data["cardHasPasswordBefore"]
+    assert not data["btnBefore"]["hidden"]
+    assert data["btnBefore"]["hasPending"] and "1 待填" in data["btnBefore"]["html"]
+    assert data["popHasPendingForm"] and data["popHasInherited"]
+
+    assert len(data["postedRequests"]) == 1
+    req = data["postedRequests"][0]
+    assert req["url"] == "/api/projects/webshop/credentials"
+    assert req["body"] == {
+        "name": "SENTRY",
+        "description": "上报错误",
+        "variables": [
+            {"name": "BASE_URL", "secret": False, "value": "https://sentry.local"},
+            {"name": "TOKEN", "secret": True, "value": "sntrys_super_secret_9876"},
+        ],
+        "create": False,
+    }
+    assert data["secretClearedInDom"] is True
+    assert "is-saved" in data["cardClassAfter"]
+    assert data["cardHasSavedPill"] and data["cardHasNotifyBtn"]
+    assert not data["cardHasFormAfter"]
+    assert not data["btnAfter"]["hasPending"] and "<b>1</b>" in data["btnAfter"]["html"]
+    assert data["placed"] and all(
+        item == ["channel-credentials-pop", "channel-credentials-btn"]
+        for item in data["placed"])

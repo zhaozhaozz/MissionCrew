@@ -441,6 +441,7 @@ function selectChannel(id, jump = true) {
   if (jump && currentTab !== "chat") switchTab("chat");
   expandChannelGroupOf(id);
   renderSidebar(); pollMessages(); void refreshChannelTasks();
+  if (typeof refreshChatCredentials === "function") void refreshChatCredentials();
   syncUrl();
 }
 
@@ -658,7 +659,17 @@ function appendMessagesToSurface(list, surface) {
     const isAutomation = m.author_type === "automation";
     const isToolReceipt = m.author_type === "platform" && m.kind === "agent_tool";
     if (isToolReceipt) {
-      appendAgentToolReceipt(m, pane, d);
+      if (typeof isInlineCredentialReceipt === "function" && isInlineCredentialReceipt(m)) {
+        appendInlineCredentialCard(m, pane, d);
+        if (surface.channelId && typeof refreshChatCredentials === "function")
+          void refreshChatCredentials();
+      } else {
+        appendAgentToolReceipt(m, pane, d);
+        if (surface.channelId
+            && agentToolReceiptMeta(m).action === "credential.save"
+            && typeof refreshChatCredentials === "function")
+          void refreshChatCredentials();
+      }
       surface.lastMsgId = Math.max(surface.lastMsgId, m.id);
       continue;
     }

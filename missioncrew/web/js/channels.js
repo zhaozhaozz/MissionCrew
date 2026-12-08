@@ -267,6 +267,9 @@ function renderChannelState() {
           <button class="channel-tasks-btn channel-callbacks-btn" id="channel-callbacks-btn"
             type="button" hidden aria-haspopup="dialog"
             onclick="openChannelCallbacks(event)"></button>
+          <button class="channel-tasks-btn channel-credentials-btn" id="channel-credentials-btn"
+            type="button" hidden aria-haspopup="dialog" aria-controls="channel-credentials-pop"
+            aria-expanded="false" onclick="toggleChannelCredentialsPopover(event)"></button>
           <button class="channel-tasks-btn" id="channel-tasks-btn" type="button" hidden
             aria-haspopup="dialog" aria-controls="channel-tasks-pop" aria-expanded="false"
             onclick="toggleChannelTasksPopover(event)"></button>
@@ -285,6 +288,7 @@ function renderChannelState() {
   }
   renderChannelTasks();
   renderChannelCallbacksButton();
+  if (typeof renderChannelCredentials === "function") renderChannelCredentials();
   const banner = document.getElementById("channel-archive-banner");
   if (banner.hidden !== !archived) banner.hidden = !archived;
   document.getElementById("composer").classList.toggle("channel-archived", archived);
@@ -339,6 +343,8 @@ function setChannelTaskScope(value) {
 
 function toggleChannelTasksPopover(event) {
   event?.stopPropagation();   // 标题行本身的点击是展开/收起频道信息
+  if (!channelTasksPopChannel && typeof closeChannelCredentialsPopover === "function")
+    closeChannelCredentialsPopover();
   channelTasksPopChannel = channelTasksPopChannel ? null : currentChan;
   renderChannelTasks();
 }
@@ -411,11 +417,18 @@ function renderChannelTasks() {
     </ul>`;
 }
 
-window.addEventListener("resize", () => { if (channelTasksPopChannel) renderChannelTasks(); });
+window.addEventListener("resize", () => {
+  if (channelTasksPopChannel) renderChannelTasks();
+  if (typeof repositionChannelCredentialsPopover === "function")
+    repositionChannelCredentialsPopover();
+});
 document.addEventListener("keydown", event => {
   // 有模态框(如 Task 详情)时 Esc 先关模态框,弹层留着便于接着看下一个
-  if (event.key === "Escape" && !document.querySelector("dialog[open]"))
+  if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
     closeChannelTasksPopover();
+    if (typeof closeChannelCredentialsPopover === "function")
+      closeChannelCredentialsPopover();
+  }
 });
 
 /* ---- 频道回调 ----
@@ -725,4 +738,8 @@ document.addEventListener("mousedown", event => {
   if (channelTasksPopChannel
       && !event.target.closest("#channel-tasks-pop, #channel-tasks-btn, dialog"))
     closeChannelTasksPopover();
+  if (typeof isChannelCredentialsPopoverOpen === "function"
+      && isChannelCredentialsPopoverOpen()
+      && !event.target.closest("#channel-credentials-pop, #channel-credentials-btn, dialog"))
+    closeChannelCredentialsPopover();
 });
