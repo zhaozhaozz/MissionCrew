@@ -1188,7 +1188,8 @@ vm.runInContext(fs.readFileSync(process.argv[1] + "/settings-credentials.js", "u
   const secretClearedInDom = rowTok._val.value === "";
   const cardHtmlAfter = card.innerHTML;
   const cardClassAfter = [...card.classes];
-  const btnAfter = { html: credBtn.innerHTML, hasPending: credBtn.classes.has("has-pending") };
+  const btnAfter = { hidden: credBtn.hidden, html: credBtn.innerHTML, hasPending: credBtn.classes.has("has-pending") };
+  const popHiddenAfter = credPop.hidden;
 
   process.stdout.write(JSON.stringify({
     isInlineReq, isInlineLegacy, isInlineDoneSave,
@@ -1204,6 +1205,7 @@ vm.runInContext(fs.readFileSync(process.argv[1] + "/settings-credentials.js", "u
     cardHasNotifyBtn: cardHtmlAfter.includes("通知 @dev 继续"),
     cardHasFormAfter: cardHtmlAfter.includes('class="chat-cred-form"'),
     btnAfter,
+    popHiddenAfter,
     toasts,
     placed,
   }));
@@ -1246,7 +1248,9 @@ def test_chat_inline_credential_card_and_popover_save_directly_in_chat():
     assert "is-saved" in data["cardClassAfter"]
     assert data["cardHasSavedPill"] and data["cardHasNotifyBtn"]
     assert not data["cardHasFormAfter"]
-    assert not data["btnAfter"]["hasPending"] and "<b>1</b>" in data["btnAfter"]["html"]
+    assert data["btnAfter"]["hidden"] is True
+    assert not data["btnAfter"]["hasPending"]
+    assert data["popHiddenAfter"] is True
     assert data["placed"] and all(
         item == ["channel-credentials-pop", "channel-credentials-btn"]
         for item in data["placed"])

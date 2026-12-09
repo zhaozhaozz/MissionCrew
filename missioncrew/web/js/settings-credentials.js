@@ -1016,30 +1016,26 @@ function renderChannelCredentials({ force = false } = {}) {
   const button = document.getElementById("channel-credentials-btn");
   const pop = document.getElementById("channel-credentials-pop");
   const hasChannel = Boolean(currentProject && currentChan && currentTab === "chat");
-  if (channelCredPopChannel && (channelCredPopChannel !== currentChan || !hasChannel)) {
+  const data = projectCredentialsFor(currentProject);
+  const own = [...(data?.credentials || [])].sort((a, b) => Number(a.has_value) - Number(b.has_value));
+  const inherited = (data?.inherited || []).filter(item => !item.overridden);
+  const pendingCount = own.filter(item => !item.has_value).length;
+  // 仅在存在待填写凭据时显示频道右上角按钮;全部填完后自动收起并隐藏
+  if (channelCredPopChannel && (channelCredPopChannel !== currentChan
+      || !hasChannel || !pendingCount || !button)) {
     channelCredPopChannel = null;
     channelCredExpandedName = "";
     channelCredCreateTemplate = null;
     if (pop) delete pop.dataset.dirty;
   }
-  const data = projectCredentialsFor(currentProject);
-  const own = [...(data?.credentials || [])].sort((a, b) => Number(a.has_value) - Number(b.has_value));
-  const inherited = (data?.inherited || []).filter(item => !item.overridden);
-  const pendingCount = own.filter(item => !item.has_value).length;
   const opened = Boolean(channelCredPopChannel);
 
   if (button) {
-    const hidden = !hasChannel;
+    const hidden = !hasChannel || !pendingCount;
     if (button.hidden !== hidden) button.hidden = hidden;
-    const html = pendingCount
-      ? `🔐 凭据 <b class="cred-pending-count">${pendingCount} 待填</b>`
-      : own.length ? `🔐 凭据 <b>${own.length}</b>` : "🔐 凭据";
+    const html = `🔐 凭据 <b class="cred-pending-count">${pendingCount} 待填</b>`;
     if (button.innerHTML !== html) button.innerHTML = html;
-    const title = pendingCount
-      ? `${pendingCount} 个待填写凭据 · 点击在对话区直接填写并保存`
-      : own.length
-        ? `共 ${own.length} 个项目凭据 · 点击查看、填写或新建`
-        : "查看或新建项目凭据";
+    const title = `${pendingCount} 个待填写凭据 · 点击在对话区直接填写并保存`;
     if (button.title !== title) button.title = title;
     button.classList.toggle("active", opened);
     button.classList.toggle("has-pending", pendingCount > 0);
