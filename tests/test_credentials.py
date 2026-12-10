@@ -1,5 +1,5 @@
-"""凭据(环境):全局 + 项目继承、secret 只写不读、工作区文件下发、各写入口脱敏、
-credential.request,以及旧版单值凭据到环境的迁移。"""
+"""凭据(环境):全局 + 项目继承、secret 列表隐藏与网页按需查看、工作区文件下发、
+各写入口脱敏、credential.request,以及旧版单值凭据到环境的迁移。"""
 from __future__ import annotations
 
 import base64
@@ -311,6 +311,74 @@ def test_api_never_returns_secrets_and_lists_inherited_environments(seeded):
             "deleted": True}
         assert client.delete("/api/projects/webshop/credentials/GITHUB").status_code == 404
         assert client.delete("/api/credentials/GITHUB").json() == {"deleted": True}
+
+
+def test_api_reveals_credential_secrets_on_demand_with_no_store_and_audit(seeded):
+    """网页按需查看 secret 走专用 /secrets 端点(带 Cache-Control: no-store 与审计),
+    普通变量与待填变量不出现,常规列表/总览/保存接口仍绝不返回 secret 原文。"""
+    pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nline-1\nline-2\n-----END OPENSSH PRIVATE KEY-----"
+    with TestClient(create_app()) as client:
+        client.post("/api/credentials", json={
+            "name": "GLOBAL_API", "description": "全局 API",
+            "variables": [
+                {"name": "URL", "secret": False, "value": "https://api.example.com"},
+                {"name": "TOKEN", "secret": True, "value": GITHUB},
+            ],
+        })
+        client.post("/api/projects/webshop/credentials", json={
+            "name": "LOCAL_BOT", "description": "本机 Bot",
+            "variables": [
+                {"name": "USERNAME", "secret": False, "value": "admin-operator"},
+                {"name": "PASSWORD", "secret": True, "value": BOT_PASSWORD},
+                {"name": "PEM_KEY", "secret": True, "value": pem},
+            ],
+        })
+        # 追加一个待填写的 secret 变量,不应出现在 /secrets 返回值里
+        chat = ChatEngine(seeded, max_workers=2)
+        _config, call = _run(seeded, chat, "dev")
+        call("credential.request", {
+            "name": "LOCAL_BOT", "description": "补一个待填变量",
+            "variables": [{"name": "PENDING_KEY"}],
+        })
+
+        global_resp = client.get("/api/credentials/GLOBAL_API/secrets")
+        assert global_resp.status_code == 200, global_resp.text
+        assert global_resp.headers.get("cache-control") == "no-store"
+        assert global_resp.json() == {
+            "name": "GLOBAL_API", "scope": "global", "secrets": {"TOKEN": GITHUB},
+        }
+
+        proj_resp = client.get("/api/projects/webshop/credentials/LOCAL_BOT/secrets")
+        assert proj_resp.status_code == 200, proj_resp.text
+        assert proj_resp.headers.get("cache-control") == "no-store"
+        assert proj_resp.json() == {
+            "name": "LOCAL_BOT", "scope": "project",
+            "secrets": {"PASSWORD": BOT_PASSWORD, "PEM_KEY": pem},
+        }
+
+        # 不存在的环境/项目返回 404;项目端点不越权读全局环境
+        assert client.get("/api/credentials/MISSING/secrets").status_code == 404
+        assert client.get("/api/projects/missing/credentials/LOCAL_BOT/secrets").status_code == 404
+        assert client.get("/api/projects/webshop/credentials/MISSING/secrets").status_code == 404
+        assert client.get("/api/projects/webshop/credentials/GLOBAL_API/secrets").status_code == 404
+
+        # 常规列表与总览接口依然不包含 secret 原文
+        regular = json.dumps([
+            client.get("/api/credentials").json(),
+            client.get("/api/projects/webshop/credentials").json(),
+            client.get("/api/overview").json(),
+            client.get("/api/projects/webshop/overview").json(),
+        ], ensure_ascii=False)
+        assert GITHUB not in regular and BOT_PASSWORD not in regular and pem not in regular
+
+    # 审计只记录查看行为和环境信息,不记录 secret 原文
+    audits = seeded._query(
+        "SELECT actor, action, detail FROM audit WHERE action='credential_secrets_viewed' ORDER BY id")
+    assert len(audits) == 2
+    assert audits[0]["actor"] == "human" and "scope=global" in audits[0]["detail"] and "name=GLOBAL_API" in audits[0]["detail"]
+    assert audits[1]["actor"] == "human" and "scope=project" in audits[1]["detail"] and "name=LOCAL_BOT" in audits[1]["detail"]
+    audit_text = " ".join(row["detail"] for row in audits)
+    assert GITHUB not in audit_text and BOT_PASSWORD not in audit_text and pem not in audit_text
 
 
 def test_deleting_project_drops_its_credentials_and_directory(seeded):
@@ -1254,3 +1322,257 @@ def test_chat_inline_credential_card_and_popover_save_directly_in_chat():
     assert data["placed"] and all(
         item == ["channel-credentials-pop", "channel-credentials-btn"]
         for item in data["placed"])
+
+
+_WEB_CREDENTIAL_REVEAL_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function makeNode(tag = "div") {
+  return {
+    tagName: tag.toUpperCase(),
+    dataset: {},
+    hidden: false,
+    disabled: false,
+    isConnected: true,
+    type: "password",
+    value: "",
+    checked: true,
+    textContent: "",
+    innerHTML: "",
+    outerHTML: "",
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (sel === ".env-var-chip" && cur._isChip) return cur;
+        if (sel === ".env-var-row" && cur._isEnvRow) return cur;
+        if (sel === ".chat-cred-row" && cur._isInlineRow) return cur;
+        if (sel === "form.chat-cred-form" && cur._isInlineForm) return cur;
+        if (sel === ".chat-cred-input-wrap" && cur._isInlineWrap) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelector(sel) { return (this._q && this._q[sel]) || null; },
+  };
+}
+
+const fetched = [];
+const copied = [];
+const toasts = [];
+const secretStore = {
+  "/api/credentials/GITHUB/secrets": { name: "GITHUB", scope: "global", secrets: { TOKEN: "ghp_global_secret_1234" } },
+  "/api/projects/webshop/credentials/LOCAL_BOT/secrets": {
+    name: "LOCAL_BOT", scope: "project",
+    secrets: {
+      PASSWORD: "bot-secret-pass-9876",
+      PEM: "-----BEGIN KEY-----\nline1\n-----END KEY-----",
+    },
+  },
+};
+
+const context = {
+  document: {
+    getElementById: () => null,
+    querySelectorAll: () => [],
+  },
+  currentProject: "webshop",
+  currentChan: "general",
+  currentTab: "chat",
+  esc: value => String(value ?? "").replace(/[&<>"]/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+  toast: (msg, kind) => toasts.push([msg, kind]),
+  copyTextToClipboard: async value => { copied.push(value); return true; },
+  fetch: async (url, opts) => {
+    fetched.push({ url, cache: opts?.cache || "" });
+    const data = secretStore[url];
+    if (!data) return { ok: false, status: 404, text: async () => JSON.stringify({ detail: "not found" }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  },
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1] + "/settings-credentials.js", "utf8"), context);
+
+(async () => {
+  // 1. 列表/卡片芯片默认隐藏,点击「查看」按需读回,「复制」从内存读取,「隐藏」后清缓存
+  const defaultGlobalHtml = context.environmentStateHtml({
+    name: "GITHUB", scope: "global", has_value: true,
+    variables: [{ name: "TOKEN", secret: true, has_value: true, fingerprint: "…1234" }],
+  }, { scope: "global", projectId: "" });
+
+  const chip = makeNode("span");
+  chip._isChip = true;
+  const viewBtn = makeNode("button");
+  viewBtn.parentElement = chip;
+  viewBtn.dataset = { scope: "global", projectId: "", envName: "GITHUB", varName: "TOKEN", fingerprint: "…1234" };
+
+  await context.toggleCredentialChipSecret(viewBtn);
+  const revealedGlobalHtml = chip.outerHTML;
+  await context.copyRevealedCredentialSecret(viewBtn);
+  await context.toggleCredentialChipSecret(viewBtn);
+  const hiddenAgainHtml = chip.outerHTML;
+
+  // 多行 secret 芯片渲染 <pre> 并测试 clearRevealedCredentialSecrets 按项目范围清理
+  const pemChip = makeNode("span");
+  pemChip._isChip = true;
+  const pemBtn = makeNode("button");
+  pemBtn.parentElement = pemChip;
+  pemBtn.dataset = { scope: "project", projectId: "webshop", envName: "LOCAL_BOT", varName: "PEM", fingerprint: "…---" };
+  await context.toggleCredentialChipSecret(viewBtn); // global 重新展开
+  await context.toggleCredentialChipSecret(pemBtn);  // project 多行展开
+  const revealedPemHtml = pemChip.outerHTML;
+  context.clearRevealedCredentialSecrets("project", "webshop");
+  const afterProjectClear = {
+    globalStillCached: vm.runInContext('revealedCredentialSecrets.has("global::GITHUB:TOKEN")', context),
+    projectCleared: !vm.runInContext('revealedCredentialSecrets.has("project:webshop:LOCAL_BOT:PEM")', context),
+  };
+
+  // 2. 编辑对话框里的 secret 行:读回单行 / 多行、复制、隐藏恢复为空密码框
+  vm.runInContext('editingEnvironmentContext = { scope: "project", projectId: "webshop", name: "LOCAL_BOT" };', context);
+  const envRow = makeNode("div");
+  envRow._isEnvRow = true;
+  envRow.dataset = { kept: "1", origName: "PASSWORD" };
+  const envNameInput = Object.assign(makeNode("input"), { value: "PASSWORD", type: "text" });
+  const envValInput = Object.assign(makeNode("input"), { value: "", type: "password" });
+  const envSecretChk = Object.assign(makeNode("input"), { checked: true });
+  const envRevealBtn = Object.assign(makeNode("button"), { textContent: "查看", parentElement: envRow });
+  const envCopyBtn = Object.assign(makeNode("button"), { hidden: true, parentElement: envRow });
+  envRow._q = {
+    ".env-var-name": envNameInput,
+    ".env-var-value-input": envValInput,
+    ".env-var-secret input": envSecretChk,
+    ".env-var-reveal-btn": envRevealBtn,
+    ".env-var-copy-btn": envCopyBtn,
+  };
+
+  await context.toggleEnvironmentRowReveal(envRevealBtn);
+  const rowAfterReveal = {
+    value: envValInput.value,
+    type: envValInput.type,
+    loaded: envRow.dataset.loadedSecret,
+    btnText: envRevealBtn.textContent,
+    copyHidden: envCopyBtn.hidden,
+  };
+  await context.copyEnvironmentRowValue(envCopyBtn);
+  await context.toggleEnvironmentRowReveal(envRevealBtn);
+  const rowAfterHide = {
+    value: envValInput.value,
+    type: envValInput.type,
+    loaded: envRow.dataset.loadedSecret || "",
+    btnText: envRevealBtn.textContent,
+    copyHidden: envCopyBtn.hidden,
+  };
+
+  // 3. 对话区表单里的 secret 行:点击「查看」按需读回,再次点击「隐藏」清空还原
+  const inlineForm = makeNode("form");
+  inlineForm._isInlineForm = true;
+  inlineForm.dataset = { projectId: "webshop", envName: "LOCAL_BOT" };
+  const inlineRow = makeNode("div");
+  inlineRow._isInlineRow = true;
+  inlineRow.parentElement = inlineForm;
+  inlineRow.dataset = { kept: "1", origName: "PASSWORD" };
+  const inlineWrap = makeNode("div");
+  inlineWrap._isInlineWrap = true;
+  inlineWrap.parentElement = inlineRow;
+  const inlineName = Object.assign(makeNode("input"), { value: "PASSWORD" });
+  const inlineSecret = Object.assign(makeNode("input"), { checked: true });
+  const inlineVal = Object.assign(makeNode("input"), { value: "", type: "password" });
+  const inlineEye = Object.assign(makeNode("button"), { textContent: "查看", parentElement: inlineWrap });
+  const inlineCopy = Object.assign(makeNode("button"), { hidden: true, parentElement: inlineWrap });
+  Object.defineProperty(inlineWrap, "innerHTML", {
+    get() { return this._html || ""; },
+    set(val) {
+      this._html = String(val);
+      inlineVal.tagName = this._html.includes("<textarea") ? "TEXTAREA" : "INPUT";
+      inlineVal.type = this._html.includes('type="password"') ? "password" : "text";
+    },
+  });
+  inlineWrap._q = { ".chat-cred-val": inlineVal, ".chat-cred-copy": inlineCopy };
+  inlineRow._q = {
+    ".chat-cred-input-wrap": inlineWrap,
+    ".chat-cred-var-name": inlineName,
+    ".chat-cred-var-secret": inlineSecret,
+    ".chat-cred-val": inlineVal,
+    ".chat-cred-eye": inlineEye,
+    ".chat-cred-copy": inlineCopy,
+  };
+
+  await context.toggleInlineCredReveal(inlineEye);
+  const inlineAfterReveal = {
+    value: inlineVal.value,
+    type: inlineVal.type,
+    loaded: inlineRow.dataset.loadedSecret,
+    btnText: inlineEye.textContent,
+    copyHidden: inlineCopy.hidden,
+  };
+  await context.copyInlineCredValue(inlineCopy);
+  await context.toggleInlineCredReveal(inlineEye);
+  const inlineAfterHide = {
+    value: inlineVal.value,
+    type: inlineVal.type,
+    loaded: inlineRow.dataset.loadedSecret || "",
+    btnText: inlineEye.textContent,
+    copyHidden: inlineCopy.hidden,
+  };
+
+  process.stdout.write(JSON.stringify({
+    fetched,
+    copied,
+    toasts,
+    defaultGlobalHtml,
+    revealedGlobalHtml,
+    hiddenAgainHtml,
+    revealedPemHtml,
+    afterProjectClear,
+    rowAfterReveal,
+    rowAfterHide,
+    inlineAfterReveal,
+    inlineAfterHide,
+  }));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+
+
+def test_web_credential_secret_reveal_and_copy():
+    """网页按需查看与复制 secret:芯片、编辑弹窗、对话区内联表单都支持查看/复制/隐藏。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute settings-credentials.js")
+    result = subprocess.run(
+        [node, "-e", _WEB_CREDENTIAL_REVEAL_SCRIPT, str(WEB_JS)],
+        text=True, capture_output=True, check=True)
+    data = json.loads(result.stdout)
+
+    assert all(req["cache"] == "no-store" for req in data["fetched"])
+    assert "…1234" in data["defaultGlobalHtml"] and "查看" in data["defaultGlobalHtml"]
+    assert "ghp_global_secret_1234" not in data["defaultGlobalHtml"]
+
+    assert '<code class="env-var-secret-value">ghp_global_secret_1234</code>' in data["revealedGlobalHtml"]
+    assert "复制" in data["revealedGlobalHtml"] and "隐藏" in data["revealedGlobalHtml"]
+    assert 'data-secret' not in data["revealedGlobalHtml"]
+    assert "ghp_global_secret_1234" not in data["hiddenAgainHtml"] and "查看" in data["hiddenAgainHtml"]
+
+    assert '<pre class="env-var-secret-value multiline">-----BEGIN KEY-----' in data["revealedPemHtml"]
+    assert data["afterProjectClear"] == {"globalStillCached": True, "projectCleared": True}
+
+    assert data["rowAfterReveal"] == {
+        "value": "bot-secret-pass-9876", "type": "text", "loaded": "1",
+        "btnText": "隐藏", "copyHidden": False,
+    }
+    assert data["rowAfterHide"] == {
+        "value": "", "type": "password", "loaded": "",
+        "btnText": "查看", "copyHidden": True,
+    }
+    assert data["inlineAfterReveal"] == {
+        "value": "bot-secret-pass-9876", "type": "text", "loaded": "1",
+        "btnText": "隐藏", "copyHidden": False,
+    }
+    assert data["inlineAfterHide"] == {
+        "value": "", "type": "password", "loaded": "",
+        "btnText": "查看", "copyHidden": True,
+    }
+    assert data["copied"] == [
+        "ghp_global_secret_1234",
+        "bot-secret-pass-9876",
+        "bot-secret-pass-9876",
+    ]

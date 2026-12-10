@@ -426,7 +426,7 @@
       <div class="section" id="global-credential-section">
         <h2>凭据(全局共享)
           <button class="ghost" style="margin-left:8px" onclick="editEnvironment('global', null)">＋ 新建环境</button></h2>
-        <p class="muted">保存给 Agent 用的 token、密码、密钥和相关配置，所有项目都能使用。凭据按环境保存：一个环境是一组配套使用的变量，每个变量单独选择是否 secret；项目里有同名环境时该项目整份使用自己的。Agent 从工作区 <code>credentials/&lt;环境&gt;/&lt;变量&gt;</code> 文件读取；secret 的值不进入提示词，保存后页面也不再显示。</p>
+        <p class="muted">保存给 Agent 用的 token、密码、密钥和相关配置，所有项目都能使用。凭据按环境保存：一个环境是一组配套使用的变量，每个变量单独选择是否 secret；项目里有同名环境时该项目整份使用自己的。Agent 从工作区 <code>credentials/&lt;环境&gt;/&lt;变量&gt;</code> 文件读取；secret 的值不进入提示词，页面默认隐藏，需要核对时可点击「查看」按需读回。</p>
         <div class="github-identity" id="global-github-identity"></div>
         <div class="runtime-table-wrap"><table class="mgr" id="global-credential-table"></table></div>
       </div>

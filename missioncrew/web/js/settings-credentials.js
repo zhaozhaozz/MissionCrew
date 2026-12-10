@@ -1,30 +1,165 @@
 /* ---------------- 凭据:以环境为单位,全局共享 + 项目独有(项目同名整份覆盖全局) ----------------
    一个环境是一组配套使用的变量(地址 + 用户名 + 密码,或只有一个 token),每个变量各自
-   标记是否 secret。secret 变量只写不读:页面只提交新值,接口从不返回值,列表只显示末 4 位
-   指纹;普通变量的值不保密,随列表返回、直接显示可改。Agent 从工作区
-   credentials/<环境>/<变量> 文件读取;Agent 缺变量时经 credential.request 登记成"待填写",
-   人在这里填。聊天发送前检测疑似密钥,引导存进环境而不是发进聊天。 */
+   标记是否 secret。secret 变量在列表与保存响应里默认隐藏(只显示末 4 位指纹),需要核对时
+   在网页点击「查看」经专用的 /secrets 端点按需读回,关闭/隐藏/保存后即从内存清除;普通
+   变量的值不保密,随列表返回、直接显示可改。Agent 从工作区 credentials/<环境>/<变量>
+   文件读取;Agent 缺变量时经 credential.request 登记成"待填写",人可在对话区或设置页填。
+   聊天发送前检测疑似密钥,引导存进环境而不是发进聊天。 */
 
 let globalCredentials = [];
 let projectCredentials = { credentials: [], inherited: [] };
 let projectCredentialsProject = null;
 let chatCredentialsFetchSeq = 0;
+// 网页按需点开查看的 secret 原文(仅存内存,隐藏/保存/删除/切换项目即清除)
+const revealedCredentialSecrets = new Map();
+// 当前编辑对话框对应的环境({ scope, projectId, name }),关闭对话框即清空
+let editingEnvironmentContext = null;
 
 const credentialApiBase = (scope, projectId = currentProject) => scope === "global"
   ? "/api/credentials"
   : `/api/projects/${encodeURIComponent(projectId)}/credentials`;
+const credentialSecretsUrl = (scope, name, projectId = currentProject) =>
+  `${credentialApiBase(scope, projectId)}/${encodeURIComponent(name)}/secrets`;
 const CREDENTIAL_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 
-// 变量列:逐个变量列出;普通变量直接显示值,secret 只显示末 4 位,没值的标待填写
-function environmentStateHtml(item) {
-  const variables = (item.variables || []).map(variable => {
-    const detail = !variable.has_value ? `<span class="pill st-in_progress">待填写</span>`
-      : variable.secret ? `<span class="muted">${esc(variable.fingerprint || "已保存")}</span>`
-      : `<span class="env-var-value" title="${esc(variable.value)}">${esc(variable.value)}</span>`;
-    return `<span class="env-var-chip${variable.secret ? " secret" : ""}"
-      title="${variable.secret ? "secret:保存后不再显示,出现在消息和日志里会被脱敏" : "普通变量:值不保密"}">${
-      variable.secret ? "🔒 " : ""}<code>${esc(variable.name)}</code> ${detail}</span>`;
-  }).join("");
+function revealedSecretKey(scope, projectId, envName, varName) {
+  const effectiveProject = scope === "global" ? "" : String(projectId || "");
+  return `${scope}:${effectiveProject}:${envName}:${varName}`;
+}
+
+function clearRevealedCredentialSecrets(scope = null, projectId = null, envName = null) {
+  if (!scope && !envName) {
+    revealedCredentialSecrets.clear();
+    return;
+  }
+  const effectiveProject = scope === "global" ? "" : String(projectId || "");
+  if (!scope) {
+    for (const key of [...revealedCredentialSecrets.keys()]) {
+      if (key.split(":")[2] === envName) revealedCredentialSecrets.delete(key);
+    }
+    return;
+  }
+  const prefix = envName
+    ? `${scope}:${effectiveProject}:${envName}:`
+    : `${scope}:${effectiveProject}:`;
+  for (const key of [...revealedCredentialSecrets.keys()]) {
+    if (key.startsWith(prefix)) revealedCredentialSecrets.delete(key);
+  }
+}
+
+async function fetchEnvironmentSecrets(scope, envName, projectId = currentProject) {
+  const url = credentialSecretsUrl(scope, envName, projectId);
+  if (typeof fetch === "function") {
+    const resp = await fetch(url, { cache: "no-store" });
+    const text = await resp.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!resp.ok) throw new Error(data?.detail || `读取 secret 失败 (${resp.status})`);
+    return data?.secrets || {};
+  }
+  const data = await api("GET", url);
+  return data?.secrets || {};
+}
+
+function environmentVariableChipHtml(variable, { scope = "", projectId = "", envName = "" } = {}) {
+  const effectiveScope = scope || (projectId ? "project" : "global");
+  const effectiveProject = effectiveScope === "global" ? "" : (projectId || currentProject || "");
+  const canReveal = Boolean(variable.secret && variable.has_value && envName
+    && (effectiveScope === "global" || effectiveProject));
+  const cacheKey = canReveal
+    ? revealedSecretKey(effectiveScope, effectiveProject, envName, variable.name) : "";
+  const revealed = canReveal && revealedCredentialSecrets.has(cacheKey);
+  const revealedValue = revealed ? String(revealedCredentialSecrets.get(cacheKey) ?? "") : "";
+  const multiline = revealed && revealedValue.includes("\n");
+  const dataAttrs = canReveal
+    ? `data-scope="${esc(effectiveScope)}" data-project-id="${esc(effectiveProject)}" `
+      + `data-env-name="${esc(envName)}" data-var-name="${esc(variable.name)}" `
+      + `data-fingerprint="${esc(variable.fingerprint || "")}"`
+    : "";
+  let detail = "";
+  if (!variable.has_value) {
+    detail = `<span class="pill st-in_progress">待填写</span>`;
+  } else if (variable.secret) {
+    if (revealed) {
+      detail = `${multiline
+          ? `<pre class="env-var-secret-value multiline">${esc(revealedValue)}</pre>`
+          : `<code class="env-var-secret-value">${esc(revealedValue)}</code>`}
+        <button type="button" class="env-var-act" ${dataAttrs}
+          onclick="copyRevealedCredentialSecret(this)">复制</button>
+        <button type="button" class="env-var-act" ${dataAttrs}
+          onclick="toggleCredentialChipSecret(this)">隐藏</button>`;
+    } else {
+      detail = `<span class="muted">${esc(variable.fingerprint || "已保存")}</span>`
+        + (canReveal ? `<button type="button" class="env-var-act" ${dataAttrs}
+            onclick="toggleCredentialChipSecret(this)">查看</button>` : "");
+    }
+  } else {
+    detail = `<span class="env-var-value" title="${esc(variable.value)}">${esc(variable.value)}</span>`;
+  }
+  return `<span class="env-var-chip${variable.secret ? " secret" : ""}${revealed ? " revealed" : ""}${multiline ? " multiline" : ""}"
+    title="${variable.secret ? "secret: 默认隐藏，可点击查看；出现在消息和日志里会被脱敏" : "普通变量:值不保密"}">${
+    variable.secret ? "🔒 " : ""}<code>${esc(variable.name)}</code> ${detail}</span>`;
+}
+
+async function toggleCredentialChipSecret(button) {
+  const { scope, projectId, envName, varName, fingerprint } = button.dataset;
+  if (!envName || !varName) return;
+  const key = revealedSecretKey(scope, projectId, envName, varName);
+  const chip = button.closest(".env-var-chip");
+  if (revealedCredentialSecrets.has(key)) {
+    revealedCredentialSecrets.delete(key);
+    if (chip) {
+      chip.outerHTML = environmentVariableChipHtml(
+        { name: varName, secret: true, has_value: true, fingerprint },
+        { scope, projectId, envName });
+    }
+    return;
+  }
+  const prev = button.textContent;
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    const secrets = await fetchEnvironmentSecrets(scope, envName, projectId);
+    if (!(varName in secrets)) {
+      toast(`变量 ${varName} 暂无已保存的值`, "info");
+      button.disabled = false;
+      button.textContent = prev;
+      return;
+    }
+    revealedCredentialSecrets.set(key, String(secrets[varName]));
+    if (chip && chip.isConnected) {
+      chip.outerHTML = environmentVariableChipHtml(
+        { name: varName, secret: true, has_value: true, fingerprint },
+        { scope, projectId, envName });
+    }
+  } catch (e) {
+    toast(e?.message || "读取 secret 失败", "error");
+    if (button.isConnected) {
+      button.disabled = false;
+      button.textContent = prev;
+    }
+  }
+}
+
+async function copyRevealedCredentialSecret(button) {
+  const { scope, projectId, envName, varName } = button.dataset;
+  const key = revealedSecretKey(scope, projectId, envName, varName);
+  const value = revealedCredentialSecrets.get(key);
+  if (value === undefined) return;
+  const copied = typeof copyTextToClipboard === "function"
+    ? await copyTextToClipboard(value) : false;
+  toast(copied ? `${envName}.${varName} 已复制` : "复制失败，请手动选择复制",
+    copied ? "success" : "error");
+}
+
+// 变量列:逐个变量列出;普通变量直接显示值,secret 默认显示末 4 位并支持点击查看/复制,没值的标待填写
+function environmentStateHtml(item, { scope = "", projectId = "" } = {}) {
+  const resolvedScope = scope || item.scope || (projectId ? "project" : "global");
+  const resolvedProject = resolvedScope === "global" ? "" : (projectId || currentProject || "");
+  const variables = (item.variables || []).map(variable =>
+    environmentVariableChipHtml(variable, {
+      scope: resolvedScope, projectId: resolvedProject, envName: item.name || "",
+    })).join("");
   const pending = item.has_value ? "" : `<span class="pill st-in_progress" title="${esc(
     item.requested_by ? `${item.requested_by} 请求,填写后 Agent 即可读取` : "还有变量没有值")}">待填写</span> `;
   return `${pending}<span class="env-var-chips">${variables}</span>`;
@@ -43,7 +178,9 @@ function credentialRowsHtml(items, scope, { inherited = false } = {}) {
           onclick="deleteCredential('${scope}', this.dataset.name)">删除</button>`;
     return `<tr><td><code>${esc(item.name)}</code> ${note}</td>
       <td class="muted">${esc(item.description || "—")}</td>
-      <td>${environmentStateHtml(item)}</td><td>${actions}</td></tr>`;
+      <td>${environmentStateHtml(item, {
+        scope, projectId: scope === "project" ? currentProject : "",
+      })}</td><td>${actions}</td></tr>`;
   }).join("");
 }
 
@@ -71,6 +208,8 @@ async function renderProjectCredentials() {
   try {
     const data = await api("GET", credentialApiBase("project", project));
     if (project !== currentProject) return;
+    if (projectCredentialsProject && projectCredentialsProject !== project)
+      clearRevealedCredentialSecrets("project", projectCredentialsProject);
     projectCredentials = data;
     projectCredentialsProject = project;
   } catch (e) {
@@ -92,7 +231,7 @@ async function renderProjectCredentials() {
 
 /* ---- GitHub 身份:环境 GITHUB 的 secret 变量 TOKEN(个人访问令牌)就是项目在 GitHub 上的身份 ----
    保存后平台让 Agent 与自动化脚本里的 gh、git 直接以它登录;这里显示核对结果
-   (账号、令牌类型、权限、到期时间),token 本身仍走环境表单,只写不读。 */
+   (账号、令牌类型、权限、到期时间),token 本身仍走环境表单(默认隐藏,可按需查看)。 */
 const GITHUB_ENVIRONMENT = "GITHUB";
 const GITHUB_TOKEN_VARIABLE = "TOKEN";
 const GITHUB_TOKEN_KINDS = {
@@ -174,6 +313,7 @@ async function deleteCredential(scope, name) {
     ? "删除后本项目改用同名的全局环境。" : "删除后 Agent 读不到这个环境的变量。";
   if (!await uiConfirm(`删除环境 ${name}?${inheritedNote}`, "删除环境")) return;
   await api("DELETE", `${credentialApiBase(scope)}/${encodeURIComponent(name)}`);
+  clearRevealedCredentialSecrets(scope, scope === "project" ? currentProject : "", name);
   await refreshCredentialViews();
   toast(`环境 ${name} 已删除`, "success");
 }
@@ -185,32 +325,67 @@ async function refreshCredentialViews() {
 }
 
 /* ---- 环境表单:一行一个变量 ----
-   secret 变量已有值时输入框留空表示保留原值;普通变量的值直接显示、可改。把已保存的
-   secret 改成普通变量必须重新填值——保留原值等于把保密值显示出来。 */
+   secret 变量已有值时输入框留空表示保留原值,点击「查看」可按需读回当前值核对或复制;
+   普通变量的值直接显示、可改。把已保存的 secret 改成普通变量必须明确带值。 */
 function environmentVariableRowHtml(variable = {}) {
   const secret = variable.secret !== false;
-  const kept = Boolean(variable.has_value && variable.secret);   // 已保存、页面看不到的 secret 值
-  return `<div class="env-var-row" data-kept="${kept ? "1" : ""}">
+  const kept = Boolean(variable.has_value && variable.secret);   // 服务端已有保存值的 secret
+  return `<div class="env-var-row" data-kept="${kept ? "1" : ""}" data-orig-name="${esc(variable.name || "")}">
     <input type="text" class="env-var-name" value="${esc(variable.name || "")}"
       placeholder="变量名,如 TOKEN" spellcheck="false" autocomplete="off">
     ${environmentValueInputHtml(secret, false, kept)}
-    <label class="env-var-secret" title="secret:保存后不再显示,出现在消息和日志里会被脱敏"><input
+    <label class="env-var-secret" title="secret:默认隐藏可按需查看,出现在消息和日志里会被脱敏"><input
       type="checkbox" ${secret ? "checked" : ""} onchange="toggleEnvironmentSecret(this)"> secret</label>
-    <button class="ghost compact" type="button" title="切换单行 / 多行输入(PEM 私钥等)"
-      onclick="toggleEnvironmentMultiline(this)">多行</button>
-    <button class="ghost compact" type="button" title="删除这个变量"
-      onclick="this.closest('.env-var-row').remove()">✕</button>
+    <span class="env-var-actions">
+      <button class="ghost compact env-var-reveal-btn" type="button" ${secret ? "" : "hidden"}
+        title="${kept ? "读回并查看当前保存的 secret" : "显示或隐藏输入内容"}"
+        onclick="toggleEnvironmentRowReveal(this)">${kept ? "查看" : "显示"}</button>
+      <button class="ghost compact env-var-copy-btn" type="button" hidden
+        title="复制当前值" onclick="copyEnvironmentRowValue(this)">复制</button>
+      <button class="ghost compact" type="button" title="切换单行 / 多行输入(PEM 私钥等)"
+        onclick="toggleEnvironmentMultiline(this)">多行</button>
+      <button class="ghost compact" type="button" title="删除这个变量"
+        onclick="this.closest('.env-var-row').remove()">✕</button>
+    </span>
   </div>`;
 }
 
 function environmentValueInputHtml(secret, multiline, kept) {
   const placeholder = !secret ? (kept ? "改为普通变量要重新填写值" : "值(不保密,直接显示)")
-    : kept ? "留空 = 保留原值" : "值(保存后不再显示)";
+    : kept ? "留空 = 保留原值（点右侧「查看」可读回）" : "值(默认隐藏，可按需查看)";
   return multiline
     ? `<textarea class="env-var-value-input" rows="4" spellcheck="false" autocomplete="off"
+         oninput="syncEnvironmentRowButtons(this.closest('.env-var-row'))"
          placeholder="${esc(placeholder)}"></textarea>`
     : `<input type="${secret ? "password" : "text"}" class="env-var-value-input" spellcheck="false"
-         autocomplete="${secret ? "new-password" : "off"}" placeholder="${esc(placeholder)}">`;
+         autocomplete="${secret ? "new-password" : "off"}"
+         oninput="syncEnvironmentRowButtons(this.closest('.env-var-row'))"
+         placeholder="${esc(placeholder)}">`;
+}
+
+function syncEnvironmentRowButtons(row) {
+  if (!row) return;
+  const secret = row.querySelector(".env-var-secret input").checked;
+  const input = row.querySelector(".env-var-value-input");
+  const revealBtn = row.querySelector(".env-var-reveal-btn");
+  const copyBtn = row.querySelector(".env-var-copy-btn");
+  const kept = row.dataset.kept === "1";
+  const loaded = row.dataset.loadedSecret === "1";
+  const isTextArea = input.tagName === "TEXTAREA";
+  const visible = isTextArea || input.type === "text";
+  const canToggleTextArea = !isTextArea
+    || (loaded && input.value === row._loadedSecretValue)
+    || !input.value.includes("\n");
+  if (revealBtn) {
+    revealBtn.hidden = !secret || !canToggleTextArea;
+    if (secret && canToggleTextArea) {
+      revealBtn.textContent = (kept && !input.value && !loaded) ? "查看"
+        : visible ? "隐藏" : "显示";
+    }
+  }
+  if (copyBtn) {
+    copyBtn.hidden = !(secret && (loaded || (visible && input.value)));
+  }
 }
 
 // 重画一行的值输入框(切换 secret 或单行/多行时),保留已输入的内容
@@ -221,6 +396,7 @@ function redrawEnvironmentValueInput(row, { multiline = null } = {}) {
   current.outerHTML = environmentValueInputHtml(
     secret, multiline ?? current.tagName === "TEXTAREA", row.dataset.kept === "1");
   row.querySelector(".env-var-value-input").value = value;
+  syncEnvironmentRowButtons(row);
 }
 
 function toggleEnvironmentSecret(checkbox) {
@@ -233,6 +409,86 @@ function toggleEnvironmentMultiline(button) {
     row, { multiline: row.querySelector(".env-var-value-input").tagName !== "TEXTAREA" });
 }
 
+async function toggleEnvironmentRowReveal(button) {
+  const row = button.closest(".env-var-row");
+  if (!row) return;
+  let input = row.querySelector(".env-var-value-input");
+  const kept = row.dataset.kept === "1";
+  const loaded = row.dataset.loadedSecret === "1";
+  // 首次点击「查看」:从 /secrets 按需读回已保存的 secret
+  if (kept && !loaded && !input.value && editingEnvironmentContext?.name) {
+    const varName = row.dataset.origName || row.querySelector(".env-var-name").value.trim();
+    const prev = button.textContent;
+    button.disabled = true;
+    button.textContent = "…";
+    try {
+      const secrets = await fetchEnvironmentSecrets(
+        editingEnvironmentContext.scope,
+        editingEnvironmentContext.name,
+        editingEnvironmentContext.projectId);
+      if (!(varName in secrets)) {
+        toast(`变量 ${varName} 暂无已保存的值`, "info");
+        return;
+      }
+      const val = String(secrets[varName]);
+      if (val.includes("\n") && input.tagName !== "TEXTAREA") {
+        redrawEnvironmentValueInput(row, { multiline: true });
+        input = row.querySelector(".env-var-value-input");
+      } else if (input.tagName !== "TEXTAREA") {
+        input.type = "text";
+      }
+      input.value = val;
+      row.dataset.loadedSecret = "1";
+      row._loadedSecretValue = val;
+    } catch (e) {
+      toast(e?.message || "读取 secret 失败", "error");
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = prev;
+        syncEnvironmentRowButtons(row);
+      }
+    }
+    return;
+  }
+  if (input.tagName === "TEXTAREA") {
+    // 多行 secret 隐藏:若未改动过读回的原值,恢复为空密码框保留原值;无换行时切回单行密码框
+    if (loaded && input.value === row._loadedSecretValue) {
+      delete row.dataset.loadedSecret;
+      delete row._loadedSecretValue;
+      redrawEnvironmentValueInput(row, { multiline: false });
+      row.querySelector(".env-var-value-input").value = "";
+      syncEnvironmentRowButtons(row);
+    } else if (!input.value.includes("\n")) {
+      redrawEnvironmentValueInput(row, { multiline: false });
+      const next = row.querySelector(".env-var-value-input");
+      if (next) next.type = "password";
+      syncEnvironmentRowButtons(row);
+    }
+    return;
+  }
+  const showing = input.type === "text";
+  if (showing && loaded && input.value === row._loadedSecretValue) {
+    delete row.dataset.loadedSecret;
+    delete row._loadedSecretValue;
+    input.value = "";
+    input.type = "password";
+  } else {
+    input.type = showing ? "password" : "text";
+  }
+  syncEnvironmentRowButtons(row);
+}
+
+async function copyEnvironmentRowValue(button) {
+  const row = button.closest(".env-var-row");
+  const value = row?.querySelector(".env-var-value-input")?.value || "";
+  if (!value) return;
+  const key = row.querySelector(".env-var-name")?.value?.trim() || "secret";
+  const copied = typeof copyTextToClipboard === "function"
+    ? await copyTextToClipboard(value) : false;
+  toast(copied ? `${key} 已复制` : "复制失败，请手动选择复制", copied ? "success" : "error");
+}
+
 // value 只用于预填看得见的内容:普通变量的现值,或聊天里检测到的密钥原文
 function addEnvironmentVariableRow(variable = {}, value = "") {
   const box = document.getElementById("env-vars");
@@ -241,6 +497,7 @@ function addEnvironmentVariableRow(variable = {}, value = "") {
   const preset = value || (variable.secret === false ? variable.value || "" : "");
   if (preset.includes("\n")) redrawEnvironmentValueInput(row, { multiline: true });
   if (preset) row.querySelector(".env-var-value-input").value = preset;
+  syncEnvironmentRowButtons(row);
   return row;
 }
 
@@ -282,13 +539,29 @@ function editEnvironment(scope, name, { template = null, ensureVariable = "",
     <label class="label-with-action">变量 <button class="ghost compact" type="button"
       onclick="addEnvironmentVariableRow().querySelector('.env-var-name').focus()">+ 添加变量</button></label>
     <div id="env-vars" class="env-vars"></div>
-    <p class="muted">勾上 secret 的变量保存后不再显示,只留末 4 位供辨认,平台会把消息、运行日志里出现的值替换成
+    <p class="muted">勾上 secret 的变量默认隐藏(可按需点击「查看」读回核对或复制)，平台会把消息、运行日志里出现的值替换成
       <code>[credential:环境.变量]</code>;不勾的是普通变量,值不保密、直接显示,不要放密码或 token。
       Agent 经工作区 <code>credentials/${esc(fixedName || "<名称>")}/&lt;变量名&gt;</code> 文件读取。${
       scope === "project" ? "与全局环境同名时,本项目整份使用这一个。" : "项目里有同名环境时,该项目整份使用项目那个。"}</p>`,
     `<button class="action" data-scope="${scope}" data-name="${esc(existing?.name || "")}"
        onclick="saveEnvironment(this.dataset.scope, this.dataset.name || null)">保存</button>
      <button class="ghost" onclick="fdlg.close()">取消</button>`, { size: "wide" });
+  editingEnvironmentContext = existing
+    ? { scope, projectId: scope === "project" ? currentProject : "", name: existing.name }
+    : null;
+  if (typeof fdlg !== "undefined" && fdlg?.addEventListener) {
+    fdlg.addEventListener("close", () => {
+      editingEnvironmentContext = null;
+      document.querySelectorAll("#env-vars .env-var-row").forEach(row => {
+        delete row.dataset.loadedSecret;
+        delete row._loadedSecretValue;
+        if (row.querySelector(".env-var-secret input")?.checked) {
+          const input = row.querySelector(".env-var-value-input");
+          if (input) input.value = "";
+        }
+      });
+    }, { once: true });
+  }
   const variables = existing?.variables
     || (template?.variables || []).map(item => ({ ...item, has_value: false }));
   variables.forEach(variable => addEnvironmentVariableRow(variable));
@@ -330,7 +603,12 @@ async function saveEnvironment(scope, existingName) {
     }
     if (!value.trim() && row.dataset.kept !== "1") { uiAlert(`请填写变量 ${key} 的值`); return; }
     if (!value.trim() && !secret) { uiAlert(`变量 ${key} 从 secret 改为普通变量,要重新填写值`); return; }
-    variables.push({ name: key, secret, ...(value.trim() ? { value } : {}) });
+    const unchangedLoadedSecret = secret && row.dataset.loadedSecret === "1"
+      && value === row._loadedSecretValue && key === (row.dataset.origName || "");
+    variables.push({
+      name: key, secret,
+      ...(value.trim() && !unchangedLoadedSecret ? { value } : {}),
+    });
   }
   if (!variables.length) { uiAlert("环境至少要有一个变量"); return; }
   // create:新建时名字已被占用就报错,而不是把已有环境的变量整份换掉
@@ -338,6 +616,7 @@ async function saveEnvironment(scope, existingName) {
     name, description: document.getElementById("env-desc").value.trim(), variables,
     create: !existingName,
   });
+  clearRevealedCredentialSecrets(scope, scope === "project" ? currentProject : "", saved.name);
   fdlg.close();
   const callback = environmentSaveCallback;
   environmentSaveCallback = null;
@@ -458,6 +737,8 @@ async function refreshChatCredentials() {
     if (!r.ok || project !== currentProject || seq !== chatCredentialsFetchSeq) return;
     const data = await r.json();
     if (!data || !Array.isArray(data.credentials)) return;
+    if (projectCredentialsProject && projectCredentialsProject !== project)
+      clearRevealedCredentialSecrets("project", projectCredentialsProject);
     projectCredentials = data;
     projectCredentialsProject = project;
   } catch (_) {
@@ -518,14 +799,43 @@ function isInlineCredentialReceipt(message) {
 function inlineCredValueInputHtml(secret, multiline, kept, value = "") {
   const placeholder = !secret
     ? (kept ? "改为普通变量需重新填写值" : "输入值（普通变量，直接显示）")
-    : kept ? "留空 = 保留原值" : "输入值（保存后不再显示）";
+    : kept ? "留空 = 保留原值（点「查看」可读回）" : "输入值（默认隐藏，可按需查看）";
   if (multiline) {
     return `<textarea class="chat-cred-val" rows="3" spellcheck="false" autocomplete="off"
+      oninput="syncInlineCredRowButtons(this.closest('.chat-cred-row'))"
       placeholder="${esc(placeholder)}">${esc(secret ? "" : value)}</textarea>`;
   }
   return `<input type="${secret ? "password" : "text"}" class="chat-cred-val"
     value="${esc(secret ? "" : value)}" spellcheck="false"
-    autocomplete="${secret ? "new-password" : "off"}" placeholder="${esc(placeholder)}">`;
+    autocomplete="${secret ? "new-password" : "off"}"
+    oninput="syncInlineCredRowButtons(this.closest('.chat-cred-row'))"
+    placeholder="${esc(placeholder)}">`;
+}
+
+function syncInlineCredRowButtons(row) {
+  if (!row) return;
+  const secret = row.querySelector(".chat-cred-var-secret")?.checked;
+  const input = row.querySelector(".chat-cred-val");
+  const eyeBtn = row.querySelector(".chat-cred-eye");
+  const copyBtn = row.querySelector(".chat-cred-copy");
+  if (!input) return;
+  const kept = row.dataset.kept === "1";
+  const loaded = row.dataset.loadedSecret === "1";
+  const isTextArea = input.tagName === "TEXTAREA";
+  const visible = isTextArea || input.type === "text";
+  const canToggleTextArea = !isTextArea
+    || (loaded && input.value === row._loadedSecretValue)
+    || !input.value.includes("\n");
+  if (eyeBtn) {
+    eyeBtn.hidden = !secret || !canToggleTextArea;
+    if (secret && canToggleTextArea) {
+      eyeBtn.textContent = (kept && !input.value && !loaded) ? "查看"
+        : visible ? "隐藏" : "显示";
+    }
+  }
+  if (copyBtn) {
+    copyBtn.hidden = !(secret && (loaded || (visible && input.value)));
+  }
 }
 
 function inlineCredVarRowHtml(variable = {}, { lockName = false, removable = false } = {}) {
@@ -538,7 +848,7 @@ function inlineCredVarRowHtml(variable = {}, { lockName = false, removable = fal
     : variable.secret
       ? `<span class="muted chat-cred-fp">${esc(variable.fingerprint || "已保存")}</span>`
       : `<span class="muted chat-cred-fp">已有值</span>`;
-  return `<div class="chat-cred-row" data-kept="${kept ? "1" : ""}" data-fixed-name="${lockName ? "1" : ""}">
+  return `<div class="chat-cred-row" data-kept="${kept ? "1" : ""}" data-fixed-name="${lockName ? "1" : ""}" data-orig-name="${esc(variable.name || "")}">
     <div class="chat-cred-row-head">
       ${lockName
         ? `<code class="chat-cred-var-label">${esc(variable.name || "")}</code>
@@ -546,7 +856,7 @@ function inlineCredVarRowHtml(variable = {}, { lockName = false, removable = fal
         : `<input type="text" class="chat-cred-var-name" value="${esc(variable.name || "")}"
              placeholder="变量名，如 TOKEN" spellcheck="false" autocomplete="off">`}
       ${statusBadge}
-      <label class="chat-cred-secret-toggle" title="secret: 保存后不再显示，出现在消息和日志里会被脱敏">
+      <label class="chat-cred-secret-toggle" title="secret: 默认隐藏可按需查看，出现在消息和日志里会被脱敏">
         <input type="checkbox" class="chat-cred-var-secret" ${secret ? "checked" : ""}
           onchange="toggleInlineCredSecret(this)"> secret</label>
       ${removable ? `<button type="button" class="ghost compact chat-cred-del" title="删除这个变量"
@@ -554,8 +864,10 @@ function inlineCredVarRowHtml(variable = {}, { lockName = false, removable = fal
     </div>
     <div class="chat-cred-input-wrap">
       ${inlineCredValueInputHtml(secret, multiline, kept, plainValue)}
-      ${secret ? `<button type="button" class="ghost compact chat-cred-eye" title="显示或隐藏输入内容"
-        aria-label="显示或隐藏输入内容" onclick="toggleInlineCredReveal(this)">显示</button>` : ""}
+      ${secret ? `<button type="button" class="ghost compact chat-cred-eye" title="${kept ? "读回并查看当前保存的 secret" : "显示或隐藏输入内容"}"
+        aria-label="${kept ? "读回并查看当前保存的 secret" : "显示或隐藏输入内容"}" onclick="toggleInlineCredReveal(this)">${kept ? "查看" : "显示"}</button>
+        <button type="button" class="ghost compact chat-cred-copy" hidden
+          title="复制当前值" onclick="copyInlineCredValue(this)">复制</button>` : ""}
       <button type="button" class="ghost compact" title="切换单行 / 多行输入（PEM 私钥等）"
         onclick="toggleInlineCredMultiline(this)">${multiline ? "单行" : "多行"}</button>
     </div>
@@ -567,50 +879,117 @@ function markInlineCredDirty(element) {
   if (host) host.dataset.dirty = "1";
 }
 
+function renderInlineCredInputWrap(row, { secret, multiline, value = "", visible = false } = {}) {
+  const wrap = row.querySelector(".chat-cred-input-wrap");
+  const kept = row.dataset.kept === "1";
+  const loaded = row.dataset.loadedSecret === "1";
+  const eyeLabel = (kept && !value && !loaded) ? "查看" : (visible || multiline ? "隐藏" : "显示");
+  wrap.innerHTML = `${inlineCredValueInputHtml(secret, multiline, kept, secret ? "" : value)}
+    ${secret ? `<button type="button" class="ghost compact chat-cred-eye" title="查看或隐藏 secret"
+      aria-label="查看或隐藏 secret" onclick="toggleInlineCredReveal(this)">${eyeLabel}</button>
+      <button type="button" class="ghost compact chat-cred-copy" ${loaded || (visible && value) ? "" : "hidden"}
+        title="复制当前值" onclick="copyInlineCredValue(this)">复制</button>` : ""}
+    <button type="button" class="ghost compact" title="切换单行 / 多行输入（PEM 私钥等）"
+      onclick="toggleInlineCredMultiline(this)">${multiline ? "单行" : "多行"}</button>`;
+  const input = wrap.querySelector(".chat-cred-val");
+  input.value = value;
+  if (secret && !multiline && visible) input.type = "text";
+  syncInlineCredRowButtons(row);
+  return input;
+}
+
 function toggleInlineCredSecret(checkbox) {
   const row = checkbox.closest(".chat-cred-row");
   if (!row) return;
   markInlineCredDirty(row);
-  const wrap = row.querySelector(".chat-cred-input-wrap");
-  const current = wrap.querySelector(".chat-cred-val");
-  const value = current.value;
-  const multiline = current.tagName === "TEXTAREA";
-  const secret = checkbox.checked;
-  const kept = row.dataset.kept === "1";
-  wrap.innerHTML = `${inlineCredValueInputHtml(secret, multiline, kept, secret ? "" : value)}
-    ${secret ? `<button type="button" class="ghost compact chat-cred-eye" title="显示或隐藏输入内容"
-      aria-label="显示或隐藏输入内容" onclick="toggleInlineCredReveal(this)">显示</button>` : ""}
-    <button type="button" class="ghost compact" title="切换单行 / 多行输入（PEM 私钥等）"
-      onclick="toggleInlineCredMultiline(this)">${multiline ? "单行" : "多行"}</button>`;
-  wrap.querySelector(".chat-cred-val").value = value;
+  const current = row.querySelector(".chat-cred-val");
+  renderInlineCredInputWrap(row, {
+    secret: checkbox.checked,
+    multiline: current.tagName === "TEXTAREA",
+    value: current.value,
+    visible: current.tagName === "TEXTAREA" || current.type === "text",
+  });
 }
 
-function toggleInlineCredReveal(button) {
+async function toggleInlineCredReveal(button) {
+  const row = button.closest(".chat-cred-row");
+  const form = button.closest("form.chat-cred-form");
   const wrap = button.closest(".chat-cred-input-wrap");
-  const input = wrap?.querySelector(".chat-cred-val");
-  if (!input || input.tagName === "TEXTAREA") return;
+  let input = wrap?.querySelector(".chat-cred-val");
+  if (!row || !input) return;
+  const kept = row.dataset.kept === "1";
+  const loaded = row.dataset.loadedSecret === "1";
+  if (kept && !loaded && !input.value && form?.dataset.envName) {
+    const varName = row.dataset.origName || row.querySelector(".chat-cred-var-name")?.value?.trim();
+    const prev = button.textContent;
+    button.disabled = true;
+    button.textContent = "…";
+    try {
+      const secrets = await fetchEnvironmentSecrets(
+        "project", form.dataset.envName, form.dataset.projectId || currentProject);
+      if (!(varName in secrets)) {
+        toast(`变量 ${varName} 暂无已保存的值`, "info");
+        if (button.isConnected) { button.disabled = false; button.textContent = prev; }
+        return;
+      }
+      const val = String(secrets[varName]);
+      row.dataset.loadedSecret = "1";
+      row._loadedSecretValue = val;
+      markInlineCredDirty(row);
+      renderInlineCredInputWrap(row, {
+        secret: true, multiline: val.includes("\n"), value: val, visible: true,
+      });
+    } catch (e) {
+      toast(e?.message || "读取 secret 失败", "error");
+      if (button.isConnected) { button.disabled = false; button.textContent = prev; }
+    }
+    return;
+  }
+  if (input.tagName === "TEXTAREA") {
+    if (loaded && input.value === row._loadedSecretValue) {
+      delete row.dataset.loadedSecret;
+      delete row._loadedSecretValue;
+      renderInlineCredInputWrap(row, { secret: true, multiline: false, value: "", visible: false });
+    } else if (!input.value.includes("\n")) {
+      renderInlineCredInputWrap(row, { secret: true, multiline: false, value: input.value, visible: false });
+    }
+    return;
+  }
   const showing = input.type === "text";
+  if (showing && loaded && input.value === row._loadedSecretValue) {
+    delete row.dataset.loadedSecret;
+    delete row._loadedSecretValue;
+    renderInlineCredInputWrap(row, { secret: true, multiline: false, value: "", visible: false });
+    return;
+  }
   input.type = showing ? "password" : "text";
   button.textContent = showing ? "显示" : "隐藏";
+  const copyBtn = wrap?.querySelector(".chat-cred-copy");
+  if (copyBtn) copyBtn.hidden = showing || !input.value;
+}
+
+async function copyInlineCredValue(button) {
+  const row = button.closest(".chat-cred-row");
+  const value = row?.querySelector(".chat-cred-val")?.value || "";
+  if (!value) return;
+  const key = row.querySelector(".chat-cred-var-name")?.value?.trim() || "secret";
+  const copied = typeof copyTextToClipboard === "function"
+    ? await copyTextToClipboard(value) : false;
+  toast(copied ? `${key} 已复制` : "复制失败，请手动选择复制", copied ? "success" : "error");
 }
 
 function toggleInlineCredMultiline(button) {
   const row = button.closest(".chat-cred-row");
   if (!row) return;
   markInlineCredDirty(row);
-  const wrap = row.querySelector(".chat-cred-input-wrap");
-  const current = wrap.querySelector(".chat-cred-val");
-  const value = current.value;
+  const current = row.querySelector(".chat-cred-val");
   const toMultiline = current.tagName !== "TEXTAREA";
-  const secret = row.querySelector(".chat-cred-var-secret").checked;
-  const kept = row.dataset.kept === "1";
-  wrap.innerHTML = `${inlineCredValueInputHtml(secret, toMultiline, kept, secret ? "" : value)}
-    ${secret && !toMultiline ? `<button type="button" class="ghost compact chat-cred-eye" title="显示或隐藏输入内容"
-      aria-label="显示或隐藏输入内容" onclick="toggleInlineCredReveal(this)">显示</button>` : ""}
-    <button type="button" class="ghost compact" title="切换单行 / 多行输入（PEM 私钥等）"
-      onclick="toggleInlineCredMultiline(this)">${toMultiline ? "单行" : "多行"}</button>`;
-  const next = wrap.querySelector(".chat-cred-val");
-  next.value = value;
+  const next = renderInlineCredInputWrap(row, {
+    secret: row.querySelector(".chat-cred-var-secret").checked,
+    multiline: toMultiline,
+    value: current.value,
+    visible: toMultiline || current.type === "text",
+  });
   next.focus();
 }
 
@@ -721,7 +1100,12 @@ async function submitInlineCredentialForm(form, event) {
       valInput?.focus();
       return false;
     }
-    variables.push({ name: key, secret, ...(value.trim() ? { value } : {}) });
+    const unchangedLoadedSecret = secret && row.dataset.loadedSecret === "1"
+      && value === row._loadedSecretValue && key === (row.dataset.origName || "");
+    variables.push({
+      name: key, secret,
+      ...(value.trim() && !unchangedLoadedSecret ? { value } : {}),
+    });
   }
   if (!variables.length) {
     setInlineCredError(form, "环境至少需要一个变量");
@@ -748,8 +1132,11 @@ async function submitInlineCredentialForm(form, event) {
       if (row.querySelector(".chat-cred-var-secret")?.checked) {
         const input = row.querySelector(".chat-cred-val");
         if (input) input.value = "";
+        delete row.dataset.loadedSecret;
+        delete row._loadedSecretValue;
       }
     });
+    clearRevealedCredentialSecrets("project", projectId, saved.name);
     mergeSavedProjectCredential(projectId, saved);
     const card = form.closest(".chat-cred-card");
     if (card) {
@@ -838,7 +1225,7 @@ function buildInlineCredentialCardBody(card) {
   } else {
     const chips = environmentStateHtml(live || {
       name: meta.name, has_value: true, variables,
-    });
+    }, { scope: "project", projectId: meta.projectId });
     const savedHint = card.dataset.justSaved === "1"
       ? `<div class="chat-cred-saved-note">已保存，Agent 下一条命令即可读取。</div>` : "";
     bodyHtml = `<div class="chat-cred-summary">${chips}${savedHint}</div>`;
@@ -1097,7 +1484,7 @@ function renderChannelCredentials({ force = false } = {}) {
         surface: "popover",
         cancelHandler: `toggleChannelCredentialItem('${esc(item.name)}')`,
         submitLabel: "保存凭据",
-      }) : `<div class="chat-cred-pop-chips">${environmentStateHtml(item)}</div>`}
+      }) : `<div class="chat-cred-pop-chips">${environmentStateHtml(item, { scope: "project", projectId: currentProject })}</div>`}
     </li>`;
   }).join("");
 
@@ -1110,7 +1497,7 @@ function renderChannelCredentials({ force = false } = {}) {
           <button type="button" class="ghost compact" data-name="${esc(item.name)}"
             onclick="startChannelCredentialOverride(this.dataset.name)">项目覆盖</button>
         </div>
-        <div class="chat-cred-pop-chips">${environmentStateHtml(item)}</div>
+        <div class="chat-cred-pop-chips">${environmentStateHtml(item, { scope: "global", projectId: "" })}</div>
       </li>`).join("")}</ul>
     </div>` : "";
 
