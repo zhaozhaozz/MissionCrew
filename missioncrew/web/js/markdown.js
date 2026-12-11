@@ -231,13 +231,158 @@ function linkifyPlainText(source) {
   return esc(value).replace(/\uE000(\d+)\uE001/g, (_, index) => tokens[Number(index)]);
 }
 
-/* CommonMark 反斜杠转义:反斜杠后面的 ASCII 标点按字面输出,且不再参与链接、强调等
-   标记匹配(Agent 常把 Issue 标题里的 [Bug] 写成 \[Bug\] 放进链接文字)。代码段与转义
-   在同一次从左到右的扫描里识别:代码段内的反斜杠原样保留,\` 则是字面反引号而不开启
-   代码段。被转义的字符先编成只含码位数字的占位符,链接目标与图片 alt 取值时还原成
-   原字符,正文最后统一还原并做 HTML 转义。 */
-const MARKDOWN_CODE_OR_ESCAPE = /`([^`\n]+)`|\\([!-/:-@\[-`{-~])/g;
+/* CommonMark 反斜杠转义与 LaTeX 数学公式:
+   反斜杠后面的 ASCII 标点按字面输出,且不再参与链接、强调等标记匹配(Agent 常把 Issue
+   标题里的 [Bug] 写成 \[Bug\] 放进链接文字)。行内代码段、数学公式($...$ / $$...$$ /
+   \(...\))与反斜杠转义在同一次从左到右的扫描里识别:代码段与数学公式内的反斜杠、下划线、
+   星号均原样保留,\` / \$ 则是字面字符而不开启代码或公式。被转义的字符先编成只含码位
+   数字的占位符,链接目标与图片 alt 取值时还原成原字符,正文最后统一还原并做 HTML 转义。 */
+const MARKDOWN_ASCII_PUNCT = /^[!-/:-@\[-`{-~]$/;
 const MARKDOWN_ESCAPED_CHAR = /\uE002(\d+)\uE003/g;
+
+function markdownMathBlockHtml(source) {
+  return `<div class="markdown-math markdown-math-block" data-math-display="block">` +
+    markdownCopyButton({ title: "复制源码" }) +
+    `<pre class="markdown-math-source"><code class="language-math">${esc(source)}</code></pre></div>`;
+}
+
+function markdownMathInlineHtml(source, display = false) {
+  const kind = display ? "block" : "inline";
+  const cls = display ? "markdown-math markdown-math-display" : "markdown-math markdown-math-inline";
+  return `<span class="${cls}" data-math-display="${kind}">` +
+    `<code class="markdown-math-source">${esc(source)}</code></span>`;
+}
+
+function _hasEvenBackslashesBefore(text, pos) {
+  let count = 0;
+  for (let k = pos - 1; k >= 0 && text[k] === "\\"; k -= 1) count += 1;
+  return count % 2 === 0;
+}
+
+function _isInsideLinkOrUrl(text, pos) {
+  let k = pos - 1;
+  while (k >= 0 && !/\s/.test(text[k])) {
+    if (text[k] === ")") return false;
+    if (text[k] === "(" && k > 0 && text[k - 1] === "]") return true;
+    k -= 1;
+  }
+  return /^https?:\/\//i.test(text.slice(k + 1, pos));
+}
+
+function _findInlineParenMathEnd(text, start) {
+  for (let j = start; j < text.length - 1; j += 1) {
+    if (text[j] === "\n") return -1;
+    if (text[j] === "\\") {
+      if (text[j + 1] === ")") return j;
+      j += 1;
+    }
+  }
+  return -1;
+}
+
+function _findInlineDoubleDollarEnd(text, start) {
+  for (let j = start; j < text.length - 1; j += 1) {
+    if (text[j] === "\n") return -1;
+    if (text[j] === "\\") { j += 1; continue; }
+    if (text[j] === "$" && text[j + 1] === "$") return j;
+  }
+  return -1;
+}
+
+function _findInlineSingleDollarEnd(text, start) {
+  for (let j = start; j < text.length; j += 1) {
+    if (text[j] === "\n") return -1;
+    if (text[j] === "\\") { j += 1; continue; }
+    if (text[j] === "$") {
+      if (text[j + 1] === "$") return -1;
+      if (j === start || /\s/.test(text[j - 1])) return -1;
+      const after = j + 1 < text.length ? text[j + 1] : "";
+      if (/[A-Za-z0-9]/.test(after)) return -1;
+      return j;
+    }
+  }
+  return -1;
+}
+
+function tokenizeMarkdownInline(value, hold) {
+  let out = "";
+  for (let i = 0; i < value.length;) {
+    const ch = value[i];
+    if (ch === "`") {
+      if (value[i + 1] !== "`") {
+        const close = value.indexOf("`", i + 1);
+        const nl = value.indexOf("\n", i + 1);
+        if (close > i + 1 && (nl < 0 || close < nl)) {
+          const code = value.slice(i + 1, close);
+          out += hold(`<code>${esc(code)}${markdownCopyButton({ inline: true })}</code>`);
+          i = close + 1;
+          continue;
+        }
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < value.length) {
+      const next = value[i + 1];
+      if (next === "(") {
+        const prev = i > 0 ? value[i - 1] : "";
+        if (!/[A-Za-z0-9_/]/.test(prev) && !_isInsideLinkOrUrl(value, i)) {
+          const end = _findInlineParenMathEnd(value, i + 2);
+          if (end > i + 2) {
+            const body = value.slice(i + 2, end).trim();
+            if (body) {
+              out += hold(markdownMathInlineHtml(body, false));
+              i = end + 2;
+              continue;
+            }
+          }
+        }
+      }
+      if (MARKDOWN_ASCII_PUNCT.test(next)) {
+        out += `\uE002${next.charCodeAt(0)}\uE003`;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && !_isInsideLinkOrUrl(value, i)) {
+      if (value[i + 1] === "$") {
+        const end = _findInlineDoubleDollarEnd(value, i + 2);
+        if (end > i + 2) {
+          const body = value.slice(i + 2, end).trim();
+          if (body) {
+            out += hold(markdownMathInlineHtml(body, true));
+            i = end + 2;
+            continue;
+          }
+        }
+        out += "$$";
+        i += 2;
+        continue;
+      }
+      const prev = i > 0 ? value[i - 1] : "";
+      const next = i + 1 < value.length ? value[i + 1] : "";
+      if (next && !/\s/.test(next) && !/[A-Za-z0-9]/.test(prev)) {
+        const end = _findInlineSingleDollarEnd(value, i + 1);
+        if (end > i + 1) {
+          const body = value.slice(i + 1, end);
+          out += hold(markdownMathInlineHtml(body, false));
+          i = end + 1;
+          continue;
+        }
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 
 function markdownUnescape(value) {
   return String(value).replace(MARKDOWN_ESCAPED_CHAR, (_, code) => String.fromCharCode(Number(code)));
@@ -278,10 +423,7 @@ function _resourceLinkHtml(resource, labelHtml) {
 // 链接标题可以包含代码等行内标记；递归解析时必须复用占位符表。
 function markdownInlineWithTokens(source, tokens, insideLink = false) {
   const hold = html => `\uE000${tokens.push(html) - 1}\uE001`;
-  let value = String(source ?? "");
-  value = value.replace(MARKDOWN_CODE_OR_ESCAPE, (_, code, char) => code !== undefined
-    ? hold(`<code>${esc(code)}${markdownCopyButton({ inline: true })}</code>`)
-    : `\uE002${char.charCodeAt(0)}\uE003`);
+  let value = tokenizeMarkdownInline(String(source ?? ""), hold);
   // 表格单元格写不了多行,GFM 惯例用 <br> 分行:只放行这一个标签(在代码段与反斜杠转义
   // 之后识别,`<br>` 与 \<br> 仍按字面输出),其余 HTML 照旧整体转义成文本。
   value = value.replace(/<br\s*\/?>/gi, () => hold("<br>"));
@@ -385,9 +527,86 @@ function markdownFenceClose(line, marker) {
   return new RegExp(`^\\s*${marker[0]}{${marker.length},}`).test(line);
 }
 
+function _hasUnescapedDoubleDollar(text) {
+  for (let i = 0; i < text.length - 1; i += 1) {
+    if (text[i] === "$" && text[i + 1] === "$" && _hasEvenBackslashesBefore(text, i)) return true;
+  }
+  return false;
+}
+
+function _hasUnescapedCloseBracketMath(text) {
+  for (let i = 0; i < text.length - 1; i += 1) {
+    if (text[i] === "\\" && text[i + 1] === "]" && _hasEvenBackslashesBefore(text, i)) return true;
+  }
+  return false;
+}
+
+/* 块级数学公式:支持 $$...$$(单行或多行)与独立行 \[...\]。必须找到对应闭界才成块,
+   避免流式输出尚未闭合或孤立 $$ 吞掉后文;行内链接里的 \[Bug\] 不在行首独立成行,不受影响。 */
+function markdownMathBlock(lines, index) {
+  const line = lines[index] || "";
+  const dollarOpen = line.match(/^\s*\$\$(.*)$/);
+  if (dollarOpen) {
+    const rest = dollarOpen[1];
+    const singleClose = rest.match(/^(.*?)\$\$\s*$/);
+    if (singleClose && _hasEvenBackslashesBefore(rest, singleClose[1].length)) {
+      const body = singleClose[1].trim();
+      if (body && !_hasUnescapedDoubleDollar(body)) {
+        return { html: markdownMathBlockHtml(body), next: index + 1 };
+      }
+      return null;
+    }
+    // 同行已出现未转义 $$ 但后面还有正文(如 "$$E=mc^2$$ 是质能方程"),按行内公式处理而非跨行吞并
+    if (_hasUnescapedDoubleDollar(rest)) return null;
+    const body = rest.trim() ? [rest] : [];
+    for (let end = index + 1; end < lines.length; end += 1) {
+      const candidate = lines[end];
+      const close = candidate.match(/^(.*?)\$\$\s*$/);
+      if (close && _hasEvenBackslashesBefore(candidate, close[1].length)) {
+        if (close[1].trim()) body.push(close[1]);
+        const source = body.join("\n").trim();
+        if (!source) return null;
+        return { html: markdownMathBlockHtml(source), next: end + 1 };
+      }
+      body.push(candidate);
+    }
+    return null;
+  }
+
+  const bracketOpen = line.match(/^\s*\\\[(.*)$/);
+  if (bracketOpen) {
+    const rest = bracketOpen[1];
+    const singleClose = rest.match(/^(.*)\\\]\s*$/);
+    if (singleClose && _hasEvenBackslashesBefore(rest, singleClose[1].length)) {
+      const body = singleClose[1].trim();
+      if (body && !_hasUnescapedCloseBracketMath(body)) {
+        return { html: markdownMathBlockHtml(body), next: index + 1 };
+      }
+      return null;
+    }
+    if (_hasUnescapedCloseBracketMath(rest)) return null;
+    const body = rest.trim() ? [rest] : [];
+    for (let end = index + 1; end < lines.length; end += 1) {
+      const candidate = lines[end];
+      const close = candidate.match(/^(.*)\\\]\s*$/);
+      if (close && _hasEvenBackslashesBefore(candidate, close[1].length)) {
+        if (close[1].trim()) body.push(close[1]);
+        const source = body.join("\n").trim();
+        if (!source) return null;
+        return { html: markdownMathBlockHtml(source), next: end + 1 };
+      }
+      body.push(candidate);
+    }
+    return null;
+  }
+
+  return null;
+}
+
 function markdownBlockStart(lines, index) {
   const line = lines[index] || "";
-  return Boolean(markdownFenceOpen(line)) || /^(#{1,6})\s+/.test(line)
+  return Boolean(markdownFenceOpen(line)) || Boolean(markdownMathBlock(lines, index))
+    || /^(#{1,6})\s+/.test(line)
     || /^\s*(?:[-*+] |\d+[.)] )/.test(line) || /^\s*>/.test(line)
     || /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)
     || (line.includes("|") && /^\s*\|?\s*:?-{3,}:?/.test(lines[index + 1] || ""));
@@ -482,6 +701,11 @@ function miniMarkdown(text) {
           `<pre class="markdown-diagram-source"><code class="language-mermaid">${source}</code></pre></div>`);
         continue;
       }
+      if (fence.language.toLowerCase() === "math") {
+        // 数学围栏输出待渲染容器并保留源码:math.js 按需加载 KaTeX 渲染,失败时回退源码。
+        output.push(markdownMathBlockHtml(body.join("\n")));
+        continue;
+      }
       // 代码块套一层容器:复制按钮定位在容器上,pre 横向滚动时按钮不跟着滚走
       // 引用块把「路径:行号」作为标题条显示,读者能知道这段代码出自哪里
       const { citation } = fence;
@@ -490,6 +714,13 @@ function miniMarkdown(text) {
       const language = fence.language ? ` class="language-${esc(fence.language)}"` : "";
       output.push(`<div class="markdown-code">${title}${markdownCopyButton()}` +
         `<pre><code${language}>${source}</code></pre></div>`);
+      continue;
+    }
+
+    const mathBlock = markdownMathBlock(lines, index);
+    if (mathBlock) {
+      output.push(mathBlock.html);
+      index = mathBlock.next;
       continue;
     }
 
@@ -602,7 +833,7 @@ function markdownPreviewHtml(markdown, { showFrontmatter = true, imageResolver =
 function markdownCopySource(button) {
   if (button.copySource !== undefined) return button.copySource;
   const code = button.parentElement?.matches("code") ? button.parentElement
-    : button.closest(".markdown-code, .markdown-diagram")?.querySelector("pre > code");
+    : button.closest(".markdown-code, .markdown-diagram, .markdown-math-block")?.querySelector("pre > code");
   if (!code) return "";
   const clone = code.cloneNode(true);
   clone.querySelectorAll(".markdown-copy").forEach(node => node.remove());

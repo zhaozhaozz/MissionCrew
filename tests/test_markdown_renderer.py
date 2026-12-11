@@ -739,3 +739,296 @@ assert.strictEqual(calls.length, 1);
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_markdown_inline_and_block_math_containers_keep_source():
+    r"""行内($...$、\(...\)、行内 $$...$$)与块级($$...$$、\[...\]、```math)数学公式均输出
+    .markdown-math 容器并保留源码,内部下划线/星号/反斜杠不被强调或转义破坏。"""
+    html = render_markdown(
+        "结论：当 $x_1 + x_2 = y_1 * y_2$ 且 \\(\\alpha < \\beta\\) 时，\n"
+        "公式 $$E = mc^2$$ 与 $\\$5 + \\$3 = \\$8$ 成立。\n"
+        "$$\n"
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n"
+        "$$\n\n"
+        "$$a^2 + b^2 = c^2$$\n\n"
+        "\\[\n"
+        "\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n"
+        "\\]\n\n"
+        "\\[ x + y = z \\]\n\n"
+        "```math\n"
+        "\\sum_{i=1}^n i = \\frac{n(n+1)}{2}\n"
+        "```\n\n"
+        "| 项 | 公式 |\n"
+        "|---|---|\n"
+        "| 均值 | $\\mu_1 + \\mu_2$ |\n",
+    )
+
+    assert (
+        '<span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">x_1 + x_2 = y_1 * y_2</code></span>'
+    ) in html
+    assert "<em>" not in html
+    assert (
+        '<span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">\\alpha &lt; \\beta</code></span>'
+    ) in html
+    assert (
+        '<span class="markdown-math markdown-math-display" data-math-display="block">'
+        '<code class="markdown-math-source">E = mc^2</code></span>'
+    ) in html
+    assert (
+        '<span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">\\$5 + \\$3 = \\$8</code></span>'
+    ) in html
+    assert (
+        '<div class="markdown-math markdown-math-block" data-math-display="block">'
+        '<button type="button" class="markdown-copy" title="复制源码"></button>'
+        '<pre class="markdown-math-source"><code class="language-math">'
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}</code></pre></div>"
+    ) in html
+    assert '<code class="language-math">a^2 + b^2 = c^2</code>' in html
+    assert '<code class="language-math">\\begin{pmatrix} 1 &amp; 2 \\\\ 3 &amp; 4 \\end{pmatrix}</code>' in html
+    assert '<code class="language-math">x + y = z</code>' in html
+    assert '<code class="language-math">\\sum_{i=1}^n i = \\frac{n(n+1)}{2}</code>' in html
+    assert (
+        '<td><span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">\\mu_1 + \\mu_2</code></span></td>'
+    ) in html
+    assert html.count('class="markdown-math markdown-math-block"') == 5
+
+
+def test_markdown_math_avoids_false_positives_on_currency_code_and_urls():
+    """金额、环境变量、转义 \\$、代码段及链接 URL 中的 $ / \\( 不误判为公式;同行混排时
+    后面的真实公式仍能正常识别,同行 $$...$$ 后接文字也不会跨行吞并后续块级公式。"""
+    html = render_markdown(
+        "价格 $10-$20，预算 $5 到 $10，环境变量 $HOME/$USER，转义 \\$x\\$，代码 `$a + b$`。\n\n"
+        "成本 $10，复杂度 $O(n)$；范围 $10-$20 ($x$)。\n\n"
+        "[链接](https://example.com/a/$x$) 与 https://example.com/b/$y$\n\n"
+        "$$E = mc^2$$ 是质能方程。\n\n"
+        "中间正文。\n\n"
+        "$$\n"
+        "a + b = c\n"
+        "$$\n\n"
+        "```sh\n"
+        "echo $$ $HOME\n"
+        "```\n",
+    )
+
+    assert "价格 $10-$20，预算 $5 到 $10，环境变量 $HOME/$USER，转义 $x$，" in html
+    assert f"<code>$a + b${INLINE_COPY}</code>" in html
+    assert (
+        '成本 $10，复杂度 <span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">O(n)</code></span>；范围 $10-$20 ('
+        '<span class="markdown-math markdown-math-inline" data-math-display="inline">'
+        '<code class="markdown-math-source">x</code></span>)。'
+    ) in html
+    assert '<a href="https://example.com/a/$x$" target="_blank"' in html
+    assert '<a href="https://example.com/b/$y$" target="_blank"' in html
+    assert (
+        '<p><span class="markdown-math markdown-math-display" data-math-display="block">'
+        '<code class="markdown-math-source">E = mc^2</code></span> 是质能方程。</p>'
+    ) in html
+    assert "<p>中间正文。</p>" in html
+    assert '<code class="language-math">a + b = c</code>' in html
+    assert '<code class="language-sh">echo $$ $HOME</code>' in html
+
+
+def test_math_renderer_and_vendored_katex_are_served():
+    """KaTeX 渲染库与字体随仓库落库、按需加载,页面不依赖外网 CDN。"""
+    client = TestClient(create_app())
+    html = client.get("/").text
+    math_js = client.get("/assets/js/math.js").text
+    css = client.get("/assets/css/app.css").text
+    katex_js = client.get("/assets/vendor/katex/katex.min.js")
+    katex_css = client.get("/assets/vendor/katex/katex.min.css")
+    katex_font = client.get("/assets/vendor/katex/fonts/KaTeX_Main-Regular.woff2")
+    assert "/assets/js/math.js" in html
+    assert 'const SCRIPT_URL = "/assets/vendor/katex/katex.min.js"' in math_js
+    assert 'const STYLE_URL = "/assets/vendor/katex/katex.min.css"' in math_js
+    assert "trust: false" in math_js
+    assert katex_js.status_code == 200 and "renderToString" in katex_js.text
+    assert katex_css.status_code == 200 and ".katex-display" in katex_css.text
+    assert katex_font.status_code == 200 and len(katex_font.content) > 1000
+    assert ".markdown-math-block" in css and ".markdown-math-rendered" in css
+
+
+def test_math_js_renders_with_vendored_katex_and_falls_back_on_error():
+    """math.js 使用本地 KaTeX 渲染块级/行内公式与中文标签,语法错误或禁用命令时安全回退源码。"""
+    if NODE is None:
+        pytest.skip("node is required to execute math.js and vendored KaTeX")
+    math_js = ROOT / "missioncrew" / "web" / "js" / "math.js"
+    katex_js = ROOT / "missioncrew" / "web" / "vendor" / "katex" / "katex.min.js"
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const katexSource = fs.readFileSync(process.argv[1], "utf8");
+const mathSource = fs.readFileSync(process.argv[2], "utf8");
+
+class FakeClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...names) { names.forEach(n => n && this.set.add(n)); this.sync(); }
+  remove(...names) { names.forEach(n => this.set.delete(n)); this.sync(); }
+  contains(name) { return this.set.has(name); }
+  sync() { this.el._attrs.set("class", [...this.set].join(" ")); }
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName.toUpperCase();
+    this._attrs = new Map();
+    this.classList = new FakeClassList(this);
+    this.children = [];
+    this.parentElement = null;
+    this.dataset = {};
+    this.hidden = false;
+    this._textContent = "";
+    this._innerHTML = "";
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) { if (cur === document.body || cur === document.head) return true; cur = cur.parentElement; }
+    return false;
+  }
+  get className() { return this._attrs.get("class") || ""; }
+  set className(val) {
+    this.classList.set = new Set(String(val || "").split(/\s+/).filter(Boolean));
+    this.classList.sync();
+  }
+  get textContent() {
+    if (this.children.length) return this.children.map(c => c.textContent).join("");
+    return this._textContent;
+  }
+  set textContent(val) { this.children = []; this._textContent = String(val ?? ""); }
+  get innerHTML() { return this._innerHTML; }
+  set innerHTML(val) { this._innerHTML = String(val ?? ""); }
+  setAttribute(name, value) {
+    const str = String(value);
+    this._attrs.set(name, str);
+    if (name === "class") this.classList.set = new Set(str.split(/\s+/).filter(Boolean));
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[key] = str;
+    }
+  }
+  getAttribute(name) { return this._attrs.has(name) ? this._attrs.get(name) : null; }
+  removeAttribute(name) { this._attrs.delete(name); }
+  appendChild(child) {
+    if (child.parentElement) child.remove();
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  prepend(child) {
+    if (child.parentElement) child.remove();
+    child.parentElement = this;
+    this.children.unshift(child);
+  }
+  remove() {
+    if (!this.parentElement) return;
+    const idx = this.parentElement.children.indexOf(this);
+    if (idx >= 0) this.parentElement.children.splice(idx, 1);
+    this.parentElement = null;
+  }
+  matches(sel) {
+    return sel.split(",").some(part => {
+      part = part.trim();
+      if (part.startsWith(".")) return this.classList.contains(part.slice(1));
+      const m = part.match(/^([a-z]+)\[([^=]+)="([^"]*)"\]$/i);
+      if (m) return this.tagName === m[1].toUpperCase() && this.getAttribute(m[2]) === m[3];
+      return this.tagName === part.toUpperCase();
+    });
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    if (sel.startsWith(":scope > ")) {
+      const rest = sel.slice(9).trim();
+      return this.children.filter(c => c.matches(rest));
+    }
+    const walk = node => {
+      for (const c of node.children) {
+        if (c.matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const document = {
+  compatMode: "CSS1Compat",
+  head: new FakeElement("head"),
+  body: new FakeElement("body"),
+  createElement: tag => new FakeElement(tag),
+  querySelectorAll: sel => document.body.querySelectorAll(sel),
+};
+
+function makeMathNode({ block, source }) {
+  const node = document.createElement(block ? "div" : "span");
+  node.className = block ? "markdown-math markdown-math-block" : "markdown-math markdown-math-inline";
+  node.setAttribute("data-math-display", block ? "block" : "inline");
+  const srcEl = document.createElement(block ? "pre" : "code");
+  srcEl.className = "markdown-math-source";
+  srcEl.textContent = source;
+  node.appendChild(srcEl);
+  document.body.appendChild(node);
+  return { node, srcEl };
+}
+
+const validBlock = makeMathNode({ block: true, source: "\\sum_{i=1}^{n} x_i^2" });
+const chineseInline = makeMathNode({ block: false, source: "总耗时 = t_1 + t_2" });
+const brokenBlock = makeMathNode({ block: true, source: "\\frac{1}{" });
+const brokenInline = makeMathNode({ block: false, source: "\\sqrt{" });
+const untrustedInline = makeMathNode({ block: false, source: "\\href{javascript:alert(1)}{click}" });
+
+const warnings = [];
+const context = {
+  Element: FakeElement,
+  document,
+  MutationObserver: class { observe() {} },
+  console: { warn: (...args) => warnings.push(args.join(" ")) },
+  setTimeout,
+  clearTimeout,
+};
+context.window = context;
+context.self = context;
+context.globalThis = context;
+vm.createContext(context);
+vm.runInContext(katexSource, context);
+vm.runInContext(mathSource, context);
+
+assert.strictEqual(validBlock.node.dataset.state, "done");
+assert.strictEqual(validBlock.srcEl.hidden, true);
+assert(validBlock.node.querySelector(":scope > .markdown-math-rendered").innerHTML.includes("katex-display"));
+
+assert.strictEqual(chineseInline.node.dataset.state, "done");
+assert.strictEqual(chineseInline.srcEl.hidden, true);
+assert(chineseInline.node.querySelector(":scope > .markdown-math-rendered").innerHTML.includes("katex"));
+assert.strictEqual(warnings.length, 0);
+
+assert.strictEqual(brokenBlock.node.dataset.state, "error");
+assert.strictEqual(brokenBlock.srcEl.hidden, false);
+assert(brokenBlock.node.querySelector(":scope > .markdown-math-error").textContent.includes("公式渲染失败"));
+
+assert.strictEqual(brokenInline.node.dataset.state, "error");
+assert.strictEqual(brokenInline.srcEl.hidden, false);
+assert.strictEqual(brokenInline.node.querySelector(":scope > .markdown-math-rendered"), null);
+assert(brokenInline.node.classList.contains("markdown-math-error-inline"));
+assert(brokenInline.node.getAttribute("title").includes("公式渲染失败"));
+
+// trust:false 阻止 \href{javascript:...} 生成可点击链接
+const untrustedHtml = untrustedInline.node.querySelector(":scope > .markdown-math-rendered")?.innerHTML || "";
+assert(!/<a\b/i.test(untrustedHtml));
+assert(!/href\s*=/i.test(untrustedHtml));
+
+// 样式表已按需注入到 head
+assert(document.head.querySelector('link[data-katex-style="1"]'));
+"""
+    result = subprocess.run(
+        [NODE, "-e", script, str(katex_js), str(math_js)],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr

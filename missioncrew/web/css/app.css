@@ -1912,7 +1912,8 @@
                                 margin: 5px 4px 0; box-shadow: none; }
   .markdown-code { position: relative; margin: .9em 0; }
   .markdown-code > pre { margin: 0; }
-  .markdown-code > .markdown-copy, .markdown-diagram > .markdown-copy { top: 7px; right: 7px; }
+  .markdown-code > .markdown-copy, .markdown-diagram > .markdown-copy,
+  .markdown-math-block > .markdown-copy { top: 7px; right: 7px; }
   /* 代码引用的「路径:行号」标题条接在 pre 上方,右侧留出复制按钮的位置 */
   .markdown-code-title { padding: 6px 40px 6px 15px; border: 1px solid var(--line); border-bottom: 0;
                          border-radius: 9px 9px 0 0; background: var(--bg-soft); color: var(--muted);
@@ -1943,6 +1944,24 @@
   .markdown-frontmatter-table th:first-child { width: 1%; white-space: nowrap; }
   .markdown-body .markdown-frontmatter-value { display: block; padding: 0; background: transparent;
                                                 white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Markdown 数学公式:容器先保留源码,math.js 按需加载 KaTeX 渲染,失败时回退源码并标注原因 */
+  .markdown-math-source[hidden] { display: none; }
+  .markdown-math-block { position: relative; margin: .9em 0; }
+  .markdown-math-block > pre { margin: 0; }
+  .markdown-math-block > .markdown-math-rendered {
+    overflow-x: auto; overflow-y: hidden; padding: 12px 38px 12px 16px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--bg-soft);
+    color: var(--text); text-align: center;
+  }
+  .markdown-math-block .katex-display,
+  .markdown-math-display .katex-display { margin: 0; }
+  .markdown-math-display { display: block; margin: .55em 0; overflow-x: auto;
+                           overflow-y: hidden; color: var(--text); }
+  .markdown-math .katex { overflow-wrap: normal; word-break: normal; color: var(--text); }
+  .markdown-math-inline .katex { font-size: 1.06em; }
+  .markdown-math-error { margin-bottom: 6px; color: var(--bad); font-size: 12.5px; }
+  .markdown-math-error-inline > .markdown-math-source { color: var(--bad);
+                                                        background: var(--bad-soft); }
   /* Markdown 图表:容器先显示源码,diagrams.js 渲染成功后换成 SVG,失败时源码上方标注原因 */
   .markdown-diagram { position: relative; margin: .9em 0; }
   .markdown-diagram > pre { margin: 0; }
