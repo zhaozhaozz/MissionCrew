@@ -1247,7 +1247,8 @@ function removePendingUpload(index) {
 function attachmentChipsHtml(items, removeFn) {
   return items.map((a, i) => `
     <span class="attachment-chip" title="${esc(a.path || a.display || a.name)}">
-      ${a.is_image && a.url ? `<img src="${esc(a.url)}" alt="">`
+      ${a.is_image && a.url ? `<img src="${esc(a.url)}" alt="${esc(a.display ?? uploadDisplayName(a.name))}"
+        title="点击预览" onclick="openImagePreview(this.src, this.alt)">`
                             : `<span class="attachment-kind">📄</span>`}
       <span class="attachment-name">${esc(a.display ?? uploadDisplayName(a.name))}</span>
       <button type="button" class="attachment-remove" title="移除附件"
@@ -1286,10 +1287,12 @@ function attachmentBlock(attachments) {
 }
 
 function openImagePreview(url, name = "") {
+  const dlg = document.getElementById("idlg");
   const img = document.getElementById("idlg-img");
+  if (!dlg || !img || !url) return;
   img.src = url;
   img.alt = name;
-  document.getElementById("idlg").showModal();
+  if (!dlg.open) dlg.showModal();
 }
 
 // 发送前校验未通过的提示贴在输入框上方,比右上角 toast 醒目;补选角色或换频道即清除

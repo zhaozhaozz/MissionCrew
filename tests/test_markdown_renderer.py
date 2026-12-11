@@ -633,3 +633,109 @@ vm.runInContext(source, context);
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_markdown_images_are_zoomable_while_linked_images_keep_navigation():
+    """聊天与 Markdown 正文中的独立图片点击后复用附件放大预览弹窗,包在链接里的图片保持跳转。"""
+    html = render_markdown(
+        "![架构图](https://example.com/arch.png)\n\n"
+        "![文档截图](/resources/webshop/documents/assets/shot.png)\n\n"
+        "[![构建状态](https://example.com/badge.svg)](https://example.com/ci) 与 "
+        "[**![嵌套徽章](https://example.com/b2.svg)**](https://example.com/ci2)\n",
+    )
+
+    assert (
+        '<img class="markdown-image" src="https://example.com/arch.png" '
+        'alt="架构图" loading="lazy" title="点击预览" onclick="openMarkdownImagePreview(this)">'
+    ) in html
+    assert (
+        '<img class="markdown-image" '
+        'src="/api/projects/webshop/documents/download/assets/shot.png?inline=1" '
+        'alt="文档截图" loading="lazy" title="点击预览" onclick="openMarkdownImagePreview(this)">'
+    ) in html
+    assert (
+        '<a href="https://example.com/ci" target="_blank" rel="noopener noreferrer">'
+        '<img class="markdown-image" src="https://example.com/badge.svg" '
+        'alt="构建状态" loading="lazy"></a>'
+    ) in html
+    assert (
+        '<a href="https://example.com/ci2" target="_blank" rel="noopener noreferrer">'
+        '<strong><img class="markdown-image" src="https://example.com/b2.svg" '
+        'alt="嵌套徽章" loading="lazy"></strong></a>'
+    ) in html
+
+    css = (ROOT / "missioncrew" / "web" / "css" / "app.css").read_text(encoding="utf-8")
+    sidebar = (ROOT / "missioncrew" / "web" / "js" / "sidebar.js").read_text(encoding="utf-8")
+    viewer = (ROOT / "missioncrew" / "web" / "js" / "viewer.js").read_text(encoding="utf-8")
+    assert ".markdown-body img.markdown-image { max-width: 100%; border-radius: 6px; cursor: zoom-in; }" in css
+    assert ".markdown-body a[href] img.markdown-image { cursor: pointer; }" in css
+    assert ".attachment-chip:not(.uploading) img { cursor: zoom-in; }" in css
+    assert ".doc-image img { max-width: 100%; max-height: 68vh; object-fit: contain; cursor: zoom-in; }" in css
+    assert 'onclick="openImagePreview(this.src, this.alt)"' in viewer
+    assert 'if (!dlg.open) dlg.showModal();' in sidebar
+
+
+def test_open_markdown_image_preview_respects_selection_and_links():
+    """openMarkdownImagePreview 正常点击时打开图片预览,划词未折叠或在链接内时跳过。"""
+    if NODE is None:
+        pytest.skip("node is required to execute the browser Markdown renderer")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+const calls = [];
+let selection = { isCollapsed: true };
+const context = {
+  location: { origin: "http://localhost" },
+  esc: value => String(value ?? ""),
+  getSelection: () => selection,
+  openImagePreview: (src, alt) => calls.push({ src, alt }),
+};
+context.globalThis = context;
+vm.createContext(context);
+vm.runInContext(source, context);
+
+const standalone = {
+  currentSrc: "https://example.com/pic.png",
+  alt: "示例图",
+  getAttribute: name => ({ src: "https://example.com/pic.png", alt: "示例图" }[name] ?? null),
+  closest: () => null,
+};
+context.openMarkdownImagePreview(standalone);
+assert.deepStrictEqual(calls, [{ src: "https://example.com/pic.png", alt: "示例图" }]);
+
+// 划词选区未折叠时不弹出预览
+selection = { isCollapsed: false };
+context.openMarkdownImagePreview(standalone);
+assert.strictEqual(calls.length, 1);
+
+// 链接内的图片不劫持为图片预览
+selection = { isCollapsed: true };
+const linked = {
+  currentSrc: "https://example.com/badge.svg",
+  alt: "徽章",
+  getAttribute: name => ({ src: "https://example.com/badge.svg", alt: "徽章" }[name] ?? null),
+  closest: sel => (sel === "a[href]" ? {} : null),
+};
+context.openMarkdownImagePreview(linked);
+assert.strictEqual(calls.length, 1);
+
+// 空 src 不触发预览
+const empty = {
+  currentSrc: "",
+  src: "",
+  alt: "",
+  getAttribute: () => "",
+  closest: () => null,
+};
+context.openMarkdownImagePreview(empty);
+assert.strictEqual(calls.length, 1);
+"""
+    result = subprocess.run(
+        [NODE, "-e", script, str(MARKDOWN_JS)],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr

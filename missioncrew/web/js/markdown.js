@@ -289,8 +289,12 @@ function markdownInlineWithTokens(source, tokens, insideLink = false) {
     (_, alt, target) => {
       const src = resolveMarkdownImageSource(markdownUnescape(target));
       if (!src) return alt;   // 无法安全解析：按普通文本处理（后续统一转义）
-      return hold(`<img class="markdown-image" src="${esc(src)}" ` +
-        `alt="${esc(markdownUnescape(alt))}" loading="lazy">`);
+      const attrs = `class="markdown-image" src="${esc(src)}" ` +
+        `alt="${esc(markdownUnescape(alt))}" loading="lazy"`;
+      // 独立图片点击放大预览(挂在 img 上兼顾 iOS Safari 点击触发);包在链接里的徽章/图片保持跳转
+      return hold(inLink => inLink
+        ? `<img ${attrs}>`
+        : `<img ${attrs} title="点击预览" onclick="openMarkdownImagePreview(this)">`);
     });
   if (!insideLink) {
     value = value.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g,
@@ -320,7 +324,10 @@ function markdownInlineWithTokens(source, tokens, insideLink = false) {
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
     .replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>")
     .replace(MARKDOWN_ESCAPED_CHAR, (_, code) => esc(String.fromCharCode(Number(code))));
-  return html.replace(/\uE000(\d+)\uE001/g, (_, index) => tokens[Number(index)]);
+  return html.replace(/\uE000(\d+)\uE001/g, (_, index) => {
+    const token = tokens[Number(index)];
+    return typeof token === "function" ? token(insideLink) : token;
+  });
 }
 
 function markdownTableCells(line) {
@@ -618,6 +625,16 @@ async function handleMarkdownCopyClick(button) {
     button.classList.remove("copied");
     button.title = restore;
   }, 1500));
+}
+
+function openMarkdownImagePreview(img) {
+  if (!img || img.closest?.("a[href]")) return;
+  const selection = globalThis.getSelection?.();
+  if (selection && !selection.isCollapsed) return;
+  if (typeof openImagePreview !== "function") return;
+  const src = img.currentSrc || img.getAttribute?.("src") || img.src;
+  if (!src) return;
+  openImagePreview(src, img.getAttribute?.("alt") || img.alt || "");
 }
 
 if (typeof document !== "undefined") {

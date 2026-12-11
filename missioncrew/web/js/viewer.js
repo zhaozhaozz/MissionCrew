@@ -282,7 +282,8 @@ function createTextViewer(config) {
     if (V.compareResult) return compareHtml();
     if (data.kind === "image")
       return `<div class="doc-image"><img src="${esc(config.downloadUrl(V.viewingRevision, true))}"
-        alt="${esc(config.title())}" loading="lazy"></div>`;
+        alt="${esc(config.title())}" loading="lazy" title="点击预览"
+        onclick="openImagePreview(this.src, this.alt)"></div>`;
     if (data.kind === "binary")
       return `<div class="empty">该文件不是 UTF-8 纯文本，不能在线编辑或比较版本；可以下载原文件。</div>`;
     if (data.kind === "markdown")
