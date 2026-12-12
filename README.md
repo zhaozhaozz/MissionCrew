@@ -14,11 +14,24 @@ MissionCrew 是一个本地多 Agent 协作平台。它把本机已安装的 Age
 
 **最省事的做法是让你的 Agent 来装**：在本仓库目录里打开常用的 Agent CLI（如 Claude Code、Codex），让它读这份 README，帮你安装依赖、用 pm2 部署成常驻服务，并顺带讲解各项配置和下面三个场景怎么用。想自己动手，按下面的步骤即可。
 
-环境要求：Python 3.10+、[uv](https://docs.astral.sh/uv/)、Node.js 18+（pm2 与 pi 需要 npm），以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）。
+环境要求：Python 3.10+、[uv](https://docs.astral.sh/uv/)，以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
+
+**直接用 `uv` 安装运行（无需克隆仓库）**：
+
+```bash
+# 临时试用（自动准备环境并打开浏览器）
+uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
+
+# 长期安装到本机 PATH（同时安装 mc 与 missioncrew 命令）
+uv tool install git+https://github.com/zhaozhaozz/MissionCrew
+mc start --open    # 后台启动并打开页面；后续用 mc status / mc logs / mc restart / mc stop 管理
+```
+
+**从源码仓库开发运行**：
 
 ```bash
 uv sync            # 创建 .venv 并安装依赖
-uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321
+uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321（加 --open 自动打开浏览器）
 ```
 
 打开 `http://127.0.0.1:8321`，进入「全局设置」，在运行时列表点击「重新检测」。平台扫描本机已安装的 Agent CLI 并注册，同时自动创建 `default` 项目，附带一套默认角色（`@lead` 主控、`@dev` 开发、`@reviewer` 评审等）和 `general` 频道。角色的 runtime/模型与人设可以在「项目设置」里调整。之后的所有操作都在 Web 里完成，下面三个场景由浅入深。
@@ -145,11 +158,23 @@ MissionCrew 为 Agent 提供一系列接口脚本，Agent 可以用执行命令�
 
 平台数据（SQLite、文档库、Agent 工作区、pm2 日志）默认放在用户主目录的 `~/.missioncrew/`，可用环境变量 `MISSIONCREW_HOME` 覆盖，pm2 部署配置跟随同一变量；业务代码仓内不会被写入任何平台文件。
 
-## 用 pm2 常驻运行
+## 后台常驻运行
 
-这一步同样可以交给你的 Agent：让它按本节的约定完成部署，并解释每一步在做什么。
+### 内置后台管理（推荐，无需克隆仓库或安装 pm2）
 
-日常使用建议交给 [pm2](https://pm2.keymetrics.io/) 托管。仓库提供统一入口 `scripts/serve.sh`（配置在 `ecosystem.config.cjs`，服务名 `missioncrew`，用 `.venv/bin/python -m missioncrew.cli serve` 启动），不要再用 `nohup`/`setsid` 手工拉起：
+通过 `uv tool install` 安装后，可以直接用 `mc` 管理本机后台服务（服务状态与日志均落在数据目录 `~/.missioncrew/`，不依赖源码目录）：
+
+```bash
+mc start --open                          # 后台启动并打开浏览器（局域网访问加 --host 0.0.0.0）
+mc status                                # 查看进程状态、健康检查与活动中的 Agent 数量
+mc logs -n 100                           # 查看最近 100 行日志（加 -f 实时跟踪）
+mc restart                               # 重启（保留上次监听参数并继承当前终端最新 PATH）
+mc stop                                  # 优雅停止（存在活动 Agent 时默认拒绝，加 -f 强制停止）
+```
+
+### 用 pm2 常驻运行（源码仓库部署）
+
+在源码仓库中也可以交给 [pm2](https://pm2.keymetrics.io/) 托管（支持崩溃自动拉起）。仓库提供统一入口 `scripts/serve.sh`（配置在 `ecosystem.config.cjs`，服务名 `missioncrew`，用 `.venv/bin/python -m missioncrew.cli serve` 启动），不要再用 `nohup`/`setsid` 手工拉起：
 
 ```bash
 npm install -g pm2          # 一次性安装 pm2

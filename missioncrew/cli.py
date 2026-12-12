@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import os
 import time
+import webbrowser
 from pathlib import Path
 from typing import Optional
 
 import typer
 import yaml
 
+from . import service as service_mod
 from .runtime import runtime_manager
 from .core import seed as seed_mod
 from .collab.channels import channel_short_id
@@ -39,9 +41,9 @@ app.add_typer(role_app, name="role")
 
 # 平台没有身份验证,默认只监听本机;局域网访问需显式 --host 0.0.0.0 或
 # 环境变量 MISSIONCREW_HOST(便于 pm2 等托管方式不改命令行)。
-DEFAULT_SERVE_HOST = "127.0.0.1"
-DEFAULT_SERVE_PORT = 8321
-DEFAULT_WEBHOOK_PORT = 8322
+DEFAULT_SERVE_HOST = service_mod.DEFAULT_SERVE_HOST
+DEFAULT_SERVE_PORT = service_mod.DEFAULT_SERVE_PORT
+DEFAULT_WEBHOOK_PORT = service_mod.DEFAULT_WEBHOOK_PORT
 
 
 def _store() -> Store:
@@ -105,10 +107,13 @@ def demo(run: bool = typer.Option(True, help="是否顺带演示 Channel 派发"
 
 
 @app.command()
-def serve(host: Optional[str] = None, port: int = DEFAULT_SERVE_PORT,
+def serve(host: Optional[str] = None,
+          port: Optional[int] = None,
           chat_workers: Optional[int] = None,
           webhook_host: Optional[str] = None,
-          webhook_port: Optional[int] = None):
+          webhook_port: Optional[int] = None,
+          open_browser: bool = typer.Option(
+              False, "--open", help="服务就绪后自动在默认浏览器打开页面")):
     """启动 Web 服务(REST API + 看板)与专用 webhook 端口。
 
     平台不提供身份验证,默认只监听本机 127.0.0.1;需要局域网访问时显式传
@@ -120,26 +125,176 @@ def serve(host: Optional[str] = None, port: int = DEFAULT_SERVE_PORT,
     可单独指定)。对外暴露时只转发这个端口,不要暴露主服务端口。
     """
     import uvicorn
-    host = host or os.environ.get("MISSIONCREW_HOST") or DEFAULT_SERVE_HOST
-    webhook_host = (webhook_host or os.environ.get("MISSIONCREW_WEBHOOK_HOST")
-                    or host)
-    if webhook_port is None:
-        raw_port = os.environ.get("MISSIONCREW_WEBHOOK_PORT", "").strip()
-        webhook_port = int(raw_port) if raw_port else DEFAULT_WEBHOOK_PORT
-    if webhook_port and webhook_port == port:
-        raise typer.BadParameter("webhook 端口不能与主服务端口相同")
+    try:
+        opts = service_mod.resolve_serve_options(
+            host=host, port=port, chat_workers=chat_workers,
+            webhook_host=webhook_host, webhook_port=webhook_port,
+        )
+    except service_mod.ServiceError as exc:
+        raise typer.BadParameter(str(exc))
     from .api import create_app
     # Runtime 总是经本机回环访问 Agent Tool API；监听地址可继续面向所有网卡。
     os.environ["MISSIONCREW_AGENT_TOOL_URL"] = (
-        f"http://127.0.0.1:{port}/api/agent/v1")
-    if chat_workers is not None:
-        os.environ["MISSIONCREW_CHAT_MAX_WORKERS"] = str(chat_workers)
-    typer.echo(f"MissionCrew 看板: http://{host}:{port}")
-    if webhook_port:
-        typer.echo(f"Webhook 入口: http://{webhook_host}:{webhook_port}"
+        f"http://127.0.0.1:{opts['port']}/api/agent/v1")
+    if opts["chat_workers"] is not None:
+        os.environ["MISSIONCREW_CHAT_MAX_WORKERS"] = str(opts["chat_workers"])
+    typer.echo(f"MissionCrew 看板: http://{opts['host']}:{opts['port']}")
+    if opts["webhook_port"]:
+        typer.echo(f"Webhook 入口: http://{opts['webhook_host']}:{opts['webhook_port']}"
                    "/hooks/<来源路径>")
-    uvicorn.run(create_app(webhook_host=webhook_host, webhook_port=webhook_port),
-                host=host, port=port, log_level="warning")
+    if open_browser:
+        service_mod.open_browser_when_ready(opts["host"], opts["port"])
+    uvicorn.run(
+        create_app(webhook_host=opts["webhook_host"],
+                   webhook_port=opts["webhook_port"]),
+        host=opts["host"], port=opts["port"], log_level="warning",
+    )
+
+
+def _echo_service_endpoints(state: dict) -> None:
+    typer.echo(f"  看板: http://{state['host']}:{state['port']}")
+    if state.get("webhook_port"):
+        typer.echo(f"  Webhook: http://{state['webhook_host']}:{state['webhook_port']}"
+                   "/hooks/<来源路径>")
+    typer.echo(f"  数据目录: {mc_home()}")
+    typer.echo(f"  日志: {service_mod.log_path()}")
+
+
+@app.command()
+def start(host: Optional[str] = None,
+          port: Optional[int] = None,
+          chat_workers: Optional[int] = None,
+          webhook_host: Optional[str] = None,
+          webhook_port: Optional[int] = None,
+          open_browser: bool = typer.Option(
+              False, "--open", help="就绪后自动在默认浏览器打开页面"),
+          timeout: float = typer.Option(
+              20.0, help="等待服务通过健康检查的秒数")):
+    """在后台常驻启动 MissionCrew（脱离源码仓库目录也可用，无需 pm2）。"""
+    try:
+        state, already = service_mod.start_service(
+            host=host, port=port, chat_workers=chat_workers,
+            webhook_host=webhook_host, webhook_port=webhook_port,
+            ready_timeout=timeout,
+        )
+    except service_mod.ServiceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    if already:
+        typer.echo(f"MissionCrew 已在后台运行 (pid={state['pid']})；"
+                   "如需应用新参数或环境变量请执行 mc restart")
+    else:
+        typer.echo(f"MissionCrew 已后台启动 (pid={state['pid']})")
+    _echo_service_endpoints(state)
+    if open_browser:
+        webbrowser.open(service_mod.browser_url(state["host"], state["port"]))
+
+
+@app.command()
+def stop(force: bool = typer.Option(
+             False, "-f", "--force",
+             help="忽略活动中的 Agent/后台任务并强制终止"),
+         timeout: float = typer.Option(
+             30.0, help="等待优雅退出的秒数")):
+    """停止由 mc start 启动的后台服务（有活动 Agent 时默认拒绝）。"""
+    try:
+        stopped = service_mod.stop_service(force=force, timeout=timeout)
+    except service_mod.ServiceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    if stopped is None:
+        info = service_mod.service_status()
+        if info["running"]:
+            st = info["state"]
+            typer.echo(
+                f"未找到 mc start 托管的后台实例；但检测到 "
+                f"http://{st['host']}:{st['port']} 正在运行（可能是 pm2 或前台 mc serve），"
+                "请用对应方式停止",
+                err=True,
+            )
+            raise typer.Exit(1)
+        typer.echo("MissionCrew 未在运行")
+        return
+    typer.echo(f"MissionCrew 已停止 (pid={stopped['pid']})")
+
+
+@app.command()
+def restart(host: Optional[str] = None,
+            port: Optional[int] = None,
+            chat_workers: Optional[int] = None,
+            webhook_host: Optional[str] = None,
+            webhook_port: Optional[int] = None,
+            open_browser: bool = typer.Option(
+                False, "--open", help="重启就绪后自动在默认浏览器打开页面"),
+            force: bool = typer.Option(
+                False, "-f", "--force",
+                help="忽略活动中的 Agent/后台任务并强制重启"),
+            timeout: float = typer.Option(
+                30.0, help="等待旧进程优雅退出的秒数")):
+    """重启后台服务，保留上次监听参数并继承当前终端环境变量（如更新后的 PATH）。"""
+    previous = service_mod.live_state()
+    try:
+        if previous is not None:
+            service_mod.stop_service(force=force, timeout=timeout)
+        state, _ = service_mod.start_service(
+            host=host, port=port, chat_workers=chat_workers,
+            webhook_host=webhook_host, webhook_port=webhook_port,
+            previous=previous,
+        )
+    except service_mod.ServiceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    typer.echo(f"MissionCrew 已重启 (pid={state['pid']})")
+    _echo_service_endpoints(state)
+    if open_browser:
+        webbrowser.open(service_mod.browser_url(state["host"], state["port"]))
+
+
+@app.command()
+def status(port: Optional[int] = typer.Option(
+               None, help="未托管时探测的端口（默认 8321）")):
+    """查看 MissionCrew 服务运行状态与活动任务概览。"""
+    try:
+        info = service_mod.service_status(probe_port=port)
+    except service_mod.ServiceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    if not info["running"]:
+        typer.echo(f"MissionCrew 未运行 (数据目录: {info['home']})")
+        raise typer.Exit(1)
+    st = info["state"]
+    active = info["active"]
+    if info["managed"]:
+        health = "健康" if info["healthy"] else "无响应"
+        typer.echo(f"MissionCrew 运行中 (pid={st['pid']}，状态: {health})")
+        _echo_service_endpoints(st)
+    else:
+        typer.echo("MissionCrew 运行中（非 mc start 托管，可能是 pm2 或前台 mc serve）")
+        typer.echo(f"  看板: http://{st['host']}:{st['port']}")
+        typer.echo(f"  数据目录: {info['home']}")
+    typer.echo(
+        f"  活动任务: 对话运行 {active['chat_runs']} · "
+        f"Runtime 运行中 {active['runtime_running']} · "
+        f"后台命令 {active['background_tasks']}"
+    )
+    if not info["healthy"]:
+        raise typer.Exit(1)
+
+
+@app.command()
+def logs(lines: int = typer.Option(50, "-n", "--lines", help="显示末尾行数"),
+         follow: bool = typer.Option(False, "-f", "--follow", help="持续跟踪新增日志")):
+    """查看服务日志文件（默认 ~/.missioncrew/server.log）。"""
+    try:
+        if follow:
+            service_mod.follow_log(lines=lines)
+        else:
+            output = service_mod.read_log_tail(lines=lines)
+            if output:
+                typer.echo(output, nl=False)
+    except service_mod.ServiceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
 
 
 @app.command()

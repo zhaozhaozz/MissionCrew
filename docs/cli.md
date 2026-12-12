@@ -1,6 +1,6 @@
 # 命令行工具 `mc`
 
-MissionCrew 的日常操作在 Web 页面完成，频道、Task、文档、准则等资源通常直接交给主控在对话中创建和维护；`mc` 是同一套业务逻辑的终端形态，与 API 走同一套校验口径，适合脚本化、无头环境和排查问题。安装依赖后用 `uv run mc <子命令>` 调用，或激活 `.venv` 后直接执行 `mc`。
+MissionCrew 的日常操作在 Web 页面完成，频道、Task、文档、准则等资源通常直接交给主控在对话中创建和维护；`mc`（与 `missioncrew` 等价）是同一套业务逻辑的终端形态，与 API 走同一套校验口径，适合脚本化、无头环境和排查问题。通过 `uv tool install` 安装后可直接执行 `mc` 或 `missioncrew`，在源码目录则用 `uv run mc <子命令>` 调用。
 
 所有子命令读写同一个数据目录：默认为用户主目录下的 `~/.missioncrew/`，可用环境变量 `MISSIONCREW_HOME` 覆盖。数据目录不存在时会静默新建；若服务实例通过 `MISSIONCREW_HOME` 用了别的目录，执行 CLI 前要设置同一个值，否则操作的是一份空数据库。`mc --help` 与各子命令的 `--help` 列出完整参数，本文按用途归纳。
 
@@ -8,7 +8,12 @@ MissionCrew 的日常操作在 Web 页面完成，频道、Task、文档、准�
 
 | 命令 | 说明 |
 |---|---|
-| `mc serve [--host H] [--port P] [--chat-workers N] [--webhook-host H] [--webhook-port P]` | 启动 Web 服务（REST API + 页面），默认只监听本机 `127.0.0.1:8321`；`--host 0.0.0.0` 或环境变量 `MISSIONCREW_HOST` 可开放局域网访问（平台无身份验证，只在可信网络中使用）。`--chat-workers` 设定全局同时执行的轮数上限（默认 16，亦可用环境变量 `MISSIONCREW_CHAT_MAX_WORKERS`）：只有正在执行的一轮占用，排队的不占；同频道同角色仍按会话串行，单个角色的跨频道上限在角色的「并发上限」里设，见 [resources.md](resources.md)。同时另起一个只接收自动化脚本 webhook 投递的端口（默认 `8322`，`--webhook-port` 或 `MISSIONCREW_WEBHOOK_PORT` 修改，`0` 关闭；地址默认同 `--host`，`--webhook-host` 或 `MISSIONCREW_WEBHOOK_HOST` 单独指定），见 [automation.md](automation.md)。常驻运行请交给 pm2，见 README「用 pm2 常驻运行」。 |
+| `mc serve [--host H] [--port P] [--chat-workers N] [--webhook-host H] [--webhook-port P] [--open]` | 前台启动 Web 服务（REST API + 页面），默认只监听本机 `127.0.0.1:8321`（端口也可用 `MISSIONCREW_PORT` 覆盖）；加 `--open` 在就绪后自动打开浏览器。`--host 0.0.0.0` 或环境变量 `MISSIONCREW_HOST` 可开放局域网访问（平台无身份验证，只在可信网络中使用）。`--chat-workers` 设定全局同时执行的轮数上限（默认 16，亦可用环境变量 `MISSIONCREW_CHAT_MAX_WORKERS`）：只有正在执行的一轮占用，排队的不占；同频道同角色仍按会话串行，单个角色的跨频道上限在角色的「并发上限」里设，见 [resources.md](resources.md)。同时另起一个只接收自动化脚本 webhook 投递的端口（默认 `8322`，`--webhook-port` 或 `MISSIONCREW_WEBHOOK_PORT` 修改，`0` 关闭；地址默认同 `--host`，`--webhook-host` 或 `MISSIONCREW_WEBHOOK_HOST` 单独指定），见 [automation.md](automation.md)。 |
+| `mc start [--host H] [--port P] [--chat-workers N] [--webhook-host H] [--webhook-port P] [--open]` | 脱离当前终端在后台常驻启动服务（不依赖源码仓库或 pm2），并等待 `/api/overview` 通过健康检查；进程状态记在数据目录的 `server.json`，日志写入 `server.log`。 |
+| `mc stop [-f/--force] [--timeout S]` | 优雅停止由 `mc start` 托管的后台服务（默认最多等待 30 秒）。检测到数据库仍有未结束运行、活跃 Runtime 实例或后台命令任务时默认拒绝停止，避免中断执行；需要强制终止时传 `-f`。 |
+| `mc restart [--host H] [--port P] ... [--open] [-f/--force]` | 先按与 `mc stop` 相同的安全门控停止旧进程，再用上次保存的监听参数（命令行参数与环境变量优先）和当前终端的最新环境（如新安装的 CLI 所在 `PATH`）重新拉起。 |
+| `mc status [--port P]` | 查看后台服务 PID、`/api/overview` 健康状态、活动任务数、数据目录与日志路径；若服务由 pm2 或前台 `mc serve` 启动，也会一并探测并提示。 |
+| `mc logs [-n/--lines N] [-f/--follow]` | 输出数据目录 `server.log` 的最近 N 行（默认 50），加 `-f` 持续跟踪新日志。 |
 | `mc audit [TASK_ID] [--limit N]` | 查看审计日志，平台每个决策都可追溯。可按 Task 过滤，默认最近 50 条。 |
 | `mc demo [--no-run]` | 向当前数据目录写入 mock 后端与示例项目 `webshop`，并演示一次 Task 经频道交给主控的流程。只用于开发调试：它会把演示数据写进真实数据目录，建议配合 `MISSIONCREW_HOME` 指向临时目录。 |
 

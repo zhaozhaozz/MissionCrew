@@ -14,11 +14,24 @@ The point is to combine several local Agent CLIs so you can play to the strength
 
 **The easiest way is to let your agent install it**: open your usual Agent CLI (such as Claude Code or Codex) in this repository, ask it to read this README, install the dependencies, deploy the service under pm2, and walk you through the configuration and the three scenarios below. To do it yourself, follow the steps below.
 
-Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), Node.js 18+ (npm is needed for pm2 and pi), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`).
+Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
+
+**Run directly with `uv` (no git clone required)**:
+
+```bash
+# Try it without installing (prepares an isolated environment and opens the browser)
+uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
+
+# Install globally on PATH (provides both `mc` and `missioncrew`)
+uv tool install git+https://github.com/zhaozhaozz/MissionCrew
+mc start --open    # start in background and open the UI; manage with mc status / logs / restart / stop
+```
+
+**Run from a source checkout**:
 
 ```bash
 uv sync            # create .venv and install dependencies
-uv run mc serve    # start the web service on 127.0.0.1:8321
+uv run mc serve    # start the web service on 127.0.0.1:8321 (add --open to launch the browser)
 ```
 
 Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** in the runtime list. The platform scans the installed Agent CLIs, registers them, and creates a `default` project with a set of default roles (`@lead` orchestrator, `@dev`, `@reviewer`, …) and a `general` channel. Each role's runtime/model and persona can be adjusted in **Project settings**. Everything else happens in the browser; the three scenarios below go from simple to fully automated. (The screenshots show the Chinese UI.)
@@ -145,11 +158,23 @@ Detailed docs are indexed in [docs/en/README.md](docs/en/README.md) (Chinese ver
 
 Platform data (SQLite, document libraries, agent workspaces, logs) lives in `.missioncrew/` under the current directory; override it with `MISSIONCREW_HOME`. Nothing is ever written into your code repositories.
 
-## Running under pm2
+## Running in the background
 
-This step can be handed to your agent as well: ask it to deploy following the conventions in this section and explain what each step does.
+### Built-in background management (recommended; no repo checkout or pm2 needed)
 
-For day-to-day use let [pm2](https://pm2.keymetrics.io/) manage the service. The repository ships a single entry point, `scripts/serve.sh` (configured in `ecosystem.config.cjs`, process name `missioncrew`, started as `.venv/bin/python -m missioncrew.cli serve`). Do not start the service by hand with `nohup`/`setsid`:
+When installed with `uv tool install`, `mc` can manage the local background service directly (state and logs live in `~/.missioncrew/`, independent of any source checkout):
+
+```bash
+mc start --open                          # start in background and open the UI (add --host 0.0.0.0 for LAN)
+mc status                                # check PID, /api/overview health, and active agent runs
+mc logs -n 100                           # show the last 100 log lines (add -f to follow)
+mc restart                               # restart, keeping previous options and picking up updated PATH
+mc stop                                  # graceful stop (refuses while agents are active unless -f is passed)
+```
+
+### Running under pm2 (from a source checkout)
+
+In a source checkout you can also let [pm2](https://pm2.keymetrics.io/) manage the service (with crash autorestart). The repository ships a single entry point, `scripts/serve.sh` (configured in `ecosystem.config.cjs`, process name `missioncrew`, started as `.venv/bin/python -m missioncrew.cli serve`). Do not start the service by hand with `nohup`/`setsid`:
 
 ```bash
 npm install -g pm2          # once

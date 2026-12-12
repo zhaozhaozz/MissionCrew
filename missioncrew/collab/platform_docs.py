@@ -6,8 +6,9 @@
 工作区以 `platform-docs/` 链接过去。
 
 用副本而不是直接链接源码目录:工作区内的目录对 Runtime 是可写授权,副本即使被
-改动也会在下一次装配时恢复,源码仓不会被 Agent 写入。从不含 `docs/` 的安装方式
-运行时副本为空目录。
+改动也会在下一次装配时恢复,源码仓不会被 Agent 写入。wheel 安装(`uvx` /
+`uv tool install`)时仓库外没有 `docs/en/`,自动回退到随包打入的
+`missioncrew/_platform_docs`。
 """
 from __future__ import annotations
 
@@ -19,8 +20,17 @@ from pathlib import Path
 from ..core.config import mc_home
 
 SOURCE_DIR = Path(__file__).resolve().parents[2] / "docs" / "en"
+PACKAGED_DIR = Path(__file__).resolve().parents[1] / "_platform_docs"
 INDEX_NAME = "README.md"
 _SYNC_LOCK = threading.Lock()
+
+
+def _resolve_source_dir() -> Path | None:
+    """源码目录优先(本地开发直接跟进仓库改动),wheel 安装回退到包内副本。"""
+    for candidate in (SOURCE_DIR, PACKAGED_DIR):
+        if candidate.is_dir():
+            return candidate
+    return None
 
 
 def platform_docs_dir() -> Path:
@@ -42,10 +52,11 @@ def _write_bytes(path: Path, content: bytes) -> None:
 
 
 def sync_platform_docs() -> Path:
-    """让共享副本与 `docs/en/*.md` 一致:内容不同才重写,多出的条目删除。"""
+    """让共享副本与英文平台文档一致:内容不同才重写,多出的条目删除。"""
     target = platform_docs_dir()
-    sources = ({path.name: path for path in SOURCE_DIR.glob("*.md") if path.is_file()}
-               if SOURCE_DIR.is_dir() else {})
+    source_dir = _resolve_source_dir()
+    sources = ({path.name: path for path in source_dir.glob("*.md") if path.is_file()}
+               if source_dir is not None else {})
     # 多个角色并发装配共用这一个目录,串行化以免清理时删掉别人的临时文件
     with _SYNC_LOCK:
         target.mkdir(parents=True, exist_ok=True)

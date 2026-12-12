@@ -37,6 +37,7 @@ Issues = "https://github.com/zhaozhaozz/MissionCrew/issues"
 
 [project.scripts]
 mc = "missioncrew.cli:app"
+missioncrew = "missioncrew.cli:app"
 missioncrew-tool = "missioncrew.agent_tool:main"
 
 [build-system]
@@ -45,6 +46,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["missioncrew"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"docs/en" = "missioncrew/_platform_docs"
 
 [dependency-groups]
 dev = [
