@@ -219,9 +219,9 @@ def run_claude() -> None:
     mark_launch("claude")
     args = sys.argv[1:]
     if "/usage" in args:
-        # token 认证(实测 2.1.316):/usage 只报本次会话花费,不含账户限额
+        # token 认证(实测 2.1.346):/usage 只报本次会话花费,不含账户限额
         send({"type": "result", "subtype": "success", "local_command": "usage",
-              "result": "Total cost:            $0.0000\n"
+              "result": "Estimated cost:        $0.0000\n"
                         "Usage:                 0 input, 0 output"})
         return
     session_id = "claude-session-1"

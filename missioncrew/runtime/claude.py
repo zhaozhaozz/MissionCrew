@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from ..core import config as core_config
 from ..core.models import Backend, ExecutionConfig, RunResult
 from . import adapters
 from .base import (RuntimeCapabilities, RuntimeExecutionInfo, RuntimeInstance,
@@ -21,6 +23,10 @@ from .native import (OutputAssembler, RuntimeProtocolError, build_plan, build_us
 from .usage import parse_claude_rate_limit, probe_claude_usage
 
 LOGGER = logging.getLogger(__name__)
+
+# 限额采样落盘节流:窗口取值变了立即写;取值不变时最多每分钟刷新一次采样时刻。
+# 事件随每次 API 响应到达,写盘发生在管道读线程上,不能每条都写。
+_RATE_LIMIT_PERSIST_INTERVAL = 60
 
 # 后台任务结束后 Claude CLI 会自发开启新 turn(无用户输入)汇报结果。
 # 平台层(ChatEngine)注册两段回调:turn 开始时同步调用 begin,平台立刻
@@ -1270,8 +1276,15 @@ class ClaudeRuntimeProvider(RuntimeProvider):
         self.command = command
         self._sessions: dict[str, _ClaudeSession] = {}
         self._guard = threading.Lock()
-        # backend_id -> (采样时刻, 最近一次 rate_limit_event 的 rate_limit_info)
+        # backend_id -> (采样时刻, 最近一次 rate_limit_event 的限额窗口)。同时落盘到
+        # 数据目录:平台每次提交后都会重启,只放内存时重启到下一次 Claude 运行前
+        # 一直没有限额数据。文件在首次用到时才读,测试与搬迁后的数据目录都按当时路径。
         self._rate_limits: dict[str, tuple[float, dict]] = {}
+        self._rate_limits_loaded = False
+        # backend_id -> (上次落盘时刻, 当时的窗口取值),用于节流
+        self._rate_limits_written: dict[str, tuple[float, str]] = {}
+        # 串行化写盘,保证最后写下的是内存里最新的采样
+        self._rate_limit_io = threading.Lock()
 
     def _command(self, backend: Backend) -> list[str]:
         return list(self.command or [backend.binary_path or "claude"])
@@ -1341,8 +1354,61 @@ class ClaudeRuntimeProvider(RuntimeProvider):
         return self.fallback.list_models(backend, timeout)
 
     def _record_rate_limit(self, backend_id: str, info: dict) -> None:
+        windows = info.get("unifiedWindows")
+        if not isinstance(windows, dict):
+            return  # 不带窗口的事件没有可用数据,保留上一次采样
+        observed_at = time.time()
+        fingerprint = json.dumps(windows, sort_keys=True)
         with self._guard:
-            self._rate_limits[backend_id] = (time.time(), info)
+            # 先读入已落盘的采样,整份重写时才不会丢掉其他 Backend 的记录
+            self._load_rate_limits_locked()
+            self._rate_limits[backend_id] = (observed_at, {"unifiedWindows": windows})
+            written_at, written = self._rate_limits_written.get(backend_id, (0.0, ""))
+            if (fingerprint == written
+                    and observed_at - written_at < _RATE_LIMIT_PERSIST_INTERVAL):
+                return
+            self._rate_limits_written[backend_id] = (observed_at, fingerprint)
+        self._persist_rate_limits()
+
+    def _load_rate_limits_locked(self) -> None:
+        if self._rate_limits_loaded:
+            return
+        self._rate_limits_loaded = True
+        try:
+            payload = json.loads(
+                core_config.claude_rate_limits_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        for backend_id, item in payload.items():
+            if backend_id in self._rate_limits or not isinstance(item, dict):
+                continue
+            info, observed_at = item.get("rate_limit_info"), item.get("observed_at")
+            if isinstance(info, dict) and isinstance(observed_at, (int, float)):
+                self._rate_limits[backend_id] = (float(observed_at), info)
+
+    def _persist_rate_limits(self) -> None:
+        path = core_config.claude_rate_limits_path()
+        with self._rate_limit_io:
+            with self._guard:
+                payload = {backend_id: {"observed_at": observed_at, "rate_limit_info": info}
+                           for backend_id, (observed_at, info) in self._rate_limits.items()}
+            # 临时文件 + rename 原子替换,读方不会看到写了一半的 JSON
+            tmp = ""
+            try:
+                fd, tmp = tempfile.mkstemp(
+                    dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp, path)
+            except OSError as exc:
+                LOGGER.warning("Claude 限额采样落盘失败: %s", exc)
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
 
     def account_usage(self, backend: Backend,
                       timeout: int = 15) -> RuntimeUsageSnapshot:
@@ -1352,6 +1418,7 @@ class ClaudeRuntimeProvider(RuntimeProvider):
         # token 认证(CLAUDE_CODE_OAUTH_TOKEN)下 /usage 只报本次会话花费、不含账户
         # 限额;退回角色运行时从 stream-json 记下的最近一次 rate_limit_event。
         with self._guard:
+            self._load_rate_limits_locked()
             observed = self._rate_limits.get(backend.id)
         if observed:
             sampled = parse_claude_rate_limit(backend, observed[1], observed[0])

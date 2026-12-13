@@ -2,6 +2,7 @@
 
 MC_HOME 布局:
   db.sqlite3        平台数据库
+  claude-rate-limits.json  各 Claude Backend 最近一次 rate_limit_event 限额采样
   workspaces/<task> 旧阶段式 Task 的历史工作区（仅迁移兼容）
   agent-workspaces/<project>/channels/<channel>/<role>/.missioncrew
                     聊天角色隔离的 Agent harness 工作区
@@ -40,6 +41,11 @@ def mc_home() -> Path:
 
 def db_path() -> Path:
     return mc_home() / "db.sqlite3"
+
+
+def claude_rate_limits_path() -> Path:
+    """Claude 订阅限额采样(token 认证下 /usage 无窗口时的数据来源),跨重启保留。"""
+    return mc_home() / "claude-rate-limits.json"
 
 
 def workspaces_dir() -> Path:

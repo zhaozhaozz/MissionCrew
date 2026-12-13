@@ -208,9 +208,9 @@ def parse_claude_usage(
             r"\b(login|authenticate|sign in)\b", text, re.IGNORECASE) else "unavailable"
         if status == "auth_required":
             message = "Claude Code 尚未登录"
-        elif re.search(r"^\s*Total cost:", text, re.MULTILINE):
+        elif re.search(r"^\s*(?:Total|Estimated) cost:", text, re.MULTILINE):
             # token 认证(CLAUDE_CODE_OAUTH_TOKEN)缺少账户资料权限,/usage 退化成
-            # 本次会话的花费统计
+            # 本次会话的花费统计;首行实测 2.1.316 为 Total cost、2.1.346 为 Estimated cost
             message = "当前认证方式下 /usage 不含账户限额，Claude 角色运行后从运行事件读取"
         else:
             message = "Claude Code 未返回可识别的 /usage 限额"

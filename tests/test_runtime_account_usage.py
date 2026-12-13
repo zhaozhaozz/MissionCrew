@@ -37,6 +37,17 @@ Current week (Fable): 78% used · resets Aug 3, 11am (UTC)""",
         2026, 8, 3, 11, tzinfo=timezone.utc).timestamp()
 
 
+def test_claude_usage_parser_explains_cost_only_output_under_token_auth():
+    # 首行文案随 CLI 版本变化:实测 2.1.316 为 Total cost、2.1.346 为 Estimated cost
+    for first_line in ("Total cost:            $0.0000",
+                       "Estimated cost:        $0.0000"):
+        snapshot = parse_claude_usage(
+            _backend("claude_code"),
+            f"{first_line}\nUsage:                 0 input, 0 output")
+        assert snapshot.status == "unavailable" and not snapshot.windows
+        assert "不含账户限额" in snapshot.message
+
+
 def test_claude_rate_limit_event_drops_windows_reset_after_sampling():
     info = {"unifiedWindows": {
         "five_hour": {"utilization": 1.08, "resetsAt": 1_000},
