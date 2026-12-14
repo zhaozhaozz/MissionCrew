@@ -459,12 +459,16 @@ function markdownInlineWithTokens(source, tokens, insideLink = false) {
     // 裸 URL 自动识别:站内 /resources/... 与外部 http(s)://(代码段和显式链接已被占位保护)
     value = _replaceBareUrls(value, hold);
   }
+  // `_`/`__` 按 CommonMark:两侧都是字母或数字的下划线不是强调定界符(snake_case 标识符、
+  // nullius_main_adapter 这类路径保持原样),定界符内侧也不能是空白;`*` 允许词内强调,不受此限
   let html = esc(value)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^\p{L}\p{N}_])__([^_\s](?:[^_]*[^_\s])?)__(?![\p{L}\p{N}_])/gu,
+      "$1<strong>$2</strong>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-    .replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>")
+    .replace(/(^|[^\p{L}\p{N}_])_([^_\s](?:[^_\n]*[^_\s])?)_(?![\p{L}\p{N}_])/gu,
+      "$1<em>$2</em>")
     .replace(MARKDOWN_ESCAPED_CHAR, (_, code) => esc(String.fromCharCode(Number(code))));
   return html.replace(/\uE000(\d+)\uE001/g, (_, index) => {
     const token = tokens[Number(index)];

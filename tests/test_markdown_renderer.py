@@ -201,6 +201,27 @@ def test_longer_fence_keeps_nested_fences_as_source():
     assert "<p>之后 " in html
 
 
+def test_intraword_underscores_in_paths_and_identifiers_are_not_emphasis():
+    html = render_markdown(
+        "在最新的 `main` 中,[scripts/bench/nullius_main_adapter/prepare.py]"
+        "(/resources/P/repos/R/scripts/bench/nullius_main_adapter/prepare.py?rev=1#L3) "
+        "已补齐;变量 snake_case_name 与 foo__bar__baz 照原样显示",
+    )
+
+    assert ">scripts/bench/nullius_main_adapter/prepare.py</a>" in html
+    assert "snake_case_name" in html and "foo__bar__baz" in html
+    assert "<em>" not in html and "<strong>" not in html
+
+
+def test_underscore_emphasis_still_works_at_word_boundaries():
+    html = render_markdown("_斜体_ 与 (__加粗__),中文 _强调_ 文字;_ 两侧空白 _ 不算")
+
+    assert html.count("<em>") == 2
+    assert "<em>斜体</em>" in html and "<em>强调</em>" in html
+    assert "(<strong>加粗</strong>)" in html
+    assert "_ 两侧空白 _" in html
+
+
 def test_backslash_escapes_render_literal_punctuation_without_breaking_links():
     """CommonMark 反斜杠转义:标点按字面输出且不再参与标记匹配。Agent 常把 Issue 标题
     里的 [Bug] 写成 \\[Bug\\] 放进链接文字,整条链接不能因此退化成纯文本。"""
