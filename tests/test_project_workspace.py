@@ -1,6 +1,8 @@
 """项目主控、频道、文档库、自定义面板和结构化上下文的集成测试。"""
 import os
 import json
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -2548,6 +2550,137 @@ def test_document_viewer_reloads_body_when_file_version_changes(seeded):
     # 准则查看器同一组件同一缺陷,以总览里的内容指纹作版本标记
     configs = client.get("/assets/js/project-configs.js").text
     assert "selectedGuideline()?.markdown_fingerprint ?? null" in configs
+
+
+_REPLACE_UPLOAD_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+const dir = process.argv[1];
+// 极简 DOM:文档主区容器记录 innerHTML 与查看器挂上的委托 click
+const listeners = {};
+const pane = { innerHTML: "", addEventListener(type, fn) { listeners[type] = fn; },
+               querySelector: () => null, querySelectorAll: () => [], contains: () => true };
+const inputs = [];
+const fetches = [], confirms = [], toasts = [];
+let confirmAnswer = true;
+let fileMeta = { path: "specs/report.xlsx", size: 10, modified_at: 1 };
+const context = {
+  console, URLSearchParams, setTimeout,
+  localStorage: { getItem: () => null, setItem() {} },
+  window: { addEventListener() {} },
+  document: {
+    getElementById: id => id === "doc-pane" ? pane : null,
+    querySelector: () => null, querySelectorAll: () => [],
+    createElement: tag => {
+      const el = { tag, files: [], value: "stale", clicks: 0, events: {},
+                   addEventListener(type, fn) { this.events[type] = fn; },
+                   click() { this.clicks += 1; } };
+      inputs.push(el);
+      return el;
+    },
+    body: { appendChild() {} },
+  },
+  esc: v => String(v ?? "").replace(/[&<>"]/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+  captureScrollPositions: () => [], restoreScrollPositions() {},
+  updateConfigChatContext() {}, renderSidebar() {},
+  uiConfirm: async (message, title) => { confirms.push([message, title]); return confirmAnswer; },
+  toast: (message, type) => toasts.push([message, type]),
+  // 正文读取返回 415(二进制),上传返回新版本;上传成功后清单里的 mtime/大小随之变化
+  fetch: async (url, init = {}) => {
+    fetches.push([init.method || "GET", url, init.body?.name || null]);
+    if (init.method === "POST") {
+      fileMeta = { path: "specs/report.xlsx", size: 20, modified_at: 2 };
+      return { ok: true, json: async () => ({ path: "specs/report.xlsx", revision: "abcdef1234567890" }) };
+    }
+    return { ok: false, status: 415, json: async () => ({}) };
+  },
+  api: async () => ({ files: [fileMeta] }),
+  currentProject: "webshop", currentTab: "docs",
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(dir + "/viewer.js", "utf8"), context);
+vm.runInContext(fs.readFileSync(dir + "/documents.js", "utf8"), context);
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const click = vact => listeners.click({ target: { closest: () => ({ dataset: { vact } }) } });
+
+(async () => {
+  vm.runInContext(`docSelected = "specs/report.xlsx"; docFilesMeta = [${JSON.stringify(fileMeta)}];`, context);
+  await vm.runInContext("docViewer.render()", context);
+  const latestHead = pane.innerHTML;
+
+  // 点击右上角「上传」→ 隐藏文件框 → 选中文件后覆盖上传并重新读取
+  click("upload");
+  const input = inputs[inputs.length - 1];
+  input.files = [{ name: "report-v2.xlsx", type: "" }];
+  input.events.change();
+  for (let i = 0; i < 10; i += 1) await tick();
+  const afterUpload = { fetches: fetches.slice(), confirms: confirms.slice(), toasts: toasts.slice(),
+                        inputValue: input.value, clicks: input.clicks };
+
+  // 扩展名不同额外提示;取消时不发请求
+  confirmAnswer = false;
+  let cancelled = false;
+  try { await vm.runInContext(`replaceDocumentByUpload({ name: "report.csv", type: "text/csv" })`, context); }
+  catch (_) { cancelled = true; }
+  const mismatch = confirms[confirms.length - 1][0];
+
+  // 查看历史版本时不提供上传替换
+  vm.runInContext(`docViewer.viewingRevision = "1234567890abcdef"`, context);
+  await vm.runInContext("docViewer.render()", context);
+  const historicalHead = pane.innerHTML;
+
+  // 图片预览 URL 带内容版本,替换后不复用浏览器缓存的旧图
+  vm.runInContext(`docViewer.activate(); docSelected = "img/logo.png";
+    docFilesMeta = [{ path: "img/logo.png", size: 20, modified_at: 2 }];`, context);
+  await vm.runInContext("docViewer.render()", context);
+  const imageHtml = pane.innerHTML;
+
+  process.stdout.write(JSON.stringify({
+    latestHead, afterUpload, cancelled, mismatch, historicalHead, imageHtml,
+    fetchCountAfterCancel: fetches.filter(f => f[0] === "POST").length,
+    versioned: vm.runInContext(`[viewerVersionedUrl("/a?inline=1", "2:20"),
+      viewerVersionedUrl("/a", "x"), viewerVersionedUrl("/a?inline=1", null)]`, context),
+  }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+
+
+def test_document_preview_upload_replaces_current_file_as_new_version():
+    """文件预览右上角「上传」:选本地文件覆盖当前文档(路径不变、新版本),历史版本页不提供。"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 运行前端脚本")
+    web_js = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js"
+    result = subprocess.run([node, "-e", _REPLACE_UPLOAD_SCRIPT, str(web_js)],
+                            text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+
+    assert 'data-vact="upload"' in data["latestHead"]
+    # 上传按钮排在下载之后,位于头部最右
+    assert data["latestHead"].index('data-vact="download"') \
+        < data["latestHead"].index('data-vact="upload"')
+    after = data["afterUpload"]
+    posts = [f for f in after["fetches"] if f[0] == "POST"]
+    assert posts == [["POST", "/api/projects/webshop/documents/upload?"
+                      "path=specs%2Freport.xlsx&overwrite=true", "report-v2.xlsx"]]
+    # 初次读取 + 替换后重新读取正文
+    assert len([f for f in after["fetches"] if f[0] == "GET"]) == 2
+    message, title = after["confirms"][0]
+    assert title == "上传替换文档"
+    assert "report-v2.xlsx" in message and "specs/report.xlsx" in message
+    assert "类型不同" not in message
+    assert after["toasts"][-1] == ["已用「report-v2.xlsx」替换文档，新版本 abcdef1234", "success"]
+    assert after["inputValue"] == "" and after["clicks"] == 1
+
+    assert data["cancelled"] is True and data["fetchCountAfterCancel"] == 1
+    assert "类型不同" in data["mismatch"] and ".csv" in data["mismatch"] \
+        and ".xlsx" in data["mismatch"]
+    assert 'data-vact="upload"' not in data["historicalHead"]
+    assert 'data-vact="download"' in data["historicalHead"]
+    assert "download/img/logo.png?inline=1&amp;v=2%3A20" in data["imageHtml"]
+    assert data["versioned"] == ["/a?inline=1&v=2%3A20", "/a?v=x", "/a?inline=1"]
 
 
 def test_docs_have_matching_chinese_and_english_versions():

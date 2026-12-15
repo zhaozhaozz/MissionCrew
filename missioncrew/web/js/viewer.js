@@ -21,6 +21,13 @@ function lineNumberedTextHtml(text) {
     `<span class="line-text">${esc(line) || "&#8203;"}</span></div>`).join("") + `</div>`;
 }
 
+// 内联预览 URL 带上内容版本标记：同一 URL 的图片会命中浏览器内存缓存，文件被上传替换
+// 或恢复后预览仍是旧图。历史版本内容固定，version 为空，URL 保持不变
+function viewerVersionedUrl(url, version) {
+  if (!url || version == null || version === "") return url;
+  return `${url}${url.includes("?") ? "&" : "?"}v=${encodeURIComponent(version)}`;
+}
+
 /* 由后端 compare 端点的 ops（SequenceMatcher opcodes）渲染两种 diff。 */
 const VIEWER_DIFF_FOLD = 6;   // 相同行超过该数量时折叠
 const VIEWER_DIFF_CONTEXT = 3;
@@ -101,6 +108,8 @@ function viewerSplitDiffHtml(ops) {
    restore(revision)      — 恢复版本（宿主负责确认/API/刷新/toast）
    extrasHtml(mode, kind) — 头部宿主按钮（上传/新建/删除、启用开关…）
    downloadUrl(revision, inline) — 可选；提供时查看模式头部右上角显示下载按钮（下载当前查看的版本）
+   upload(file)           — 可选；提供时查看最新版本的头部右上角显示上传按钮，用所选本地文件替换
+                            当前条目（宿主负责确认/API/刷新/toast，取消或失败时抛错保持现状）
    imageResolver(src)     — 可选；Markdown 相对图片路径 → 可加载 URL
    scrollSelectors()      — preserveScroll 时记录/恢复位置的滚动容器
    onChange() / onDirty() — 状态/脏标记变化钩子 */
@@ -147,6 +156,7 @@ function createTextViewer(config) {
     else if (action === "set-raw") void setRaw(button.dataset.raw === "1");
     else if (action === "edit-surface") setEditSurface(button.dataset.surface);
     else if (action === "download") downloadCurrent();
+    else if (action === "upload") pickUploadFile();
   });
   container.addEventListener("input", event => {
     if (event.target.id === config.textareaId && V.mode === "edit") {
@@ -225,6 +235,9 @@ function createTextViewer(config) {
       ${config.downloadUrl
         ? `<button class="ghost compact" type="button" data-vact="download"
             title="下载当前查看版本的原文件">下载</button>` : ""}
+      ${config.upload && !historical
+        ? `<button class="ghost compact" type="button" data-vact="upload"
+            title="上传本地文件替换当前文档（以新版本写入，历史保留）">上传</button>` : ""}
     </div>`;
   }
 
@@ -281,7 +294,7 @@ function createTextViewer(config) {
   function viewBodyHtml(data) {
     if (V.compareResult) return compareHtml();
     if (data.kind === "image")
-      return `<div class="doc-image"><img src="${esc(config.downloadUrl(V.viewingRevision, true))}"
+      return `<div class="doc-image"><img src="${esc(viewerVersionedUrl(config.downloadUrl(V.viewingRevision, true), data.version))}"
         alt="${esc(config.title())}" loading="lazy" title="点击预览"
         onclick="openImagePreview(this.src, this.alt)"></div>`;
     if (data.kind === "binary")
@@ -297,7 +310,7 @@ function createTextViewer(config) {
       return `<div class="doc-html-preview"><iframe
         sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
         referrerpolicy="no-referrer" title="${esc(config.title())}"
-        src="${esc(config.downloadUrl(V.viewingRevision, true))}"></iframe></div>`;
+        src="${esc(viewerVersionedUrl(config.downloadUrl(V.viewingRevision, true), data.version))}"></iframe></div>`;
     }
     return lineNumberedTextHtml(data.content);
   }
@@ -580,6 +593,43 @@ function createTextViewer(config) {
     link.click();
     link.remove();
   }
+
+  // 上传替换：每个 viewer 复用一个隐藏文件选择框。它挂在 body 上而不是容器里，
+  // 否则选择文件期间的轮询重绘会把它连同 change 回调一起换掉
+  let uploadInput = null;
+  function pickUploadFile() {
+    if (!config.upload || V.mode !== "view" || V.viewingRevision) return;
+    if (!uploadInput) {
+      uploadInput = document.createElement("input");
+      uploadInput.type = "file";
+      uploadInput.hidden = true;
+      uploadInput.addEventListener("change", () => {
+        const file = uploadInput.files?.[0];
+        uploadInput.value = "";
+        if (file) void uploadReplacement(file);
+      });
+      document.body.appendChild(uploadInput);
+    }
+    uploadInput.value = "";
+    uploadInput.click();
+  }
+
+  async function uploadReplacement(file) {
+    const identity = config.identity();
+    try {
+      await config.upload(file);
+    } catch (_) {   // 宿主已提示（含用户取消）；保持现状
+      return;
+    }
+    if (identity !== config.identity() || V.mode !== "view") return;   // 期间已切走
+    // 内容已换成新版本：丢弃缓存正文与历史表，重新读取
+    V.viewData = null;
+    V.historyRows = null;
+    V.compareResult = null;
+    V.compareRevisions = [];
+    await render();
+  }
+  V.uploadReplacement = uploadReplacement;
 
   textViewerRegistry.push(V);
   return V;

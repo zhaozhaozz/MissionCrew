@@ -397,6 +397,58 @@ function beginDocumentUpload() {
   input.click();
 }
 
+// 把单个文件的原始字节上传到文档库路径；overwrite 为 true 时覆盖同名文件、形成新版本。
+// 返回 {path, size, resource_url, revision}（内容与现有版本相同时 revision 为空字符串），
+// 失败时抛出带服务端说明的错误
+async function postDocumentUpload(projectId, path, file, overwrite) {
+  const query = new URLSearchParams({ path, overwrite: String(overwrite) });
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(projectId)}/documents/upload?${query}`, {
+      method: "POST",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+    });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail.detail || `HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+function docFileExtension(name) {
+  return (/\.([^./]+)$/.exec(String(name || ""))?.[1] || "").toLowerCase();
+}
+
+// 文件预览右上角「上传」：用本地文件替换当前文档，路径不变、以新版本写入（历史保留，可恢复）。
+// 由 docViewer 的 upload 回调调用；取消或失败时抛错，让查看器保持现状
+async function replaceDocumentByUpload(file) {
+  const projectId = currentProject, path = docSelected;
+  if (!projectId || !path) throw new Error("no document selected");
+  const fileExt = docFileExtension(file.name), docExt = docFileExtension(path);
+  const extLabel = ext => ext ? `.${ext}` : "无扩展名";
+  const extNote = fileExt === docExt ? "" :
+    `\n\n注意：所选文件（${extLabel(fileExt)}）与当前文档（${extLabel(docExt)}）的类型不同，`
+    + `替换后仍保存为「${path}」。`;
+  if (!await uiConfirm(
+    `用本地文件「${file.name}」替换文档「${path}」？\n将以新版本写入，历史版本保留，可随时恢复。${extNote}`,
+    "上传替换文档")) throw new Error("cancelled");
+  let result;
+  try {
+    result = await postDocumentUpload(projectId, path, file, true);
+  } catch (error) {
+    toast(`上传替换失败：${error.message || error}`, "error", 7000);
+    throw error;
+  }
+  if (projectId === currentProject) {
+    await loadDocFiles();
+    renderSidebar();
+  }
+  if (result.revision)
+    toast(`已用「${file.name}」替换文档，新版本 ${result.revision.slice(0, 10)}`, "success", 5000);
+  else
+    toast("所选文件与当前版本内容相同，未产生新版本", "info", 5000);
+}
+
 function currentDocumentDirectory() {
   if (!docSelected) return "";
   return docSelected.split("/").slice(0, -1).join("/");
@@ -435,23 +487,10 @@ async function uploadDocuments(input) {
     const conflictSet = new Set(conflicts);
     const uploaded = [], errors = [];
     for (const item of uploads) {
-      const query = new URLSearchParams({
-        path: item.path,
-        overwrite: String(conflictSet.has(item.path)),
-      });
       try {
-        const response = await fetch(
-          `/api/projects/${encodeURIComponent(projectId)}/documents/upload?${query}`, {
-            method: "POST",
-            headers: { "Content-Type": item.file.type || "application/octet-stream" },
-            body: item.file,
-          });
-        if (!response.ok) {
-          const detail = await response.json().catch(() => ({}));
-          errors.push(`${item.path}: ${detail.detail || `HTTP ${response.status}`}`);
-          continue;
-        }
-        uploaded.push((await response.json()).path);
+        const result = await postDocumentUpload(
+          projectId, item.path, item.file, conflictSet.has(item.path));
+        uploaded.push(result.path);
       } catch (error) {
         errors.push(`${item.path}: ${error.message || error}`);
       }
@@ -626,6 +665,7 @@ const docViewer = createTextViewer({
     ? `<button class="danger" type="button" onclick="deleteDocument()">删除</button>`
     : "",
   downloadUrl: (revision, inline) => documentDownloadUrl(docSelected, revision, inline),
+  upload: file => replaceDocumentByUpload(file),
   imageResolver: src => {
     const target = resolveDocRelativePath(src);
     return target ? documentDownloadUrl(target, null, true) : null;
