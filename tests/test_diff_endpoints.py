@@ -153,3 +153,33 @@ def test_document_download_inline_html_is_sandboxed(seeded):
     attachment = client.get(base)
     assert attachment.headers["Content-Disposition"].startswith("attachment")
     assert "Content-Security-Policy" not in attachment.headers
+
+
+def test_document_download_revalidates_with_etag(seeded):
+    """下载/内联预览带内容 ETag + no-cache:刷新页面时未变化的文件回 304 不传正文,
+    文件被改写后同一 ETag 不再命中,浏览器立即拿到新内容。"""
+    client = _client()
+    url = "/api/projects/webshop/documents/file/reports/chart.html"
+    client.put(url, json={"content": "<p>v1</p>"})
+    base = "/api/projects/webshop/documents/download/reports/chart.html"
+
+    first = client.get(base, params={"inline": 1})
+    etag = first.headers["ETag"]
+    assert first.status_code == 200
+    assert etag.startswith('"')
+    assert first.headers["Cache-Control"] == "no-cache"
+
+    # 强 ETag 与代理改写的弱 ETag 都命中;304 无正文,沙箱等头与 200 一致
+    for header in (etag, f"W/{etag}"):
+        cached = client.get(base, params={"inline": 1},
+                            headers={"If-None-Match": header})
+        assert cached.status_code == 304
+        assert cached.content == b""
+        assert cached.headers["ETag"] == etag
+        assert cached.headers["Content-Security-Policy"].startswith("sandbox")
+
+    client.put(url, json={"content": "<p>v2</p>"})
+    changed = client.get(base, params={"inline": 1}, headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.content == b"<p>v2</p>"
+    assert changed.headers["ETag"] != etag

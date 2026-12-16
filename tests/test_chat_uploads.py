@@ -30,6 +30,11 @@ def test_upload_saves_file_and_reports_local_path(seeded):
     fetched = client.get(data["url"])
     assert fetched.status_code == 200
     assert fetched.content == b"hello"
+    # 带内容 ETag + no-cache:刷新页面时消息里的图片回 304,不再整份重下
+    assert fetched.headers["Cache-Control"] == "no-cache"
+    cached = client.get(data["url"], headers={"If-None-Match": fetched.headers["ETag"]})
+    assert cached.status_code == 304
+    assert cached.content == b""
 
 
 def test_upload_sanitizes_filename_and_flags_images(seeded):

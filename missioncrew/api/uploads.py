@@ -12,10 +12,10 @@ import time
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 
 from ..collab.workspace import channel_uploads_dir
-from .context import ApiContext
+from .context import ApiContext, etag_bytes_response
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 # 文件名只保留可移植字符;路径分隔符与控制字符一律替换,防止越界写入
@@ -73,7 +73,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                         f"/uploads/{quote(name)}")}
 
     @app.get("/api/chat/{channel_id}/uploads/{name}")
-    def download_attachment(channel_id: str, name: str):
+    def download_attachment(channel_id: str, name: str, request: Request):
         """回读附件,供消息里的图片预览与人工下载。"""
         channel = must_channel(channel_id)
         directory = channel_uploads_dir(channel.project_id or "", channel.id)
@@ -90,5 +90,4 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         if media_type in _SANDBOXED_INLINE_TYPES:
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox")
-        return Response(content=target.read_bytes(), media_type=media_type,
-                        headers=headers)
+        return etag_bytes_response(request, target.read_bytes(), media_type, headers)

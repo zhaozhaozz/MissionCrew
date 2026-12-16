@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request
 
 from ..collab.credentials import write_credential_context
 from ..collab.github import github_env
@@ -32,7 +32,7 @@ from ..collab.repo_browser import (
     search_repo_files,
 )
 from ..core.models import ProjectResource
-from .context import ApiContext
+from .context import ApiContext, etag_bytes_response
 from .schemas import RepoGitFetch, ResourceAdd
 
 _SANDBOXED_INLINE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
@@ -222,7 +222,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
 
     @app.get("/api/projects/{project_id}/resources/{resource_id}/raw/{file_path:path}")
     def resource_raw(project_id: str, resource_id: str, file_path: str,
-                     worktree: str = "", revision: str = "",
+                     request: Request, worktree: str = "", revision: str = "",
                      git_repo: str = "", inline: bool = False):
         res = _must_resource(project_id, resource_id)
         try:
@@ -240,7 +240,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         if inline and media_type in _SANDBOXED_INLINE_TYPES:
             headers["Content-Security-Policy"] = (
                 "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox")
-        return Response(content=content, media_type=media_type, headers=headers)
+        return etag_bytes_response(request, content, media_type, headers)
 
     @app.get("/api/projects/{project_id}/resources/{resource_id}/git/status")
     def resource_git_status(project_id: str, resource_id: str,

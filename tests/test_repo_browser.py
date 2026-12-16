@@ -103,6 +103,13 @@ def test_repo_browser_tree_preview_search_and_security(seeded, tmp_path):
     assert html_resp.status_code == 200
     assert "sandbox" in html_resp.headers.get("content-security-policy", "")
     assert html_resp.headers.get("x-content-type-options") == "nosniff"
+    # 原文件带内容 ETag + no-cache,刷新时未变化回 304
+    assert html_resp.headers.get("cache-control") == "no-cache"
+    cached = client.get(
+        f"/api/projects/webshop/resources/{rid}/raw/page.html?inline=1",
+        headers={"If-None-Match": html_resp.headers["etag"]})
+    assert cached.status_code == 304
+    assert cached.content == b""
 
     # 文件搜索
     search = client.get(
