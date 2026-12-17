@@ -262,17 +262,18 @@ async function applyRoute() {
         || (!r.chan ? projChannels()[0] : null);
       let channel = findChannel();
       if (!channel && r.chan && channelFilter !== "all") {
-        // 直链归档频道:当前筛选的列表里取不到,切到全部并重拉后再试
+        // 当前筛选的列表里取不到(如归档频道):按全部重拉再找;是否放宽筛选由下面统一判定,
+        // 仍找不到(已删除或写错)就按原筛选重拉,不留下任何改动
+        const previous = channelFilter;
         channelFilter = "all";
-        localStorage.setItem("mc.channelFilter", channelFilter);
         await refreshChannels();
         channel = findChannel();
+        channelFilter = previous;
+        if (!channel) await refreshChannels();
       }
+      // 目标频道在所选筛选之外时临时放宽(不保存);先于 selectChannel,它才不会立刻还原
+      if (channel) holdChannelFilterFor(channel);
       if (channel && channel.id !== currentChan) selectChannel(channel.id, false);
-      if (channel?.archived && channelFilter === "active") {
-        channelFilter = "all";
-        localStorage.setItem("mc.channelFilter", channelFilter);
-      }
     }
 
     const documentChanged = r.tab === "docs" && r.doc !== docSelected;
@@ -438,6 +439,7 @@ async function setProject(id, updateRoute = true) {
   }
   currentProject = id;
   localStorage.setItem("mc.project", id);
+  releaseChannelFilterHold(null, { refresh: false });   // 新项目的频道按所选筛选拉取
   await loadProjectScope();   // 角色/频道/面板等项目内数据换成新项目的
   saveCurrentChannelDraft();
   currentChan = null; lastMsgId = 0; lastMsgDate = "";

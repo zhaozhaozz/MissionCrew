@@ -616,6 +616,77 @@ def test_sidebar_groups_channels_by_slash_in_name():
     assert data["expandedWaiting"] == ["webshop:misc", "webshop:ops-deploy"]
 
 
+# 频道筛选偏好只由筛选菜单保存;按地址打开所选筛选之外的频道时只在内存里临时放宽。
+# 装载真实的 channels.js 与 ui.js 的筛选判定,按步骤记下筛选值、保存的偏好与重拉次数
+_CHANNEL_FILTER_HOLD_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+const stored = { "mc.channelFilter": "active" };
+const element = () => ({ hidden: false, setAttribute() {}, classList: { toggle() {} } });
+const context = {
+  localStorage: { getItem: key => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; } },
+  document: { addEventListener() {}, getElementById: element },
+  window: { addEventListener() {} },
+  CHANNEL_FILTERS: new Set(["all", "active", "archived"]),
+  channelFilter: "active", refreshes: 0,
+  refreshChannels: () => { context.refreshes += 1; return Promise.resolve(); },
+  renderSidebar() {},
+};
+vm.createContext(context);
+const ui = fs.readFileSync(process.argv[1] + "/ui.js", "utf8");
+vm.runInContext(ui.match(/const channelInFilter = .*/)[0].replace("const", "var"), context);
+vm.runInContext(fs.readFileSync(process.argv[1] + "/channels.js", "utf8"), context);
+const archivedA = { id: "p:a", archived: true }, archivedB = { id: "p:b", archived: true };
+const active = { id: "p:c" };
+const steps = [];
+const step = (name, result) => steps.push([name, result ?? null, context.channelFilter,
+  stored["mc.channelFilter"], context.refreshes]);
+step("hold archived", context.holdChannelFilterFor(archivedA));
+step("same channel stays", context.releaseChannelFilterHold("p:a"));
+step("hold moves to archived", context.holdChannelFilterFor(archivedB));
+step("active needs no hold", context.holdChannelFilterFor(active));
+step("leave held channel", context.releaseChannelFilterHold("p:c"));
+step("release again is noop", context.releaseChannelFilterHold("p:c"));
+context.holdChannelFilterFor(archivedA);
+step("menu choice persists", context.setChannelFilter("archived"));
+step("no hold left", context.releaseChannelFilterHold("p:c"));
+step("hold active under archived", context.holdChannelFilterFor(active));
+step("project switch", context.releaseChannelFilterHold(null, { refresh: false }));
+process.stdout.write(JSON.stringify(steps));
+"""
+
+
+def test_channel_filter_route_hold_is_temporary():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the browser renderers")
+    web_js = Path(__file__).resolve().parents[1] / "missioncrew" / "web" / "js"
+    result = subprocess.run([node, "-e", _CHANNEL_FILTER_HOLD_SCRIPT, str(web_js)],
+                            text=True, capture_output=True, check=True)
+
+    # [步骤, 返回值, 当前筛选, 保存的偏好, 累计重拉次数]
+    assert json.loads(result.stdout) == [
+        # 打开归档频道:临时放宽为全部,偏好仍是 active
+        ["hold archived", True, "all", "active", 0],
+        ["same channel stays", False, "all", "active", 0],
+        # 放宽期间点了另一个归档频道:继续放宽,回落目标仍是用户所选的 active
+        ["hold moves to archived", True, "all", "active", 0],
+        ["active needs no hold", False, "all", "active", 0],
+        # 切到筛选内的频道:回到 active 并按它重拉列表
+        ["leave held channel", True, "active", "active", 1],
+        ["release again is noop", False, "active", "active", 1],
+        # 菜单里手动选择才保存,并清掉临时放宽
+        ["menu choice persists", None, "archived", "archived", 2],
+        ["no hold left", False, "archived", "archived", 2],
+        ["hold active under archived", True, "all", "archived", 2],
+        # 切项目时由调用方按所选筛选拉取,这里不重拉
+        ["project switch", True, "archived", "archived", 2],
+    ]
+    # 路由只做临时放宽,不再写保存的偏好
+    router_js = (web_js / "router.js").read_text(encoding="utf-8")
+    assert 'localStorage.setItem("mc.channelFilter"' not in router_js
+
+
 # 回调时间由服务端写成 UTC 文本,页面换成浏览器时区:从 sidebar.js 取出相关的三段定义单独执行
 _LOCAL_TIME_SCRIPT = r"""
 const fs = require("fs");

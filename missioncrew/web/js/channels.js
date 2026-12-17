@@ -205,8 +205,31 @@ function toggleChannelFilter(event) {
   document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
 }
 
+/* 按地址(直链、后退、消息里的频道链接、通知)打开用户所选筛选之外的频道时,
+   临时放宽为"全部"让它能显示:只改内存不写 localStorage,切到别的频道或项目时
+   回到 previous。只有在筛选菜单里手动选择(setChannelFilter)才保存偏好。 */
+let channelFilterHold = null;   // { channelId, previous }
+
+function holdChannelFilterFor(channel) {
+  const preferred = channelFilterHold ? channelFilterHold.previous : channelFilter;
+  if (channelInFilter(channel, preferred)) return false;
+  channelFilterHold = { channelId: channel.id, previous: preferred };
+  channelFilter = "all";
+  return true;
+}
+
+// nextChannelId 是即将显示的频道:仍是被放宽的那个就保持;refresh=false 时由调用方自己重拉列表
+function releaseChannelFilterHold(nextChannelId = null, { refresh = true } = {}) {
+  if (!channelFilterHold || channelFilterHold.channelId === nextChannelId) return false;
+  channelFilter = channelFilterHold.previous;
+  channelFilterHold = null;
+  if (refresh) void refreshChannels().then(() => renderSidebar());
+  return true;
+}
+
 function setChannelFilter(value) {
   if (!CHANNEL_FILTERS.has(value)) return;
+  channelFilterHold = null;
   channelFilter = value;
   localStorage.setItem("mc.channelFilter", value);
   document.getElementById("channel-filter-menu").hidden = true;
@@ -713,6 +736,8 @@ async function restoreChannel(id) {
   if (!id) return;
   await api("POST", `/api/chat/channels/${id}/restore`);
   setConfigChatChannelArchived(id, false);
+  // 被临时放宽的正是这个频道:恢复后它已在所选筛选内,随下面的总览重拉回到原筛选
+  if (channelFilterHold?.channelId === id) releaseChannelFilterHold(null, { refresh: false });
   if (channelFilter === "archived") {
     channelFilter = "active";
     localStorage.setItem("mc.channelFilter", channelFilter);

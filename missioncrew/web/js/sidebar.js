@@ -432,6 +432,9 @@ function selectChannel(id, jump = true) {
     return;
   }
   if (currentChan) saveCurrentChannelDraft(currentChan);
+  // 新频道仍在所选筛选之外(放宽期间在侧栏点了另一个归档频道)就继续放宽,否则回到所选筛选
+  const nextChannel = overview.channels.find(channel => channel.id === id);
+  if (!nextChannel || !holdChannelFilterFor(nextChannel)) releaseChannelFilterHold(id);
   currentChan = id; lastMsgId = 0; lastMsgDate = "";
   firstMsgId = 0; chanHasEarlier = false;
   runCards.clear();

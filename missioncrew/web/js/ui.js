@@ -459,8 +459,8 @@ const projChannels = () => overview.channels
     return generalOrder || channelActivity(right) - channelActivity(left)
       || String(left.id).localeCompare(String(right.id));
   });
-const visibleProjChannels = () => projChannels().filter(channel =>
-  channelFilter === "all" || (channelFilter === "archived" ? channel.archived : !channel.archived));
+const channelInFilter = (channel, filter) => filter === "all" || (filter === "archived" ? Boolean(channel.archived) : !channel.archived);
+const visibleProjChannels = () => projChannels().filter(channel => channelInFilter(channel, channelFilter));
 const taskActivity = task => Number(task.updated_at || task.created_at || 0);
 const projTasks = () => overview.tasks
   .filter(task => task.project_id === currentProject)

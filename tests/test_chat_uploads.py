@@ -292,6 +292,8 @@ function createFakeDom(storageMap) {
     peerModeProject: () => state.peerMode,
     switchTab: tab => { context.currentTab = tab; state.switchedTabs.push(tab); },
     expandChannelGroupOf() {},
+    holdChannelFilterFor: () => false,
+    releaseChannelFilterHold() {},
     renderSidebar() {},
     syncUrl() {},
     refreshChannelTasks: async () => {},
