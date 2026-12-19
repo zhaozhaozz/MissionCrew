@@ -41,7 +41,13 @@ mc start --open
 
 ### Install and run
 
-**The easiest way is to let your agent install it**: open your usual Agent CLI (such as Claude Code or Codex) in this repository, ask it to read this README, install the dependencies, deploy the service under pm2, and walk you through the configuration and the three scenarios below. To do it yourself, follow the steps below.
+**The easiest way is to let your agent install it**: open your usual Agent CLI (such as Claude Code, Codex, or Antigravity) anywhere and copy-paste this sentence to it:
+
+```text
+Please install and start MissionCrew in the background on this machine following the README at https://github.com/zhaozhaozz/MissionCrew (install uv first if it is missing, then install with `uv tool install` and start the service with `mc start --open`). Once verified, give me the web URL and a quick guide on detecting local agents and setting up my first collaboration.
+```
+
+To do it yourself, follow the steps below.
 
 Requirements: [uv](https://docs.astral.sh/uv/) (automatically downloads Python 3.10+ if missing, so you don't need to manage Python by hand), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
 

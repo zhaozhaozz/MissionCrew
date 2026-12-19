@@ -41,7 +41,13 @@ mc start --open
 
 ### 安装与启动
 
-**最省事的做法是让你的 Agent 来装**：在本仓库目录里打开常用的 Agent CLI（如 Claude Code、Codex），让它读这份 README，帮你安装依赖、用 pm2 部署成常驻服务，并顺带讲解各项配置和下面三个场景怎么用。想自己动手，按下面的步骤即可。
+**最省事的做法是直接让你的 Agent 来装**：打开你常用的 Agent CLI（如 Claude Code、Codex、Antigravity 等），复制下面这句话发给它即可：
+
+```text
+请帮我按 https://github.com/zhaozhaozz/MissionCrew 的 README 在本机安装并后台启动 MissionCrew（如果本机没装 uv 就先帮我装好，再用 uv tool install 安装并通过 mc start --open 启动服务），确认运行正常后告诉我访问地址，并简要介绍下一步怎么检测本地 Agent 和配置协作。
+```
+
+想自己动手，按下面的步骤即可。
 
 环境要求：[uv](https://docs.astral.sh/uv/)（会自动准备 Python 3.10+，无需手动折腾 Python 环境），以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
 
