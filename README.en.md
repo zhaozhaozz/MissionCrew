@@ -2,11 +2,39 @@
 
 [中文](README.md) | English
 
-MissionCrew is a local multi-agent collaboration platform. It turns the Agent CLIs already installed on your machine (Claude Code, Codex, Grok, …) into a set of roles that work together like a team inside chat channels. You state what you need in a chat box and either address a specific role directly or let the orchestrator coordinate several roles to get it done.
+**Turn the Agent CLIs already installed on your machine into a collaborative engineering team.**
 
-The point is to combine several local Agent CLIs so you can play to the strengths of different tools and models — like a group chat where different tasks go to different models. Add your own guidelines and skills to build the agent team you want.
+Bring your own local agents and existing subscriptions — **Claude Code, Codex, Antigravity, Grok, Cursor, Kimi** and more, with zero proxy markup. Mention them with `@` in one shared channel so multiple models investigate, code, review, and test together without copy-pasting between windows; back your projects with versioned guidelines, skills, and docs (**without ever polluting your code repositories**); and add scheduled or event-driven automation so agents resolve issues autonomously.
+
+```bash
+# Try it in one command (no git clone needed — prepares an isolated environment and opens the browser)
+uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
+```
 
 ![One channel per issue or feature; a one-line request from a human, dispatched by the orchestrator to dev and tester and summarised back](docs/images/chat.jpg)
+
+## Why MissionCrew
+
+### 1. Bring your local agents & subscriptions — just `@` to collaborate, no window-hopping or copy-paste
+- **Bring Your Own Subscription (BYOS)**: drives 13 local Agent CLIs already installed and signed in on your machine (Claude Code, Codex, Antigravity, Grok, Copilot, Cursor, Kimi, Kiro, Qoder, Trae, OpenCode, CodeBuddy, plus custom OpenAI/Anthropic-compatible APIs via `pi`), with zero token markup. Built-in quota window tracking across 5 providers can automatically pause roles at 100% and re-enable them on reset.
+- **One channel, shared context**: every agent in a channel reads the same conversation history. Ask `@claude` and `@codex` to investigate together, then tell `@kimi` to add regression tests — no more copying prompts and outputs across terminals.
+- **Continue on your phone**: open the LAN URL on your phone for a responsive mobile layout to monitor progress, answer permission prompts, or steer work away from your desk.
+
+### 2. End-to-end project development — guidelines, skills & docs, zero repository pollution
+- **Complete project workspace**: each project ships with its own Git-versioned **Guidelines**, full **Skill packages**, versioned **Document library**, issue-like **Task boards**, environment-based **Credentials** (values stay out of prompts and are redacted from messages and logs), and channel registration of multiple repositories and **Git worktrees** with live diff preview.
+- **Never pollutes your repos**: all platform data, workspaces, documents, and revision histories live cleanly in `~/.missioncrew/` — **nothing is ever written into your business repositories**.
+- **Agents maintain the workspace for you**: describe your guidelines, skills, docs, boards, or automation scripts in chat and let agents create and update them through platform actions; use the web UI for review and light tweaks.
+
+### 3. Autonomous multi-agent collaboration — Orchestrator or No-Orchestrator mode, playing to each model's strengths
+- **Specialized roles**: bind each role to the runtime, model, reasoning effort, and persona it excels at — e.g. Claude Opus as lead/architect, Codex for implementation, Claude Sonnet for code review, Kimi for test coverage.
+- **Orchestrator mode (automatic workflow)**: give a one-line request and the orchestrator breaks down the work and dispatches roles stage by stage following your guidelines; results flow back automatically, and failed reviews get sent back to dev until everything passes.
+- **No-Orchestrator mode (parallel group chat)**: switch anytime to free-form collaboration — mention several models at once to brainstorm in parallel, cross-review each other, and hand off seamlessly.
+
+### 4. Scheduled & event-driven automation — let agents resolve issues unattended
+- **Multiple triggers**: combine **cron schedules**, **external webhooks** (on a dedicated signature-verified port), **GitHub event polling** (read-only repository events & notifications), and role-registered **one-shot callbacks** (wake back up at a time, on new channel messages, Task updates, or matching events).
+- **Autonomous issue pipeline**: sync external issues (GitHub, GitCode, etc.) into board cards → matching auto-processing rules wake the orchestrator → analyze, fix in a git worktree, run your local CI skill, open a PR, and write status back to the board while you step in only when needed.
+
+---
 
 ## Get started
 
@@ -36,28 +64,30 @@ uv run mc serve    # start the web service on 127.0.0.1:8321 (add --open to laun
 
 Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** in the runtime list. The platform scans the installed Agent CLIs, registers them, and creates a `default` project with a set of default roles (`@lead` orchestrator, `@dev`, `@reviewer`, …) and a `general` channel. Each role's runtime/model and persona can be adjusted in **Project settings**. Everything else happens in the browser; the three scenarios below go from simple to fully automated. (The screenshots show the Chinese UI.)
 
-### Scenario 1: one task, several agents in the same conversation
+---
+
+### Scenario 1: reuse your local subscriptions — `@` several agents in one channel (No-Orchestrator)
 
 Getting several agents to cooperate used to mean asking one tool for a plan, copying the answer into another tool for review, and pasting the feedback back. In MissionCrew a channel is one topic and every agent reads the same channel history, so whoever replies next already has the context — no relaying prompts by hand.
 
-1. Create a channel for the task with the ＋ next to **Channels** in the sidebar; it can be bound to a local repository as its working directory.
+1. Create a channel for the task with the ＋ next to **Channels** in the sidebar; bind one or more local repositories (or git worktrees) to it.
 2. Type `@` in the composer to pick a role. Pick a single role and it executes directly, with the result staying in the channel.
 3. To have several agents answer the same question at once, set the project's orchestrator to **No orchestrator** in **Project settings**: mentioning several roles then starts each of them independently (in a project with an orchestrator, mentioning several roles hands the list to the orchestrator). After you send, the channel remembers the roles you mentioned and puts them at the start of your next message; click another role to switch.
 4. Mention another role in the next message and it can read every answer above. "Fix both, taking codex's finding into account" needs no copy-paste.
 
 ![No-orchestrator project: @claude and @codex investigate the same problem, Claude fixes it using Codex's finding, Codex reviews and Kimi adds tests](docs/images/get-started/multi-agent.jpg)
 
-Here the human mentions @claude and @codex together to investigate a slow order endpoint; they find an N+1 query and a missing index respectively. Then @claude fixes both using Codex's finding, @codex reviews the change and @kimi adds regression tests — all without copying anything between tools.
+Here the human mentions `@claude` and `@codex` together to investigate a slow order endpoint; they find an N+1 query and a missing index respectively. Then `@claude` fixes both using Codex's finding, `@codex` reviews the change and `@kimi` adds regression tests — all without copying anything between tools.
 
 **Continue on your phone**: the service only listens on loopback by default. To follow progress or send a quick instruction from your phone, start it with `uv run mc serve --host 0.0.0.0` (or `MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start` under pm2), join the same LAN and open `http://<your computer's LAN IP>:8321`; the page switches to a mobile layout. There is no authentication, so only do this on a trusted network — see [SECURITY.md](SECURITY.md).
 
 <img src="docs/images/get-started/mobile.jpg" width="300" alt="The same channel on a phone">
 
-### Scenario 2: your own workflow, driven end to end by the orchestrator
+### Scenario 2: custom guidelines & skills, orchestrated end to end (Orchestrator mode)
 
-**You don't have to write the workflow guideline or the skills yourself**: describe your process and requirements to the orchestrator in the chat, and it writes the guideline and skills through platform actions and posts the links back to the channel; you review and fine-tune them on the pages (in a project without an orchestrator, any role can do this configuration). After that a one-line request is enough: the orchestrator hands the work to different roles in turn — analysis → development → review → testing → merge — and you only state the request at the start and accept the result at the end.
+**You don't have to write the workflow guideline, skills, or docs yourself — and nothing touches your code repositories**: describe your process and requirements to the orchestrator in chat, and it writes the guideline and skills through platform actions (stored and Git-versioned inside `~/.missioncrew/`), posting the links back to the channel for you to review and fine-tune (in a no-orchestrator project, any role can do this). After that a one-line request is enough: the orchestrator hands the work to different roles in turn — analysis → development → review → testing → merge — while you state the goal at the start and accept the result at the end.
 
-1. **Pick an orchestrator.** The default project already uses `@lead` as its orchestrator; to change it, choose the orchestrator role in **Project settings → Project info**. Then give each role the runtime and model that suits it — for example Claude Opus for the orchestrator and analyst, Codex for the developer, Claude Sonnet for the reviewer and Kimi for the tester.
+1. **Pick an orchestrator and assign roles by strength.** The default project already uses `@lead` as its orchestrator; to change it, choose the orchestrator role in **Project settings → Project info**. Give each role the runtime and model that suits it — for example Claude Opus for the orchestrator and analyst, Codex for the developer, Claude Sonnet for the reviewer and Kimi for the tester.
 
    ![Project settings: @lead selected as the orchestrator](docs/images/get-started/orchestrator.jpg)
 
@@ -69,15 +99,15 @@ Here the human mentions @claude and @codex together to investigate a slow order 
 
    ![Skills page: the full local-ci directory and its SKILL.md preview](docs/images/get-started/skills.jpg)
 
-4. **Start with one sentence.** Describe the request in a channel without mentioning anyone; it goes to the orchestrator by default. The orchestrator dispatches stage by stage following the guideline, every role's result flows back to it automatically, and when review finds a problem the orchestrator sends the work back to the developer until every stage passes.
+4. **Start autonomous orchestration with one sentence.** Describe the request in a channel without mentioning anyone; it goes to the orchestrator by default. The orchestrator dispatches stage by stage following the guideline, every role's result flows back to it automatically, and when review finds a problem the orchestrator sends the work back to the developer until every stage passes.
 
    ![The orchestrator follows dev-workflow: analysis, development, review (one round of fixes), testing, merge, then a summary](docs/images/get-started/workflow.jpg)
 
-### Scenario 3: automation — pull GitHub issues on a schedule and handle them automatically
+### Scenario 3: scheduled & event-driven automation — resolve GitHub issues unattended
 
-**The orchestrator can write the sync script and the board too**: you only say what to sync and how to handle it, then switch on the auto-processing rule on the board with one click. A scheduled script syncs an external list into tasks, and task auto-processing rules dispatch matching new tasks to roles; together they form an unattended pipeline. See [Scheduled automation and task auto-processing](docs/en/automation.md) for how it works.
+**The orchestrator can write the sync or event script and the board too**: you only say what to sync and how to handle it, then switch on the auto-processing rule on the board with one click. Automation supports **cron schedules**, **external webhooks** (on dedicated port 8322 with signature verification), and **GitHub event polling**; paired with board auto-processing rules and one-shot callbacks, they form an unattended issue-resolution pipeline. See [Automation and task auto-processing](docs/en/automation.md) for details.
 
-1. **Have the orchestrator write the sync script.** Say in a channel "write an automation script that syncs the issues of acme/webshop into a data source named github with gh every 30 minutes, marking closed ones as done", and the orchestrator saves it with `automation.save` and sets the cron; or write it yourself with the ＋ next to **Automation** in the sidebar. The script fetches issues with `gh issue list`, turns them into cards and calls the platform action `board_source.save`. Every run gets a one-time token that only allows the actions on the script's allow-list; the run history shows each run's exit code and output.
+1. **Have the orchestrator write the sync or event script.** Say in a channel "write an automation script that syncs the issues of acme/webshop into a data source named github with gh every 30 minutes, marking closed ones as done", and the orchestrator saves it with `automation.save` and sets the cron (or subscribes it to a webhook / GitHub polling source to react to issue/PR events immediately). The script fetches issues with `gh issue list`, turns them into cards and calls the platform action `board_source.save`. Every run gets a one-time token limited to the script's allow-list; the run history shows each run's exit code and output.
 
    ![Automation script syncing GitHub issues every 30 minutes, with the run history below](docs/images/get-started/automation.jpg)
 
@@ -113,89 +143,21 @@ Here the human mentions @claude and @codex together to investigate a slow order 
 
    </details>
 
-2. **Create a board and a rule.** The orchestrator can also create the task board with `dashboard.save` and bind it to the `github` data source, or you create it under **Dashboards** in the sidebar. Synced issues are ordinary tasks, shown in columns by status. The auto-processing rule is set by you on the board: click the ⚡ on the to-do column header, write the handling instructions and mention the responsible role: from then on every newly synced task that matches the column's label expression is dispatched automatically. Rules only apply to newly created tasks, so run the script once by hand to import existing issues before enabling the rule; otherwise all existing issues would be dispatched at once.
+2. **Create a board and an auto-processing rule.** The orchestrator can also create the task board with `dashboard.save` and bind it to the `github` data source, or you create it under **Dashboards** in the sidebar. Synced issues are ordinary tasks, shown in columns by status. Click the ⚡ on the to-do column header, write the handling instructions and mention the responsible role: from then on every newly synced task matching the column's label expression is dispatched automatically. Rules only apply to newly created tasks, so run the script once by hand to import existing issues before enabling the rule.
 
    ![GitHub Issues board with to do / in progress / to verify / done columns](docs/images/get-started/issue-board.jpg)
 
    <img src="docs/images/get-started/task-rule.jpg" width="640" alt="Auto-processing rule on the to-do column: @lead decides the issue type and fixes bugs following dev-workflow">
 
-3. **Done automatically.** When a new issue matches the rule, the platform posts the task details to the channel as *Task auto rule*. The orchestrator runs analysis and the fix following `dev-workflow`, replies on the issue and writes the status back with `task.brief`; the card on the board moves to "to verify". You just follow the channel and step in when needed.
+3. **Resolved automatically.** When a new issue matches the rule, the platform posts the task details to the channel as *Task auto rule*. The orchestrator runs analysis and the fix following `dev-workflow`, replies on the issue and writes the status back with `task.brief`; the card on the board moves to "to verify". You just follow the channel and step in when needed.
 
    ![Issue #231 auto-dispatched to the orchestrator: analysis, fix, PR, and the task status written back as to verify](docs/images/get-started/auto-dispatch.jpg)
 
-## Core concepts
-
-MissionCrew exposes a set of tool commands to agents, so an agent operates platform resources by running commands. The main concepts are:
-
-- **Project**: configuration and resources are isolated per project, so several efforts can run side by side.
-- **Runtime**: an Agent CLI installed on this machine (Claude Code, Codex, …). Auto-detected and shared by all projects.
-- **Role**: a runtime configuration plus a persona — for example one model acting as the developer and another as the tester.
-- **Orchestrator**: one role chosen as the lead. It has more authority than other roles (it can create channels, for instance). A message that mentions nobody goes to the orchestrator by default, and replies from other roles automatically trigger it.
-- **Channel**: a chat room. Every agent can read the conversation history and collaborate in it.
-- **Guidelines**: a special kind of document whose list is injected into context. Use them to define workflows such as development or testing requirements.
-- **Docs**: every project gets a versioned document library, a good home for material that does not belong in the code repository.
-- **Automation**: a script triggered on a schedule, by a webhook from an external system (such as GitHub events) or by hand that calls the MissionCrew API to perform actions.
-- **Credentials**: tokens, passwords and keys humans save for agents in the settings pages, either shared globally or owned by one project (a project credential replaces a global one with the same name). Agents read them from credential files in their workspace, values never enter prompts, and values that show up in messages or run logs are replaced with a placeholder; when an agent lacks a credential it asks a human to fill it in on the settings page instead of asking in chat.
-- **Callback**: a one-shot callback a role registers; at a time, when a channel gets a new message, or when a Task changes, the platform starts that role again in the channel it registered from to continue the work (for example retrying after a quota resets, waiting for a human's reply, or waiting for another channel's result). It is more dependable than a runtime's own scheduler: the callback run is a regular run that can call platform actions, and humans can see and cancel it in the channel
-
-**None of these resources need to be managed by hand.** Channels, tasks, documents, guidelines, skills, dashboards and automation scripts can all be created and maintained by the orchestrator through the Agent Tool: say "split the login rework into tasks and open a channel to track it", "write up what we just concluded as a document" or "put these testing requirements into a guideline" in the chat, and the orchestrator calls the matching actions and posts the results back as links; other roles can create and update tasks and publish documents too. The web UI is mainly for viewing, reviewing and the occasional manual tweak, not the everyday entry point for data entry.
-
-Detailed docs are indexed in [docs/en/README.md](docs/en/README.md) (Chinese versions in [docs/](docs/README.md)). The English docs are copied into every agent's workspace, so roles look up platform details there themselves.
-
-## Page guide
-
-- **Chat**: the project switcher at the top is the entry point for every page. Type a request in a channel and it goes to the orchestrator by default. Typing `@` opens a role picker: pick one role and it executes directly, with the result staying in the channel; pick several and only the orchestrator starts, holding the full list and deciding whether to run them in parallel, in sequence, or to re-assign (in a project without an orchestrator, each starts independently). A hand-typed `@name` is plain text and never triggers anyone.
-- **Channels**: create, archive and delete channels from the sidebar, and change a channel's name, purpose and working directory with *Edit channel* in its header. A channel records its purpose and working directory and can be bound to a real code repository. While agents are queued or running, the composer offers *Stop agent / Stop all*. When roles have registered callbacks, the channel's title row shows "⏰ N"; open it to see each callback's conditions and note and cancel them one by one, and *Stop all* cancels them too.
-- **Task board**: tasks are issue-like — title, body, labels (the status is just a `status: text` label; advanced `property: value` labels such as `owner: 张三` are supported), optional channel bindings and append-only status briefs. Board columns are label expressions and can also be grouped by a property's values. External lists (such as GitHub / GitCode issues) are synced into the same kind of task through data sources; a sync only updates the fields and properties its cards carry, so status changes and properties added locally by people or agents survive the next sync. A single property can be set or cleared on its own with the `properties` argument of `task.update` (e.g. `{"owner": "张三", "priority": null}`) without rewriting the whole label list. *Hand to Lead* simply posts a message to the orchestrator in the bound channel; everything after that is ordinary chat collaboration, there is no separate task execution loop.
-- **Project settings**: roles (fixed runtime/model + positioning + capabilities + preferences), multiple guideline Markdown files, complete skill packages, the versioned document library and custom dashboards. Documents, guidelines and skill packages are versioned in their own Git repositories with history, diff and restore; deleted items go to the project recycle bin.
-- **Global settings**: role templates for new projects, the runtime list (install state, version, on/off switch, model list) and custom model providers.
-- **Runtime status**: global runtime instances, call history, and the quota windows / reset times of the Codex, Claude, Kimi and Grok accounts logged in on this machine. Roles can opt into usage linkage individually: when a quota is exhausted only opted-in roles are disabled automatically, and they come back once the window resets.
-- **Task-finished notifications**: the bell after the project name toggles browser notifications for the current project. When all agent work started by a message has finished (including failures), you get an in-page notice while the page is in front, or a system notification while it is in the background; the notice names the project, and clicking it opens the channel (a notice from another project opens in a new tab instead of replacing the current page). The master switch and a per-project overview live in global settings, and each project can also be toggled in its project settings; the preference is stored in the current browser. System notifications need HTTPS or localhost; over a plain-http LAN address you only get in-page notices and an unread count in the tab title.
-
-## Security and data directory
-
-**There is no authentication of any kind.** The web UI and API can browse local directories and dispatch agents that run commands, so `mc serve` listens on `127.0.0.1` only by default. To reach it from other devices on your LAN, pass `--host 0.0.0.0` explicitly (or set `MISSIONCREW_HOST`), do so only on a trusted network, and never expose it to the internet — see [SECURITY.md](SECURITY.md). The chat concurrency limit defaults to 16 and can be changed with `--chat-workers <N>` or `MISSIONCREW_CHAT_MAX_WORKERS`. Webhooks for automation scripts use a separate port (default 8322) whose only entry point is "verify the signature, then trigger the script"; when GitHub or another external system needs to push events, forward only that port — see [docs/en/automation.md](docs/en/automation.md).
-
-Platform data (SQLite, document libraries, agent workspaces, logs) lives in `.missioncrew/` under the current directory; override it with `MISSIONCREW_HOME`. Nothing is ever written into your code repositories.
-
-## Running in the background
-
-### Built-in background management (recommended; no repo checkout or pm2 needed)
-
-When installed with `uv tool install`, `mc` can manage the local background service directly (state and logs live in `~/.missioncrew/`, independent of any source checkout):
-
-```bash
-mc start --open                          # start in background and open the UI (add --host 0.0.0.0 for LAN)
-mc status                                # check PID, /api/overview health, and active agent runs
-mc logs -n 100                           # show the last 100 log lines (add -f to follow)
-mc restart                               # restart, keeping previous options and picking up updated PATH
-mc stop                                  # graceful stop (refuses while agents are active unless -f is passed)
-```
-
-### Running under pm2 (from a source checkout)
-
-In a source checkout you can also let [pm2](https://pm2.keymetrics.io/) manage the service (with crash autorestart). The repository ships a single entry point, `scripts/serve.sh` (configured in `ecosystem.config.cjs`, process name `missioncrew`, started as `.venv/bin/python -m missioncrew.cli serve`). Do not start the service by hand with `nohup`/`setsid`:
-
-```bash
-npm install -g pm2          # once
-
-scripts/serve.sh start      # start (loopback only; for LAN access: MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start)
-scripts/serve.sh status     # pm2 status missioncrew
-scripts/serve.sh logs 100   # last 100 log lines
-scripts/serve.sh restart    # restart
-scripts/serve.sh stop       # stop
-```
-
-Conventions:
-
-- The service inherits the caller's environment as usual — in particular the full `PATH`, which runtime detection relies on to find the installed Agent CLIs. After installing a new CLI run `scripts/serve.sh restart` (it passes `--update-env`) so the new tool is detected. Variables injected by host terminals (`VSCODE_*`, `CLAUDE_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, …) are stripped by the dispatch layer before agent subprocesses start, regardless of how the service was launched.
-- pm2 captures stdout/stderr into `.missioncrew/server.log`.
-- Health-check an endpoint that reads the database, such as `/api/overview`; the home page is static HTML and a 200 there proves nothing.
-- Before restarting or stopping, make sure no agent is running: no active instance on the *Runtime status* page and no queued or running task in any channel. pm2 gives the service up to 30 seconds to shut down gracefully and end the resident CLI sessions one by one.
+---
 
 ## Supported local agents
 
-*Re-detect* probes `PATH` for each tool in the table below (except pi, see below) and keeps one registry record per tool; roles are bound to a fixed runtime and model. Three integration styles:
+*Re-detect* probes `PATH` for each tool in the table below (except pi, see below) and keeps one registry record per tool; roles are bound to a fixed runtime and model, directly reusing your local login and subscription. Three integration styles:
 
 - **Native protocol**: claude, codex, pi and Antigravity each have a dedicated provider for structured events, session resume and reasoning effort. Interactive permissions are available when the tool supports a bidirectional protocol.
 - **ACP over stdio**: the CLI runs as a long-lived JSON-RPC server on stdio and the platform answers its permission requests automatically.
@@ -228,14 +190,86 @@ Besides local CLIs, MissionCrew can talk directly to **OpenAI / Anthropic compat
 1. **Install pi.** pi is vendored inside the platform data directory; detection only recognises that copy and never a system-wide pi. Node.js/npm is required. Install it once by hand (adjust the prefix if you changed `MISSIONCREW_HOME`):
 
    ```bash
-   npm install --prefix .missioncrew/pi/vendor --no-fund --no-audit @mariozechner/pi-coding-agent@latest
+   npm install --prefix ~/.missioncrew/pi/vendor --no-fund --no-audit @mariozechner/pi-coding-agent@latest
    ```
 
    Then click **Re-detect** in *Global settings* to register and enable `pi`. Later upgrades use the *Update* button on that page and only touch the vendor directory — never a global `-g` install.
 2. **Add a provider.** Under *Global settings → Custom model providers* add an entry: name, protocol, base URL, API key (a literal or a `$ENV_VAR` reference; keys are never sent back to the browser) and the list of model ids.
 3. **Bind a role.** After saving, the models appear in the role editor's model list as `provider/model-id`; give the role runtime `pi` and that model.
 
-Provider configuration is stored in `.missioncrew/pi/agent/models.json` (mode 0600) and sessions in `.missioncrew/pi/sessions`; `~/.pi` is never read or written. See the "pi RPC" and "Custom model providers" sections of [docs/en/runtimes.md](docs/en/runtimes.md) for details.
+Provider configuration is stored in `~/.missioncrew/pi/agent/models.json` (mode 0600) and sessions in `~/.missioncrew/pi/sessions`; `~/.pi` is never read or written. See the "pi RPC" and "Custom model providers" sections of [docs/en/runtimes.md](docs/en/runtimes.md) for details.
+
+---
+
+## Core concepts
+
+MissionCrew exposes a unified Agent Tool command interface so agents operate platform resources directly:
+
+- **Project**: isolates settings, repositories, guidelines, skills, and documents per project so several efforts run side by side.
+- **Runtime**: an Agent CLI installed on this machine (Claude Code, Codex, Antigravity, …). Auto-detected and shared across projects.
+- **Role**: a fixed runtime/model binding plus persona — let architecture, coding, review, and testing each use the tool that fits best.
+- **Orchestrator / No-Orchestrator**: choose one role as the orchestrator (unmentioned messages go to it by default and executor replies return to it for further dispatch), or leave it empty for **No-Orchestrator mode**, where every role holds management permissions without dispatching peers and humans trigger single or multiple roles directly with `@`.
+- **Channel**: a collaboration context where all agents share conversation history; supports registering one or more local repository paths and linked Git worktrees.
+- **Guidelines & Skills**: project-level (inheriting from global) workflow rules and reusable skill packages, versioned in dedicated Git repositories outside your codebases with indexes injected into context.
+- **Docs**: a versioned document library per project for specs, notes, and reports that do not belong in code repositories.
+- **Automation**: scripts triggered by cron schedules, external webhooks, GitHub event polling, or manual runs that call the MissionCrew API to drive boards and collaboration pipelines.
+- **Credentials**: environment-grouped tokens, passwords, and settings (global + project override) delivered through workspace files; secret values never enter prompts and are redacted from messages and logs; when missing, agents request them via a form rather than asking in chat.
+- **Callback**: a one-shot callback registered by a role that wakes it back up in the same channel at a scheduled time, on new channel messages, Task updates, or matching webhook/GitHub events — visible and cancellable by humans in the channel.
+
+**None of these resources need to be managed by hand.** Channels, tasks, documents, guidelines, skills, dashboards and automation scripts can all be created and maintained by the orchestrator (or any role in a no-orchestrator project) through the Agent Tool: say "split the login rework into tasks and open a channel to track it", "write up what we just concluded as a document", or "put these testing requirements into a guideline", and the agent calls the matching actions and posts the links back to the channel. The web UI is mainly for viewing, reviewing, and occasional manual tweaks.
+
+Detailed docs are indexed in [docs/en/README.md](docs/en/README.md) (Chinese versions in [docs/README.md](docs/README.md)). The English docs are copied into every agent's workspace so roles look up platform mechanics on their own.
+
+## Page guide
+
+- **Chat**: the project switcher at the top is the entry point for every page. Messages without `@` go to the orchestrator by default; typing `@` opens the role picker (one role executes directly; multiple roles go to the orchestrator when present, or start in parallel in no-orchestrator mode; hand-typed `@name` is plain text).
+- **Channels & Workspaces**: create, archive, and delete channels from the sidebar, and register multiple local repository directories or linked Git worktrees (agents can also register their own worktrees via `channel.update`). The channel header includes a **Workspaces N** popover to inspect branches/dirty changes on demand and open the right-side repo/diff preview drawer, plus **⏰ N** for pending callbacks and *Stop agent / Stop all* in the composer.
+- **Task board**: issue-like tasks with status and `property: value` labels, channel bindings, and append-only status briefs; board columns support label queries and property grouping. External lists (such as GitHub / GitCode issues) sync into the same tasks without overwriting locally updated statuses. *Hand to Lead* simply posts to the orchestrator in the bound channel.
+- **Project settings**: roles (including *manual mention only* isolation), Markdown guidelines, full skill packages, versioned document library, credentials, and custom dashboards. Docs, guidelines, and skill packages each keep independent Git history with diff and restore; deleted items go to the project recycle bin.
+- **Global settings**: new-project role templates, runtime list (install state, versions, enable/disable, updates, model catalogs), custom API model providers, global credentials, and webhook / GitHub polling sources.
+- **Runtime status**: global runtime instances, call history, and quota windows / reset times for logged-in Codex, Claude, Antigravity, Kimi, and Grok accounts. Roles can opt into usage linkage individually to auto-pause when a quota hits 100% and resume upon reset.
+- **Task-finished notifications**: toggle per-project browser notifications from the bell next to the project name; when an entire collaboration chain finishes, you get an in-page notice or system notification that jumps straight to the channel (system notifications require HTTPS or localhost; plain-http LAN addresses use in-page notices and tab-title counts).
+
+## Security and data directory
+
+**There is no authentication of any kind.** The web UI and API can browse local directories and dispatch agents that run commands, so `mc serve` listens on `127.0.0.1` only by default. To reach it from other devices on your LAN, pass `--host 0.0.0.0` explicitly (or set `MISSIONCREW_HOST`), do so only on a trusted network, and never expose it to the internet — see [SECURITY.md](SECURITY.md). The chat concurrency limit defaults to 16 and can be changed with `--chat-workers <N>` or `MISSIONCREW_CHAT_MAX_WORKERS`. Webhooks for automation scripts use a separate port (default 8322) whose only entry point is "verify the signature, then trigger the script"; when GitHub or another external system needs to push events, forward only that port — see [docs/en/automation.md](docs/en/automation.md).
+
+Platform data (SQLite, document libraries, agent workspaces, logs) defaults to `~/.missioncrew/` in your home directory; override it with `MISSIONCREW_HOME`. **Nothing is ever written into your code repositories.**
+
+## Running in the background
+
+### Built-in background management (recommended; no repo checkout or pm2 needed)
+
+When installed with `uv tool install`, `mc` can manage the local background service directly (state and logs live in `~/.missioncrew/`, independent of any source checkout):
+
+```bash
+mc start --open                          # start in background and open the UI (add --host 0.0.0.0 for LAN)
+mc status                                # check PID, /api/overview health, and active agent runs
+mc logs -n 100                           # show the last 100 log lines (add -f to follow)
+mc restart                               # restart, keeping previous options and picking up updated PATH
+mc stop                                  # graceful stop (refuses while agents are active unless -f is passed)
+```
+
+### Running under pm2 (from a source checkout)
+
+In a source checkout you can also let [pm2](https://pm2.keymetrics.io/) manage the service (with crash autorestart). The repository ships a single entry point, `scripts/serve.sh` (configured in `ecosystem.config.cjs`, process name `missioncrew`, started as `.venv/bin/python -m missioncrew.cli serve`). Do not start the service by hand with `nohup`/`setsid`:
+
+```bash
+npm install -g pm2          # once
+
+scripts/serve.sh start      # start (loopback only; for LAN access: MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start)
+scripts/serve.sh status     # pm2 status missioncrew
+scripts/serve.sh logs 100   # last 100 log lines
+scripts/serve.sh restart    # restart
+scripts/serve.sh stop       # stop
+```
+
+Conventions:
+
+- The service inherits the caller's environment as usual — in particular the full `PATH`, which runtime detection relies on to find the installed Agent CLIs. After installing a new CLI run `scripts/serve.sh restart` (it passes `--update-env`) so the new tool is detected. Variables injected by host terminals (`VSCODE_*`, `CLAUDE_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, …) are stripped by the dispatch layer before agent subprocesses start, regardless of how the service was launched.
+- pm2 captures stdout/stderr into `~/.missioncrew/server.log`.
+- Health-check an endpoint that reads the database, such as `/api/overview`; the home page is static HTML and a 200 there proves nothing.
+- Before restarting or stopping, make sure no agent is running: no active instance on the *Runtime status* page and no queued or running task in any channel. pm2 gives the service up to 30 seconds to shut down gracefully and end the resident CLI sessions one by one.
 
 ## License
 
