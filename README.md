@@ -7,8 +7,9 @@
 直接使用你本机已登录的 **Claude Code、Codex、Antigravity、Grok、Cursor、Kimi** 等本地 Agent 与现有订阅（零额外 API 加价），在一个频道里 `@` 一下就能让多个模型协同排查、开发、评审与测试；配合独立版本化的项目准则、Skill、文档库（**绝不污染业务代码仓**），以及定时与事件驱动自动化，让 Agent 自主编排、无人值守地解决 Issue。
 
 ```bash
-# 一行命令即刻体验（无需克隆仓库，自动准备环境并打开浏览器）
-uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
+# 安装到本机并后台常驻启动（无需克隆仓库，自动打开浏览器）
+uv tool install git+https://github.com/zhaozhaozz/MissionCrew
+mc start --open
 ```
 
 ![每个 issue / feature 一个频道；人类一句话提需求，主控派发给开发与测试并汇总](docs/images/chat.jpg)
@@ -44,15 +45,15 @@ uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --ope
 
 环境要求：Python 3.10+、[uv](https://docs.astral.sh/uv/)，以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
 
-**直接用 `uv` 安装运行（无需克隆仓库）**：
+**直接用 `uv` 安装并长期运行（推荐，无需克隆仓库）**：
 
 ```bash
-# 临时试用（自动准备环境并打开浏览器）
-uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
-
-# 长期安装到本机 PATH（同时安装 mc 与 missioncrew 命令）
+# 安装到本机 PATH（同时提供 mc 与 missioncrew 命令）
 uv tool install git+https://github.com/zhaozhaozz/MissionCrew
-mc start --open    # 后台启动并打开页面；后续用 mc status / mc logs / mc restart / mc stop 管理
+mc start --open    # 后台常驻启动并打开页面；后续用 mc status / mc logs / mc restart / mc stop 管理
+
+# 若只想临时试用（不安装，关闭终端即停）
+uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
 ```
 
 **从源码仓库开发运行**：

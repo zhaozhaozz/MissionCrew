@@ -7,8 +7,9 @@
 Bring your own local agents and existing subscriptions — **Claude Code, Codex, Antigravity, Grok, Cursor, Kimi** and more, with zero proxy markup. Mention them with `@` in one shared channel so multiple models investigate, code, review, and test together without copy-pasting between windows; back your projects with versioned guidelines, skills, and docs (**without ever polluting your code repositories**); and add scheduled or event-driven automation so agents resolve issues autonomously.
 
 ```bash
-# Try it in one command (no git clone needed — prepares an isolated environment and opens the browser)
-uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
+# Install and start as a background service (no git clone needed — opens the browser automatically)
+uv tool install git+https://github.com/zhaozhaozz/MissionCrew
+mc start --open
 ```
 
 ![One channel per issue or feature; a one-line request from a human, dispatched by the orchestrator to dev and tester and summarised back](docs/images/chat.jpg)
@@ -44,15 +45,15 @@ uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --ope
 
 Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
 
-**Run directly with `uv` (no git clone required)**:
+**Install and run with `uv` (recommended, no git clone required)**:
 
 ```bash
-# Try it without installing (prepares an isolated environment and opens the browser)
-uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
-
-# Install globally on PATH (provides both `mc` and `missioncrew`)
+# Install on PATH for long-term use (provides both `mc` and `missioncrew`)
 uv tool install git+https://github.com/zhaozhaozz/MissionCrew
 mc start --open    # start in background and open the UI; manage with mc status / logs / restart / stop
+
+# Or try it ephemerally without installing (stops when the terminal closes)
+uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
 ```
 
 **Run from a source checkout**:
