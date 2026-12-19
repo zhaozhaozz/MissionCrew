@@ -56,7 +56,7 @@ MissionCrew 资源分为两个互相关联但用途不同的层级：
 
 ### 频道
 
-频道及消息的事实源是平台数据库。频道保存用途、工作目录和归档状态，最近活动时间由平台按消息表实时计算；频道 URL 打开项目聊天页并选择对应频道。名称、用途和工作目录可以在侧栏频道条目的「•••」菜单里「编辑频道」修改，角色用 `channel.update`；新工作目录从该频道下一轮执行起生效。已归档频道和页面对话频道不能修改。
+频道及消息的事实源是平台数据库。频道保存用途、已登记的工作目录清单（`workdirs`，首项即主执行目录 `workdir`）和归档状态，最近活动时间由平台按消息表实时计算；频道 URL 打开项目聊天页并选择对应频道。名称、用途和工作目录可以在侧栏频道条目的「•••」菜单里「编辑频道」修改，角色自建 git worktree 后可通过 `channel.update`（`add_workdirs` / `workdirs` / `remove_workdirs`）登记或注销多个仓的目录；新目录从该频道下一轮执行起生效并进入上下文清单与授权目录。频道标题行的「工作区 N」弹层经 `GET /api/chat/channels/<channel-id>/workdirs` 按需只读探测各目录的分支、未提交变更与所属代码仓，可直接打开代码阅览与 Diff 侧栏；归档或删除频道前也会按需探测仍在磁盘上的 linked worktree 并给出清理提醒（平台不代删磁盘目录）。已归档频道和页面对话频道不能修改。
 
 频道名可以用 `/` 分组：`backend/api` 在侧栏显示为可折叠的 `backend` 分组下的 `api`。只按第一个 `/` 分一层，展开/收起状态记在浏览器里；页面对话频道不参与分组。分组只影响侧栏展示，频道 id 仍只能包含字母、数字、下划线和连字符：Web 端和 CLI 新建频道时名称里的 `/` 换成连字符（`backend/api` 的 id 是 `backend-api`），主控用 `channel.create` 时自行给出 id，之后改名也不会改变 id。
 
@@ -72,6 +72,7 @@ MissionCrew 资源分为两个互相关联但用途不同的层级：
 
 - `GET /api/chat/channels`
 - `POST /api/chat/channels`
+- `GET /api/chat/channels/<channel-id>/workdirs`
 - `GET /api/chat/<channel-id>/messages`
 - `POST /api/chat/<channel-id>/messages`
 - `POST /api/chat/<channel-id>/stop`

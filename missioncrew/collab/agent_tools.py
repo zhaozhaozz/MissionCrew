@@ -35,6 +35,7 @@ from .recycle_bin import (RecycleConflictError, list_recycle_items,
                           recycle_dashboard, recycle_document,
                           recycle_guideline, recycle_skill, recycle_task,
                           restore_recycle_item)
+from .repo_browser import is_allowed_project_workdir
 from .resource_urls import (automation_resource_url, channel_resource_url,
                             dashboard_resource_url, guideline_resource_url,
                             settings_resource_url, skill_resource_url,
@@ -314,9 +315,9 @@ ACTION_DEFINITIONS = {
     },
     "channel.list": {
         "description": (
-            "On demand, list project channels (id, name, purpose, workdir, archive state, last "
-            "message time, active run count); the channel list is not preloaded into the chat "
-            "context, so check it before creating a channel to avoid duplicates"
+            "On demand, list project channels (id, name, purpose, workdir, workdirs, archive "
+            "state, last message time, active run count); the channel list is not preloaded into "
+            "the chat context, so check it before creating a channel to avoid duplicates"
         ),
         "orchestrator_only": False,
         "arguments": {"scope": "active (default)/archived/all"},
@@ -324,21 +325,34 @@ ACTION_DEFINITIONS = {
     "channel.create": {
         "description": "Create a project channel (check with channel.list first that the id is free)",
         "orchestrator_only": False,
-        "arguments": {"id": "short channel id",
-                      "name": "name; 'group/topic' files it under a collapsible sidebar group",
-                      "purpose": "purpose",
-                      "workdir": "optional project repository directory"},
+        "arguments": {
+            "id": "short channel id",
+            "name": "name; 'group/topic' files it under a collapsible sidebar group",
+            "purpose": "purpose",
+            "workdir": ("optional primary project repository directory, subdirectory, or "
+                        "linked git worktree"),
+            "workdirs": ("optional array of project directories or linked git worktrees "
+                         "bound to this channel (first entry is the primary cwd)"),
+        },
     },
     "channel.update": {
-        "description": ("Change a project channel's name, purpose or workdir; archived and "
-                        "page-conversation channels cannot be changed, and a new workdir takes "
+        "description": ("Change a project channel's name, purpose, or registered workdirs "
+                        "(including git worktrees across multiple repositories); archived and "
+                        "page-conversation channels cannot be changed, and workdir changes take "
                         "effect from the next run in that channel"),
         "orchestrator_only": False,
         "arguments": {
             "id": "short channel id; defaults to the current channel",
             "name": "new name", "purpose": "new purpose",
-            "workdir": ("project repository path or a subdirectory of one; an empty string "
-                        "switches back to the platform's built-in workspace"),
+            "workdir": ("primary project repository path, subdirectory, or linked git worktree; "
+                        "an empty string clears workdirs back to the platform's built-in workspace"),
+            "workdirs": ("replace the full ordered list of directories/worktrees registered on "
+                         "this channel (first entry becomes primary cwd; [] clears back to the "
+                         "platform's built-in workspace)"),
+            "add_workdirs": ("append one or more project directories or linked git worktrees "
+                             "(string or array) without removing existing ones"),
+            "remove_workdirs": ("unregister one or more directory paths (string or array), "
+                                "including worktrees already removed from disk"),
         },
     },
     "channel.archive": {
@@ -819,8 +833,9 @@ ACTION_ARGUMENTS = {
     "channel.run.stop": {"run_id"},
     "channel.history": {"channel", "limit", "before_id"},
     "channel.list": {"scope"},
-    "channel.create": {"id", "name", "purpose", "workdir"},
-    "channel.update": {"id", "name", "purpose", "workdir"},
+    "channel.create": {"id", "name", "purpose", "workdir", "workdirs"},
+    "channel.update": {"id", "name", "purpose", "workdir", "workdirs",
+                       "add_workdirs", "remove_workdirs"},
     "channel.archive": {"id"},
     "channel.restore": {"id"},
     "dashboard.save": {"id", "name", "description", "layout", "mode",
@@ -1922,7 +1937,10 @@ class AgentActionService:
             "name": c.name,
             "purpose": c.purpose,
             "workdir": c.workdir or "",
-            "workdir_missing": bool(c.workdir) and not Path(c.workdir).is_dir(),
+            "workdirs": c.all_workdirs(),
+            "workdir_missing": bool(c.workdir) and not Path(c.workdir).expanduser().is_dir(),
+            "missing_workdirs": [p for p in c.all_workdirs()
+                                 if not Path(p).expanduser().is_dir()],
             "archived": c.archived,
             "last_message_at": c.last_message_at,
             "active_run_count": run_counts.get(c.id, 0),
@@ -1941,19 +1959,44 @@ class AgentActionService:
         channel_id = f"{project.id}:{raw_id}"
         if self.store.get_channel(channel_id):
             raise AgentToolError("already_exists", "频道已存在", 409)
-        workdir = self._resolve_channel_workdir(
-            project, str(arguments.get("workdir", "")).strip())
-        channel = Channel(
-            id=channel_id, name=str(arguments.get("name") or raw_id),
-            project_id=project.id, purpose=str(arguments.get("purpose", "")),
-            workdir=workdir, created_by_role_id=identity.role_id,
-        )
+        has_workdirs = "workdirs" in arguments
+        raw_workdir = str(arguments.get("workdir") or "").strip()
+        if has_workdirs:
+            raw_list = self._parse_workdir_list(arguments.get("workdirs"), "workdirs")
+            resolved_list = [
+                self._resolve_channel_workdir(project, item, allow_default=False)
+                for item in raw_list
+            ]
+            resolved_primary = (
+                self._resolve_channel_workdir(project, raw_workdir, allow_default=False)
+                if raw_workdir else None
+            )
+            channel = Channel(
+                id=channel_id, name=str(arguments.get("name") or raw_id),
+                project_id=project.id, purpose=str(arguments.get("purpose", "")),
+                workdir=resolved_primary,
+                workdirs=[p for p in resolved_list if p],
+                created_by_role_id=identity.role_id,
+            )
+        else:
+            workdir = self._resolve_channel_workdir(project, raw_workdir)
+            channel = Channel(
+                id=channel_id, name=str(arguments.get("name") or raw_id),
+                project_id=project.id, purpose=str(arguments.get("purpose", "")),
+                workdir=workdir, created_by_role_id=identity.role_id,
+            )
         self.store.put_channel(channel)
         self.store.audit(
             identity.actor, "channel_created",
             detail=f"project={project.id} channel={channel_id}")
         url = channel_resource_url(project.id, channel.id)
-        where = f"(工作目录 {workdir})" if workdir else ""
+        bound = channel.all_workdirs()
+        if len(bound) > 1:
+            where = f"(已登记工作目录 {len(bound)} 个，主目录 {channel.workdir})"
+        elif bound:
+            where = f"(工作目录 {channel.workdir})"
+        else:
+            where = ""
         return {
             "summary": f"已创建频道 [#{channel.name}]({url}){where}",
             "channel": channel.to_dict(), "resource_url": url,
@@ -1972,24 +2015,59 @@ class AgentActionService:
                 fields[key] = str(arguments.get(key) or "")
         if "workdir" in arguments:
             requested = str(arguments.get("workdir") or "").strip()
-            # 空值 = 改回平台内置工作区;非空必须落在项目代码仓内(与 channel.create 同口径)
-            fields["workdir"] = (self._resolve_channel_workdir(project, requested)
-                                 if requested else None)
+            # 空值 = 改回平台内置工作区;非空必须落在项目代码仓或其关联 worktree 内
+            fields["workdir"] = (
+                self._resolve_channel_workdir(project, requested, allow_default=False)
+                if requested else None
+            )
+        if "workdirs" in arguments:
+            raw_list = self._parse_workdir_list(arguments.get("workdirs"), "workdirs")
+            fields["workdirs"] = [
+                p for p in (
+                    self._resolve_channel_workdir(project, item, allow_default=False)
+                    for item in raw_list
+                ) if p
+            ]
+        if "add_workdirs" in arguments:
+            raw_add = self._parse_workdir_list(
+                arguments.get("add_workdirs"), "add_workdirs")
+            fields["add_workdirs"] = [
+                p for p in (
+                    self._resolve_channel_workdir(project, item, allow_default=False)
+                    for item in raw_add
+                ) if p
+            ]
+        if "remove_workdirs" in arguments:
+            # 允许注销磁盘上已被 git worktree remove 删掉的目录,不校验存在性
+            fields["remove_workdirs"] = self._parse_workdir_list(
+                arguments.get("remove_workdirs"), "remove_workdirs")
         if not fields:
             raise AgentToolError(
-                "invalid_arguments", "channel.update 至少需要 name、purpose、workdir 之一")
+                "invalid_arguments",
+                "channel.update 至少需要 name、purpose、workdir、workdirs、add_workdirs 或 remove_workdirs 之一")
         try:
             changed = channel_ops.update_channel(
                 self.store, channel, actor=identity.actor, **fields)
         except channel_ops.ChannelChangeError as exc:
             raise AgentToolError(exc.code, str(exc), 409) from exc
         url = channel_resource_url(project.id, channel.id)
-        labels = {"name": "名称", "purpose": "用途", "workdir": "工作目录"}
+        labels = {"name": "名称", "purpose": "用途",
+                  "workdir": "工作目录", "workdirs": "工作目录"}
         if changed:
             summary = (f"已更新频道 [#{channel.name}]({url})的"
                        + "、".join(labels[key] for key in changed))
-            if "workdir" in changed:
-                summary += f"(新工作目录 {channel.workdir or '平台内置工作区'}，从下一轮执行起生效)"
+            if "workdir" in changed or "workdirs" in changed:
+                bound = channel.all_workdirs()
+                if len(bound) > 1:
+                    summary += (
+                        f"(已登记工作目录 {len(bound)} 个，主目录 {channel.workdir}，"
+                        "从下一轮执行起生效)"
+                    )
+                else:
+                    summary += (
+                        f"(新工作目录 {channel.workdir or '平台内置工作区'}，"
+                        "从下一轮执行起生效)"
+                    )
         else:
             summary = f"频道 [#{channel.name}]({url}) 没有变化"
         return {"summary": summary, "changed": changed,
@@ -2977,24 +3055,43 @@ class AgentActionService:
         return raw_id
 
     @staticmethod
-    def _resolve_channel_workdir(project: Project, requested: str) -> Optional[str]:
+    def _parse_workdir_list(value, field_name: str) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            text = value.strip()
+            return [text] if text else []
+        if not isinstance(value, list):
+            raise AgentToolError(
+                "invalid_arguments", f"{field_name} 必须是目录路径数组或字符串")
+        items: list[str] = []
+        for entry in value:
+            if not isinstance(entry, str):
+                raise AgentToolError(
+                    "invalid_arguments", f"{field_name} 的每一项都必须是字符串路径")
+            text = entry.strip()
+            if text:
+                items.append(text)
+        return items
+
+    @staticmethod
+    def _resolve_channel_workdir(project: Project, requested: str, *,
+                                 allow_default: bool = True) -> Optional[str]:
         repos = [str(Path(item).expanduser()) for item in project.repo_paths()]
         if not requested:
-            if len(repos) == 1 and Path(repos[0]).is_dir():
+            if allow_default and len(repos) == 1 and Path(repos[0]).is_dir():
                 return repos[0]
             return None
         target = Path(requested).expanduser()
         if not target.is_dir():
             raise AgentToolError("invalid_arguments", f"workdir 不存在: {requested}")
-        resolved = target.resolve()
-        for repo in repos:
-            try:
-                resolved.relative_to(Path(repo).resolve())
-                return str(target)
-            except ValueError:
-                continue
+        if is_allowed_project_workdir(project.repos, target):
+            return str(target)
         raise AgentToolError(
-            "permission_denied", "workdir 必须是项目代码仓路径或其子目录", 403)
+            "permission_denied",
+            "workdir 必须是项目代码仓路径、其子目录或其关联的 git worktree",
+            403,
+        )
 
     @staticmethod
     def _validate_board_layout(raw_layout) -> list[BoardWidget]:

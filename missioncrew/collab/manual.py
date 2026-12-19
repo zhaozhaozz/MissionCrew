@@ -108,18 +108,24 @@ An orchestrator's turn:
     branch naming conventions first; otherwise include your role id in the branch and directory
     names so parallel work does not collide. If the main checkout's `git status` then lists
     `.worktrees/` as untracked, add it to `.git/info/exclude` (local, never committed).
-  - Reuse: if the working directory is already a worktree created for this task (for example, the
-    channel is bound to it), work in it instead of nesting another one; when a later turn
-    continues the same work, return to the worktree you reported.
+  - Register: right after creating a git worktree for this channel (including multiple worktrees
+    across repositories), register it on the current channel with `channel.update` using
+    `add_workdirs` (or `workdir`/`workdirs`). Every role in the channel and the Web UI then see
+    the exact list of worktrees without relying on chat prose, and the platform includes them in
+    allowed directories.
+  - Reuse: check the channel's registered workdirs in the prompt first. If the working directory or
+    a registered entry is already a worktree for that repository, reuse it instead of creating a
+    duplicate; when a later turn continues the same work, return to that registered worktree.
   - Set up: a new worktree has none of the main checkout's untracked files (installed
     dependencies, virtual environments, local config); prepare them inside the worktree as the
-    repository's docs describe.
+    repository's docs or project guidelines/skills describe.
   - `git worktree add` and commits in a worktree write to the main repository's `.git`; if they
     fail with `Read-only file system`, request elevation as described above.
-  - Hand off: state the worktree path and branch in your final reply and leave the worktree in
-    place so others can review and verify it. Commit, merge back and remove it
+  - Hand off and clean up: state the worktree path and branch in your final reply and leave the
+    worktree in place so others can review and verify it. Commit, merge back and remove it
     (`git worktree remove`, then delete the branch) only as the brief or project guidelines say;
-    a channel bound to a removed directory falls back to the platform default directory.
+    after removing a worktree, unregister it with `channel.update` (`remove_workdirs`). A channel
+    whose primary bound directory was removed falls back to the platform default directory.
 
 ## 4. Calling the Agent Tool
 
@@ -251,7 +257,7 @@ An orchestrator's turn:
 ## 8. Channels (channel.*)
 
 - `channel.list` (scope=active by default / archived / all): returns id, name,
-  purpose, workdir (and whether it no longer exists), archived, last_message_at,
+  purpose, workdir, workdirs (and which ones no longer exist), archived, last_message_at,
   active_run_count and resource_url. The channel list is not preloaded into your context; check
   it before referencing, dispatching to, or creating another channel.
 - `channel.history` (channel defaults to the current one / limit / before_id):
@@ -260,14 +266,18 @@ An orchestrator's turn:
   agent_stop); `message_count` is the channel's total message count. Check it to see what happened
   in a channel recently instead of guessing.
 - `channel.create` is open to every role; an id that is already in use returns `already_exists`.
-- The workdir of `channel.create` must be a project repository path or a subdirectory of one; if
-  omitted and the project has exactly one repository, that repository is used. A new channel
+- The workdir(s) of `channel.create` (`workdir` or `workdirs` array; first entry is the primary
+  cwd) must be project repository paths, subdirectories, or linked git worktrees of project
+  repositories; if neither is passed and the project has exactly one repository, that repository
+  is used. A new channel
   starts empty: post the task brief into it with `message.publish` and name the executor
   explicitly in `mentions` to start the work.
-- `channel.update` (id defaults to the current channel) changes the name,
-  purpose or workdir; the workdir follows the same rule as `channel.create`, an empty string
-  switches back to the platform's built-in workspace, and a new workdir takes effect from the
-  next run in that channel. Archived and page-conversation channels cannot be changed.
+- `channel.update` (id defaults to the current channel) changes the name, purpose or registered
+  workdirs (`workdir`, `workdirs` full replacement, `add_workdirs` incremental registration, or
+  `remove_workdirs` to unregister paths including already-deleted worktrees). Added paths follow
+  the same rule as `channel.create`; passing `workdir: ""` or `workdirs: []` switches back to the
+  platform's built-in workspace, and workdir changes take effect from the next run in that
+  channel. Archived and page-conversation channels cannot be changed.
 - `channel.archive` makes a finished channel read-only and stops its persistent runtimes; it is
   refused for general, page-conversation channels and channels with active runs (so you cannot
   archive the channel you are running in). `channel.restore` reverses it; find archived

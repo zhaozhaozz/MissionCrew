@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib as _hashlib
 import json as _json
+from pathlib import Path as _Path
 import re as _re
 import secrets as _secrets
 import time
@@ -858,6 +859,40 @@ class Role:
         return cls(**d)
 
 
+def workdir_dedupe_key(path: str) -> str:
+    """目录去重键:优先按展开解析后的真实路径,路径异常时按去尾斜杠文本。"""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(_Path(text).expanduser().resolve())
+    except OSError:
+        return text.rstrip("/") or text
+
+
+def normalize_channel_workdirs(
+        workdir: Optional[str] = None,
+        workdirs: Optional[list[str]] = None) -> tuple[Optional[str], list[str]]:
+    """归一化频道工作目录清单:保留顺序去重,首项即主 workdir(执行 cwd)。"""
+    raw_items: list[str] = []
+    primary = str(workdir or "").strip()
+    if primary:
+        raw_items.append(primary)
+    for item in (workdirs or ()):
+        text = str(item or "").strip()
+        if text:
+            raw_items.append(text)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for text in raw_items:
+        key = workdir_dedupe_key(text)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        normalized.append(text)
+    return (normalized[0] if normalized else None), normalized
+
+
 @dataclass
 class Channel:
     """聊天频道:一次协作的场所,归属于某个项目(项目是第一层级)。"""
@@ -865,7 +900,8 @@ class Channel:
     id: str                            # 全局唯一,约定为 "<project>:<name>"
     name: str = ""
     project_id: Optional[str] = None   # 所属项目,装配其准则、使用其角色
-    workdir: Optional[str] = None      # 执行工作目录,默认 MC_HOME/channels/<id>
+    workdir: Optional[str] = None      # 主执行工作目录(cwd),默认 MC_HOME/channels/<id>
+    workdirs: list[str] = field(default_factory=list)  # 频道登记的全部工作目录(首项即 workdir)
     purpose: str = ""                 # 本频道负责的任务/讨论边界
     created_by_role_id: str = ""      # 为空表示人类/平台创建
     content_kind: str = ""            # 绑定的内容页类型：docs / guidelines / skills
@@ -875,6 +911,17 @@ class Channel:
     archived_at: float = 0.0
     last_message_at: float = 0.0       # Store 按消息表计算，供列表排序与展示
     created_at: float = field(default_factory=now)
+
+    def __post_init__(self) -> None:
+        self.workdir, self.workdirs = normalize_channel_workdirs(
+            self.workdir, self.workdirs)
+
+    def set_workdirs(self, paths: list[str]) -> None:
+        self.workdir, self.workdirs = normalize_channel_workdirs(None, paths)
+
+    def all_workdirs(self) -> list[str]:
+        _, items = normalize_channel_workdirs(self.workdir, self.workdirs)
+        return items
 
     @property
     def is_general(self) -> bool:

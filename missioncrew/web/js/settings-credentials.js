@@ -1310,6 +1310,8 @@ function toggleChannelCredentialsPopover(event) {
   event?.stopPropagation();
   if (!channelCredPopChannel && typeof closeChannelTasksPopover === "function")
     closeChannelTasksPopover();
+  if (!channelCredPopChannel && typeof closeChannelWorkdirsPopover === "function")
+    closeChannelWorkdirsPopover();
   if (channelCredPopChannel) {
     closeChannelCredentialsPopover();
     return;

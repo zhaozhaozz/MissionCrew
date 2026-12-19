@@ -148,14 +148,15 @@ def is_channel_default_workdir_exclusive(
     if store is None:
         return True
     for other in store.list_channels():
-        if other.id == channel_id or not other.workdir:
+        if other.id == channel_id:
             continue
-        try:
-            other_path = Path(other.workdir).expanduser().resolve()
-        except OSError:
-            continue
-        if _paths_overlap(other_path, resolved):
-            return False
+        for other_raw in other.all_workdirs():
+            try:
+                other_path = Path(other_raw).expanduser().resolve()
+            except OSError:
+                continue
+            if _paths_overlap(other_path, resolved):
+                return False
     for project in store.list_projects():
         for repo in project.repos:
             if not repo.path:

@@ -464,20 +464,24 @@ def chat_log(channel: str = typer.Argument("general"),
 def chat_channels(create: Optional[str] = typer.Option(None, help="创建频道名"),
                   project: Optional[str] = typer.Option(None, "-p", "--project",
                                                         help="所属项目(创建时必填)"),
-                  workdir: Optional[str] = typer.Option(None, help="执行工作目录")):
+                  workdir: Optional[list[str]] = typer.Option(
+                      None, help="执行工作目录(可重复指定多个)")):
     store = _store()
     if create:
         if not project or store.get_project(project) is None:
             raise typer.BadParameter("创建频道必须用 --project 指定已存在的项目")
         cid = f"{project}:{channel_short_id(create)}"
         store.put_channel(Channel(id=cid, name=create, project_id=project,
-                                  workdir=workdir))
+                                  workdirs=workdir or []))
         typer.echo(f"频道已创建: {cid}")
         return
     for c in store.list_channels(project):
         extra = [f"项目={c.project_id}"]
-        if c.workdir:
-            extra.append(f"工作目录={c.workdir}")
+        bound = c.all_workdirs()
+        if len(bound) > 1:
+            extra.append(f"工作目录={','.join(bound)}")
+        elif bound:
+            extra.append(f"工作目录={bound[0]}")
         typer.echo(f"# {c.id:<20} {c.name}  {' '.join(extra)}")
 
 

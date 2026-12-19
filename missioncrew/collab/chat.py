@@ -42,6 +42,7 @@ from .github import github_env
 from .documents import (document_resource_url, library_for,
                         normalize_document_resource_urls)
 from .guidelines import effective_guidelines
+from .repo_browser import inspect_channel_workdir
 from .skills import effective_skills
 from .resource_urls import (channel_resource_url, dashboard_resource_url,
                             guideline_resource_url, missioncrew_project_url,
@@ -312,7 +313,7 @@ Discipline:
 On-demand queries:
 """ + _RUN_QUERY_RULE + """\
 - Other channels are not in your context: to check whether a channel was dispatched or how it is progressing, call `channel.runs.list` / `channel.history` with `channel` once; do not poll on them.
-- The channel list is not in your context; query it with `channel.list`. The workdir of `channel.create` must be a project repository path or a subdirectory of one; a new channel starts empty, so post the task brief into it with `message.publish` and name the executor in `mentions`.
+- The channel list is not in your context; query it with `channel.list`. The workdir(s) of `channel.create` / `channel.update` must be project repository paths, subdirectories, or linked git worktrees of project repositories (multiple paths can be registered via `workdirs` / `add_workdirs`); a new channel starts empty, so post the task brief into it with `message.publish` and name the executor in `mentions`.
 """ + _MANUAL_RULE + """\
 Collaboration chain budget: a single collaboration chain in this project allows at most {max_runs} agent runs, and the `chain_budget` in the `message.publish` result shows how many are used. This is only a total cap against runaway loops and does not limit dispatch depth; break down, assign, review and drive the work autonomously within the budget.
 """
@@ -329,7 +330,7 @@ Discipline:
 On-demand queries:
 """ + _RUN_QUERY_RULE + """\
 - Other channels are not in your context: to see how work in another channel is going, call `channel.runs.list` / `channel.history` with `channel` once; do not poll on them.
-- The channel list is not in your context; query it with `channel.list`. The workdir of `channel.create` must be a project repository path or a subdirectory of one; a new channel starts empty: a human mentions the roles that should work there, or you mention yourself there to work in it.
+- The channel list is not in your context; query it with `channel.list`. The workdir(s) of `channel.create` / `channel.update` must be project repository paths, subdirectories, or linked git worktrees of project repositories (multiple paths can be registered via `workdirs` / `add_workdirs`); a new channel starts empty: a human mentions the roles that should work there, or you mention yourself there to work in it.
 """ + _MANUAL_RULE
 
 # 主控的项目清单:附在公共区块末尾但不参与版本哈希,差异经本轮输入提示
@@ -1803,20 +1804,84 @@ class ChatEngine:
         缺失的绑定路径供上下文提示。不能静默 mkdir 重建绑定目录:主仓内重建的
         空目录会让 Agent 的 git 命令落到主仓当前分支。"""
         default = mc_home() / "channels" / channel.id
-        bound = Path(channel.workdir) if channel.workdir else None
+        bound = Path(channel.workdir).expanduser() if channel.workdir else None
         if bound is not None and bound.is_dir():
             return bound, None
         default.mkdir(parents=True, exist_ok=True)
         return default, bound
 
+    @staticmethod
+    def _format_channel_workdirs_section(
+            workdir: Path, missing_workdir: Optional[Path],
+            channel: Channel, project) -> str:
+        """拼接频道工作目录说明:多目录或已登记 git worktree 时列清路径与分支。"""
+        section = WORKDIR_SECTION.format(workdir=workdir)
+        if missing_workdir is not None:
+            section += "\n" + MISSING_WORKDIR_NOTICE.format(
+                bound=missing_workdir, workdir=workdir)
+        bound = channel.all_workdirs()
+        if not bound:
+            return section
+        repos = project.repos if project else ()
+        project_id = project.id if project else ""
+        inspected = [
+            inspect_channel_workdir(
+                item, repos, project_id=project_id,
+                include_status=False, is_primary=(idx == 0))
+            for idx, item in enumerate(bound)
+        ]
+
+        def _tags(info: dict) -> str:
+            tags: list[str] = []
+            if info["is_primary"]:
+                tags.append("primary")
+            if not info["exists"]:
+                tags.append("missing on disk")
+            else:
+                if info["is_worktree"]:
+                    tags.append("git worktree")
+                elif info["is_git"]:
+                    tags.append("git checkout")
+                if info["branch"]:
+                    tags.append(f"branch `{info['branch']}`")
+                elif info["detached"] and info["head_short"]:
+                    tags.append(f"detached `{info['head_short']}`")
+                if info["repo_name"]:
+                    tags.append(f"repo `{info['repo_name']}`")
+            return ", ".join(tags)
+
+        if len(inspected) == 1:
+            only = inspected[0]
+            if only["exists"] and only["is_worktree"]:
+                extra = []
+                if only["branch"]:
+                    extra.append(f"branch `{only['branch']}`")
+                elif only["detached"] and only["head_short"]:
+                    extra.append(f"detached `{only['head_short']}`")
+                if only["repo_name"]:
+                    extra.append(f"repo `{only['repo_name']}`")
+                detail = (", " + ", ".join(extra)) if extra else ""
+                section += (
+                    f"\nRegistered channel worktree: `{only['path']}` "
+                    f"(git worktree{detail}; reuse it instead of creating a duplicate)."
+                )
+            return section
+
+        lines = [
+            "Channel registered workdirs (shared across roles in this channel; "
+            "reuse existing worktrees here instead of creating duplicates, and "
+            "register/remove worktrees via `channel.update`):"
+        ]
+        for info in inspected:
+            tag_text = _tags(info)
+            suffix = f" [{tag_text}]" if tag_text else ""
+            lines.append(f"- `{info['path']}`{suffix}")
+        return section + "\n" + "\n".join(lines)
+
     def _assemble(self, channel: Channel, role: Role, backend, msg_id: int,
                   run_id: int = 0,
                   merged_ids: Sequence[int] = ()) -> ExecutionConfig:
         workdir, missing_workdir = self._resolve_workdir(channel)
-        workdir_section = WORKDIR_SECTION.format(workdir=workdir)
-        if missing_workdir is not None:
-            workdir_section += "\n" + MISSING_WORKDIR_NOTICE.format(
-                bound=missing_workdir, workdir=workdir)
 
         project_section = ""
         tool_section = ""
@@ -1831,11 +1896,17 @@ class ChatEngine:
         repos_line = ""
         documents_dir = "(no workspace for this run)"
         temp_dir = "a location in the current working directory that follows project conventions"
-        # 频道当前工作目录(含平台默认目录)以及存在的频道级共享目录都一并纳入目录清单
+        # 频道当前工作目录(含平台默认目录)、全部已登记目录以及频道级共享目录都一并纳入授权目录
         channel_extra_dirs: list[str] = []
         resolved_workdir = str(workdir.resolve())
         if resolved_workdir:
             channel_extra_dirs.append(resolved_workdir)
+        for registered in channel.all_workdirs():
+            candidate = Path(registered).expanduser()
+            if candidate.is_dir():
+                resolved_reg = str(candidate.resolve())
+                if resolved_reg not in channel_extra_dirs:
+                    channel_extra_dirs.append(resolved_reg)
         for shared_dir in (channel_uploads_dir(channel.project_id or "", channel.id),
                            channel_page_context_dir(channel.project_id or "",
                                                     channel.id)):
@@ -1929,6 +2000,9 @@ class ChatEngine:
                 if (project.controls_platform(role.id)
                         and not self._manual_only_role(project, role)):
                     orchestrator_section = self._orchestrator_section(project)
+
+        workdir_section = self._format_channel_workdirs_section(
+            workdir, missing_workdir, channel, project)
 
         # 有主控时只有主控是"控制方";无主控时每个角色都是
         is_orchestrator = bool(project and project.controls_platform(role.id))
@@ -2456,11 +2530,23 @@ class ChatEngine:
                  f"- {r.name or r.id}: {r.path or '(no local path)'}"
                  + (f" (git remote {r.remote})" if r.remote else ""))
         for c in self.store.list_channels(project.id, include_archived=False):
+            bound = c.all_workdirs()
+            if len(bound) > 1:
+                items = [
+                    p + (" (missing)" if not Path(p).expanduser().is_dir() else "")
+                    for p in bound
+                ]
+                wd_part = "; workdirs " + ", ".join(items)
+            elif bound:
+                p = bound[0]
+                wd_part = (f"; workdir {p}"
+                           + (" (directory no longer exists)"
+                              if not Path(p).expanduser().is_dir() else ""))
+            else:
+                wd_part = ""
             _add("channel", _short(c.id),
                  f"- {_short(c.id)} (#{c.name}): {c.purpose or 'no purpose given'}"
-                 + (f"; workdir {c.workdir}"
-                    + (" (directory no longer exists)" if not Path(c.workdir).is_dir() else "")
-                    if c.workdir else "")
+                 + wd_part
                  + f"; Web {channel_resource_url(project.id, c.id)}")
         for b in self.store.list_boards(project.id):
             body = (f"data source {b.source}, {len(b.filters)} filter columns"

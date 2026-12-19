@@ -132,15 +132,19 @@ class ChannelCreate(BaseModel):
     name: str = ""
     project_id: Optional[str] = None
     workdir: Optional[str] = None
+    workdirs: Optional[list[str]] = None
     purpose: str = ""
     actor_role_id: Optional[str] = None
 
 
 class ChannelUpdate(BaseModel):
-    # None = 保留;workdir 传空字符串 = 改回平台内置工作区
+    # None = 保留;workdir 传空字符串或 workdirs 传空列表 = 改回平台内置工作区
     name: Optional[str] = None
     purpose: Optional[str] = None
     workdir: Optional[str] = None
+    workdirs: Optional[list[str]] = None
+    add_workdirs: Optional[list[str]] = None
+    remove_workdirs: Optional[list[str]] = None
 
 
 class ContentChannelInput(BaseModel):

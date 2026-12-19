@@ -13,7 +13,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
+
+from .resource_urls import repo_resource_url
 
 # 预览与差异大小上限,避免大文件或巨型 lockfile 拖垮接口与浏览器
 MAX_PREVIEW_BYTES = 1024 * 1024        # 默认 1 MB
@@ -2340,4 +2342,313 @@ def fetch_repo_git(resource_path: str, *,
         "up_to_date": len(updated_refs) == 0,
         "duration_ms": duration_ms,
         "output": cleaned_output[:4000],
+    }
+
+
+def _resolve_git_path(base: Path, raw: str) -> Path:
+    path = Path(raw)
+    if not path.is_absolute():
+        path = base / path
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _inspect_git_dir_meta(target: Path) -> Optional[dict[str, Any]]:
+    """探测目录所属 Git 仓元信息(toplevel、git_dir、common_dir、是否 linked worktree)。"""
+    proc = _run_git(
+        target,
+        ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir",
+         "--is-inside-work-tree"],
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if len(lines) < 4 or lines[3].lower() != "true":
+        return None
+    try:
+        toplevel = Path(lines[0]).resolve()
+    except OSError:
+        return None
+    git_dir = _resolve_git_path(target, lines[1])
+    common_dir = _resolve_git_path(target, lines[2])
+    is_worktree = git_dir != common_dir and git_dir.is_relative_to(common_dir)
+    return {
+        "toplevel": toplevel,
+        "git_dir": git_dir,
+        "common_dir": common_dir,
+        "is_worktree": is_worktree,
+    }
+
+
+def _quick_git_branch(target: Path) -> tuple[str, str, bool]:
+    """轻量读取当前分支与短提交号(不扫描工作区脏状态),供 Prompt 装配使用。"""
+    proc = _run_git(target, ["symbolic-ref", "--short", "-q", "HEAD"], timeout=5)
+    head_proc = _run_git(target, ["rev-parse", "--short", "HEAD"], timeout=5)
+    head_short = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip(), head_short, False
+    return "", head_short, bool(head_short)
+
+
+def _quick_git_status(target: Path) -> dict[str, Any]:
+    """一次 git status --porcelain=v2 --branch 读取分支、短提交与未提交变更数。"""
+    proc = _run_git(target, ["status", "--porcelain=v2", "--branch"], timeout=5)
+    if proc.returncode != 0:
+        branch, head_short, detached = _quick_git_branch(target)
+        return {
+            "branch": branch,
+            "head_short": head_short,
+            "detached": detached,
+            "dirty": False,
+            "changes_count": 0,
+        }
+    branch = ""
+    head_short = ""
+    detached = False
+    changes_count = 0
+    for line in proc.stdout.splitlines():
+        if line.startswith("# branch.oid "):
+            oid = line[len("# branch.oid "):].strip()
+            if oid and oid != "(initial)":
+                head_short = oid[:7]
+        elif line.startswith("# branch.head "):
+            head = line[len("# branch.head "):].strip()
+            if head == "(detached)":
+                detached = True
+                branch = ""
+            elif head:
+                branch = head
+        elif line and not line.startswith("# "):
+            changes_count += 1
+    return {
+        "branch": branch,
+        "head_short": head_short,
+        "detached": detached,
+        "dirty": changes_count > 0,
+        "changes_count": changes_count,
+    }
+
+
+def _worktree_registered_in_repo(repo_toplevel: Path, wt_root: Path) -> bool:
+    """确认 wt_root 真实登记在 repo_toplevel 的 git worktree 列表里(防止伪造 .git 文件)。"""
+    stub = DiscoveredGitRepo(
+        rel_path="", abs_path=repo_toplevel, toplevel=repo_toplevel)
+    for wt in list_repo_worktrees(stub, include_status=False):
+        if not wt["exists"] or wt["bare"]:
+            continue
+        try:
+            if Path(wt["path"]).resolve() == wt_root:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def match_project_workdir(
+        project_repos: Sequence[Any],
+        target_path: Path) -> Optional[dict[str, Any]]:
+    """把本地目录匹配到所属的项目代码仓:
+
+    1. 若目录位于某个项目 Git 仓的合法 linked worktree 内(无论该 worktree 在仓内
+       ``.worktrees/`` 还是仓外兄弟目录),优先识别为该仓的 worktree;
+    2. 否则若目录位于某个项目本地路径或其子目录内,返回该资源与相对路径;
+    3. 均不匹配返回 None。
+    """
+    try:
+        resolved = target_path.expanduser().resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_dir():
+        return None
+
+    git_meta = _inspect_git_dir_meta(resolved)
+    # 1. 优先识别 linked git worktree,避免仓内 .worktrees/<name> 被当成主仓普通子目录
+    if git_meta is not None and git_meta["is_worktree"]:
+        wt_root: Path = git_meta["toplevel"]
+        target_common = str(git_meta["common_dir"])
+        for resource in project_repos:
+            raw_path = (resource if isinstance(resource, str)
+                        else (getattr(resource, "path", "") or ""))
+            if not raw_path:
+                continue
+            res_id = (Path(raw_path).name or "repo" if isinstance(resource, str)
+                      else (getattr(resource, "id", "") or Path(raw_path).name or "repo"))
+            res_name = (res_id if isinstance(resource, str)
+                        else (getattr(resource, "name", "") or res_id))
+            res_root = Path(raw_path).expanduser()
+            if not res_root.is_dir():
+                continue
+            try:
+                res_root = res_root.resolve()
+            except OSError:
+                continue
+            # 快速路径:资源根自身就是 git 仓
+            if (res_root / ".git").exists():
+                if _git_common_dir(res_root) == target_common:
+                    if _worktree_registered_in_repo(res_root, wt_root):
+                        rel = ("" if resolved == wt_root
+                               else resolved.relative_to(wt_root).as_posix())
+                        return {
+                            "repo_id": res_id,
+                            "repo_name": res_name,
+                            "rel_path": rel,
+                            "browse_worktree": str(wt_root),
+                            "is_worktree": True,
+                            "git_meta": git_meta,
+                        }
+                continue
+            # 回退路径:资源目录本身不是 git 仓,但包含嵌套子 git 仓
+            seen_common: set[str] = set()
+            for repo in discover_git_repos(res_root):
+                key = repo.common_dir or str(repo.toplevel)
+                if key in seen_common:
+                    continue
+                seen_common.add(key)
+                if repo.common_dir == target_common:
+                    if _worktree_registered_in_repo(repo.toplevel, wt_root):
+                        rel = ("" if resolved == wt_root
+                               else resolved.relative_to(wt_root).as_posix())
+                        return {
+                            "repo_id": res_id,
+                            "repo_name": res_name,
+                            "rel_path": rel,
+                            "browse_worktree": str(wt_root),
+                            "is_worktree": True,
+                            "git_meta": git_meta,
+                        }
+
+    # 2. 匹配项目代码仓路径或其子目录(多仓嵌套时选路径最长/最具体的那个)
+    best: Optional[tuple[int, str, str, Path]] = None
+    for resource in project_repos:
+        raw_path = (resource if isinstance(resource, str)
+                    else (getattr(resource, "path", "") or ""))
+        if not raw_path:
+            continue
+        res_id = (Path(raw_path).name or "repo" if isinstance(resource, str)
+                  else (getattr(resource, "id", "") or Path(raw_path).name or "repo"))
+        res_name = (res_id if isinstance(resource, str)
+                    else (getattr(resource, "name", "") or res_id))
+        res_root = Path(raw_path).expanduser()
+        if not res_root.is_dir():
+            continue
+        try:
+            res_root = res_root.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(res_root):
+            depth = len(res_root.parts)
+            if best is None or depth > best[0]:
+                best = (depth, res_id, res_name, res_root)
+    if best is not None:
+        _, res_id, res_name, res_root = best
+        rel = "" if resolved == res_root else resolved.relative_to(res_root).as_posix()
+        return {
+            "repo_id": res_id,
+            "repo_name": res_name,
+            "rel_path": rel,
+            "browse_worktree": "",
+            "is_worktree": bool(git_meta and git_meta["is_worktree"]),
+            "git_meta": git_meta,
+        }
+    return None
+
+
+def is_allowed_project_workdir(
+        project_repos: Sequence[Any], target_path: Path) -> bool:
+    """校验目录是否是项目代码仓、其子目录或其关联的合法 git worktree。"""
+    return match_project_workdir(project_repos, target_path) is not None
+
+
+def inspect_channel_workdir(
+        path_str: str,
+        project_repos: Sequence[Any],
+        *,
+        project_id: str = "",
+        include_status: bool = True,
+        is_primary: bool = False) -> dict[str, Any]:
+    """只读探测一条频道已登记工作目录的存在性、Git/Worktree 状态与代码仓归属。"""
+    raw = str(path_str or "").strip()
+    candidate = Path(raw).expanduser()
+    exists = bool(raw) and candidate.is_dir()
+    name = candidate.name or raw
+    if not exists:
+        return {
+            "path": raw,
+            "name": name,
+            "is_primary": is_primary,
+            "exists": False,
+            "is_git": False,
+            "is_worktree": False,
+            "worktree_root": "",
+            "branch": "",
+            "head_short": "",
+            "detached": False,
+            "dirty": False,
+            "changes_count": 0,
+            "repo_id": "",
+            "repo_name": "",
+            "rel_path": "",
+            "browse_worktree": "",
+            "resource_url": "",
+        }
+    resolved = candidate.resolve()
+    matched = match_project_workdir(project_repos, resolved)
+    git_meta = (matched["git_meta"] if matched is not None
+                else _inspect_git_dir_meta(resolved))
+    is_git = git_meta is not None
+    is_worktree = bool(git_meta and git_meta["is_worktree"])
+    worktree_root = str(git_meta["toplevel"]) if is_worktree and git_meta else ""
+    if is_git:
+        if include_status:
+            status = _quick_git_status(resolved)
+        else:
+            branch, head_short, detached = _quick_git_branch(resolved)
+            status = {
+                "branch": branch,
+                "head_short": head_short,
+                "detached": detached,
+                "dirty": False,
+                "changes_count": 0,
+            }
+    else:
+        status = {
+            "branch": "",
+            "head_short": "",
+            "detached": False,
+            "dirty": False,
+            "changes_count": 0,
+        }
+    repo_id = matched["repo_id"] if matched else ""
+    repo_name = matched["repo_name"] if matched else ""
+    rel_path = matched["rel_path"] if matched else ""
+    browse_wt = matched["browse_worktree"] if matched else ""
+    url = ""
+    if project_id and repo_id:
+        try:
+            url = repo_resource_url(
+                project_id, repo_id, rel_path or None,
+                worktree=browse_wt or None)
+        except ValueError:
+            url = ""
+    return {
+        "path": raw,
+        "name": name,
+        "is_primary": is_primary,
+        "exists": True,
+        "is_git": is_git,
+        "is_worktree": is_worktree,
+        "worktree_root": worktree_root,
+        "branch": status["branch"],
+        "head_short": status["head_short"],
+        "detached": status["detached"],
+        "dirty": status["dirty"],
+        "changes_count": status["changes_count"],
+        "repo_id": repo_id,
+        "repo_name": repo_name,
+        "rel_path": rel_path,
+        "browse_worktree": browse_wt,
+        "resource_url": url,
     }

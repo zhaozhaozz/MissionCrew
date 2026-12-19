@@ -56,7 +56,7 @@ For example:
 
 ### Channels
 
-The source of truth for channels and messages is the platform database. A channel stores its purpose, working directory, and archive state; its latest activity time is computed live by the platform from the message table. A channel URL opens the project chat page and selects the corresponding channel. The name, purpose and working directory can be changed with "编辑频道" (Edit channel) in the "•••" menu of the channel's sidebar entry, or by a role with `channel.update`; a new working directory takes effect from that channel's next run. Archived and page-conversation channels cannot be changed.
+The source of truth for channels and messages is the platform database. A channel stores its purpose, registered working directories (`workdirs`, with the first entry as the primary execution `workdir`), and archive state; its latest activity time is computed live by the platform from the message table. A channel URL opens the project chat page and selects the corresponding channel. The name, purpose and working directories can be changed with "编辑频道" (Edit channel) in the "•••" menu of the channel's sidebar entry, and roles can register or unregister directories and git worktrees across multiple repositories with `channel.update` (`add_workdirs` / `workdirs` / `remove_workdirs`); updates take effect from that channel's next run and enter both the prompt list and allowed directories. The "工作区 N" popover in the channel header calls `GET /api/chat/channels/<channel-id>/workdirs` on demand to inspect each directory's branch, dirty changes and owning project repository read-only and open the repository/diff drawer; before archiving or deleting a channel, the UI also checks for remaining linked worktrees on disk and reminds the user to clean them up (the platform never deletes worktrees from disk). Archived and page-conversation channels cannot be changed.
 
 A channel name can use `/` for grouping: `backend/api` appears in the sidebar as `api` under a collapsible `backend` group. Only the first `/` splits, giving a single level, and the expanded/collapsed state is kept in the browser; page-conversation channels are not grouped. Grouping only affects the sidebar, and a channel id still contains only letters, digits, underscores and hyphens: when a channel is created from the web UI or the CLI, a `/` in the name becomes a hyphen (`backend/api` gets the id `backend-api`); the orchestrator supplies its own id to `channel.create`, and renaming a channel never changes its id.
 
@@ -72,6 +72,7 @@ Main APIs:
 
 - `GET /api/chat/channels`
 - `POST /api/chat/channels`
+- `GET /api/chat/channels/<channel-id>/workdirs`
 - `GET /api/chat/<channel-id>/messages`
 - `POST /api/chat/<channel-id>/messages`
 - `POST /api/chat/<channel-id>/stop`

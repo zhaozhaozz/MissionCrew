@@ -266,6 +266,23 @@ function toggleChannelHead() {
   applyChannelHeadState();
 }
 
+function channelWorkdirsList(channel) {
+  if (!channel) return [];
+  if (Array.isArray(channel.workdirs) && channel.workdirs.length) return channel.workdirs;
+  return channel.workdir ? [channel.workdir] : [];
+}
+
+function renderChannelMetaWorkdirs(workdirs) {
+  if (!workdirs.length) return `<code>平台内置工作区</code>`;
+  const chips = workdirs.map((path, idx) =>
+    `<button type="button" class="channel-meta-workdir-link" ` +
+    `onclick="toggleChannelWorkdirsPopover(event, true)" title="点击查看状态、代码与 Diff">` +
+    `${workdirs.length > 1 && idx === 0 ? `<span class="channel-workdir-badge is-primary">主</span> ` : ""}` +
+    `<code>${esc(path)}</code></button>`
+  ).join(" · ");
+  return `<span class="channel-meta-workdirs">${chips}</span>`;
+}
+
 function renderChannelState() {
   const channel = projChannels().find(item => item.id === currentChan);
   const archived = Boolean(channel?.archived);
@@ -273,9 +290,10 @@ function renderChannelState() {
   head.hidden = !channel;
   if (channel) {
     const displayName = channel.name || channel.id;
+    const workdirs = channelWorkdirsList(channel);
     const headSig = JSON.stringify([
       channel.id, displayName, channelIsGeneral(channel), channelIsContent(channel),
-      archived, channel.purpose || "", channel.workdir || "", channel.created_by_role_id || "",
+      archived, channel.purpose || "", workdirs, channel.created_by_role_id || "",
     ]);
     if (head.dataset.headSig !== headSig) {
       head.dataset.headSig = headSig;
@@ -290,6 +308,9 @@ function renderChannelState() {
           <button class="channel-tasks-btn channel-callbacks-btn" id="channel-callbacks-btn"
             type="button" hidden aria-haspopup="dialog"
             onclick="openChannelCallbacks(event)"></button>
+          <button class="channel-tasks-btn channel-workdirs-btn" id="channel-workdirs-btn"
+            type="button" hidden aria-haspopup="dialog" aria-controls="channel-workdirs-pop"
+            aria-expanded="false" onclick="toggleChannelWorkdirsPopover(event)"></button>
           <button class="channel-tasks-btn channel-credentials-btn" id="channel-credentials-btn"
             type="button" hidden aria-haspopup="dialog" aria-controls="channel-credentials-pop"
             aria-expanded="false" onclick="toggleChannelCredentialsPopover(event)"></button>
@@ -300,7 +321,7 @@ function renderChannelState() {
         </div>
         <div class="channel-meta" id="channel-meta">
           <span><b>用途</b>${esc(channel.purpose || "未说明")}</span>
-          <span><b>工作目录</b><code>${esc(channel.workdir || "平台内置工作区")}</code></span>
+          <span><b>工作目录</b>${renderChannelMetaWorkdirs(workdirs)}</span>
           <span><b>创建者</b>${esc(channel.created_by_role_id ? "@" + channel.created_by_role_id : "human/platform")}</span>
         </div>`;
       applyChannelHeadState();
@@ -310,6 +331,7 @@ function renderChannelState() {
     delete head.dataset.headSig;
   }
   renderChannelTasks();
+  renderChannelWorkdirs();
   renderChannelCallbacksButton();
   if (typeof renderChannelCredentials === "function") renderChannelCredentials();
   const banner = document.getElementById("channel-archive-banner");
@@ -368,8 +390,170 @@ function toggleChannelTasksPopover(event) {
   event?.stopPropagation();   // 标题行本身的点击是展开/收起频道信息
   if (!channelTasksPopChannel && typeof closeChannelCredentialsPopover === "function")
     closeChannelCredentialsPopover();
+  if (!channelTasksPopChannel) closeChannelWorkdirsPopover();
   channelTasksPopChannel = channelTasksPopChannel ? null : currentChan;
   renderChannelTasks();
+}
+
+/* ---- 频道已登记工作目录 / Worktree 弹层(按需探测,不进 8s 轮询) ---- */
+let channelWorkdirsPopChannel = null;
+let channelWorkdirsState = { channelId: null, loading: false, error: "", data: null };
+let channelWorkdirsToken = 0;
+
+function toggleChannelWorkdirsPopover(event, forceOpen = false) {
+  event?.stopPropagation();
+  if (channelWorkdirsPopChannel === currentChan && !forceOpen) {
+    closeChannelWorkdirsPopover();
+    return;
+  }
+  closeChannelTasksPopover();
+  if (typeof closeChannelCredentialsPopover === "function") closeChannelCredentialsPopover();
+  channelWorkdirsPopChannel = currentChan;
+  renderChannelWorkdirs();
+  void refreshChannelWorkdirs(currentChan);
+}
+
+function closeChannelWorkdirsPopover() {
+  if (!channelWorkdirsPopChannel) return;
+  channelWorkdirsPopChannel = null;
+  renderChannelWorkdirs();
+}
+
+async function refreshChannelWorkdirs(channelId = currentChan) {
+  if (!channelId) return;
+  const token = ++channelWorkdirsToken;
+  channelWorkdirsState = {
+    channelId,
+    loading: true,
+    error: "",
+    data: channelWorkdirsState.channelId === channelId ? channelWorkdirsState.data : null,
+  };
+  renderChannelWorkdirs();
+  try {
+    const data = await api("GET", `/api/chat/channels/${encodeURIComponent(channelId)}/workdirs`);
+    if (token !== channelWorkdirsToken) return;
+    channelWorkdirsState = { channelId, loading: false, error: "", data };
+  } catch (err) {
+    if (token !== channelWorkdirsToken) return;
+    channelWorkdirsState = {
+      channelId,
+      loading: false,
+      error: err?.detail || "读取频道工作目录失败",
+      data: null,
+    };
+  }
+  renderChannelWorkdirs();
+}
+
+function openChannelWorkdirPreview(index) {
+  const item = channelWorkdirsState.data?.workdirs?.[index];
+  if (!item || !item.repo_id || typeof openRepoPreviewDrawer !== "function") return;
+  closeChannelWorkdirsPopover();
+  void openRepoPreviewDrawer({
+    projectId: currentProject,
+    repoId: item.repo_id,
+    path: item.rel_path || "",
+    worktree: item.browse_worktree || "",
+  });
+}
+
+async function removeChannelWorkdirFromPop(index) {
+  const item = channelWorkdirsState.data?.workdirs?.[index];
+  const channelId = currentChan;
+  if (!item || !channelId) return;
+  if (!await uiConfirm(
+    `从频道工作目录清单中注销 ${item.path}？这不会删除磁盘上的目录或 git worktree。`,
+    "移除登记")) return;
+  await api("PATCH", `/api/chat/channels/${encodeURIComponent(channelId)}`, {
+    remove_workdirs: [item.path],
+  });
+  await loadOverview();
+  renderSidebar();
+  if (channelWorkdirsPopChannel === channelId) void refreshChannelWorkdirs(channelId);
+  toast("已从频道移除该工作目录", "success");
+}
+
+function renderChannelWorkdirs() {
+  const button = document.getElementById("channel-workdirs-btn");
+  const pop = document.getElementById("channel-workdirs-pop");
+  const channel = projChannels().find(item => item.id === currentChan);
+  const workdirs = channelWorkdirsList(channel);
+  if (channelWorkdirsPopChannel && (channelWorkdirsPopChannel !== currentChan
+      || currentTab !== "chat" || !workdirs.length || !button))
+    channelWorkdirsPopChannel = null;
+  const opened = Boolean(channelWorkdirsPopChannel);
+  if (button) {
+    const hidden = !workdirs.length;
+    if (button.hidden !== hidden) button.hidden = hidden;
+    const html = `工作区 <b>${workdirs.length}</b>`;
+    if (button.innerHTML !== html) button.innerHTML = html;
+    const title = `已登记 ${workdirs.length} 个工作目录 / Worktree，点击查看状态与 Diff`;
+    if (button.title !== title) button.title = title;
+    button.classList.toggle("active", opened);
+    if (button.getAttribute?.("aria-expanded") !== String(opened))
+      button.setAttribute("aria-expanded", String(opened));
+  }
+  if (!pop) return;
+  pop.hidden = !opened;
+  if (!opened) { pop.innerHTML = ""; return; }
+  placeChannelTasksPopover(pop, button);
+  const editable = Boolean(channel && !channel.archived && !channelIsContent(channel));
+  const state = channelWorkdirsState.channelId === currentChan
+    ? channelWorkdirsState
+    : { loading: true, error: "", data: null };
+  const items = state.data?.workdirs || [];
+  let body = "";
+  if (state.loading && !items.length) {
+    body = `<div class="empty">正在探测目录与 Git 状态…</div>`;
+  } else if (state.error) {
+    body = `<div class="empty">${esc(state.error)}</div>`;
+  } else if (!items.length) {
+    body = `<div class="empty">当前频道使用平台内置工作区</div>`;
+  } else {
+    body = items.map((item, idx) => {
+      const badges = [];
+      if (item.is_primary) badges.push(`<span class="channel-workdir-badge is-primary">主目录</span>`);
+      if (!item.exists) {
+        badges.push(`<span class="channel-workdir-badge is-missing">目录缺失</span>`);
+      } else {
+        if (item.is_worktree) badges.push(`<span class="channel-workdir-badge is-wt">worktree</span>`);
+        if (item.branch) badges.push(`<span class="channel-workdir-badge">${esc(item.branch)}</span>`);
+        else if (item.detached && item.head_short)
+          badges.push(`<span class="channel-workdir-badge">@${esc(item.head_short)}</span>`);
+        if (item.dirty)
+          badges.push(`<span class="channel-workdir-badge is-dirty">${item.changes_count} 项变更</span>`);
+      }
+      const actions = [];
+      if (item.exists && item.repo_id && typeof openRepoPreviewDrawer === "function") {
+        actions.push(`<button class="ghost compact" type="button" ` +
+          `onclick="openChannelWorkdirPreview(${idx})">浏览 / Diff</button>`);
+      }
+      if (editable) {
+        actions.push(`<button class="ghost compact" type="button" ` +
+          `onclick="removeChannelWorkdirFromPop(${idx})">移除</button>`);
+      }
+      return `
+        <div class="channel-workdir-item${item.exists ? "" : " is-missing"}">
+          <div class="channel-workdir-head">
+            <span class="channel-workdir-name">${esc(item.repo_name || item.name)}</span>
+            ${badges.join("")}
+            ${actions.length ? `<span class="channel-workdir-actions">${actions.join("")}</span>` : ""}
+          </div>
+          <code class="channel-workdir-path">${esc(item.path)}</code>
+        </div>`;
+    }).join("");
+  }
+  pop.innerHTML = `
+    <div class="channel-tasks-pop-head">
+      <span class="channel-tasks-count">工作目录 (${workdirs.length})</span>
+      <button class="ghost compact" type="button" onclick="refreshChannelWorkdirs(currentChan)">
+        ${state.loading ? "刷新中…" : "刷新"}</button>
+      ${editable ? `<button class="ghost compact" type="button"
+        onclick="closeChannelWorkdirsPopover(); openChannelEditDialog(currentChan)">编辑</button>` : ""}
+      <button class="channel-tasks-close" type="button" aria-label="关闭"
+        onclick="closeChannelWorkdirsPopover()">×</button>
+    </div>
+    <div class="channel-workdirs-body">${body}</div>`;
 }
 
 function closeChannelTasksPopover() {
@@ -641,33 +825,97 @@ async function cancelChannelCallback(callbackId) {
   updateChannelCallbacks(currentChan, currentChannelCallbacks().filter(item => item.id !== callbackId));
 }
 
-function openChannelDialog() {
-  if (!currentProject) { uiAlert("请先创建/选择项目"); return; }
+let channelWorkdirDraft = [];
+
+function renderChannelWorkdirEditor(prefix) {
+  const listEl = document.getElementById(`${prefix}-workdir-list`);
+  if (!listEl) return;
+  if (!channelWorkdirDraft.length) {
+    listEl.innerHTML = `<div class="muted" style="font-size:12px">未登记外部目录（使用平台内置工作区）</div>`;
+    return;
+  }
+  listEl.innerHTML = channelWorkdirDraft.map((path, idx) => `
+    <div class="workdir-editor-row">
+      ${idx === 0
+        ? `<span class="channel-workdir-badge is-primary">主目录</span>`
+        : `<button class="ghost compact" type="button"
+             onclick="promoteChannelWorkdirRow('${prefix}', ${idx})">设为主</button>`}
+      <code>${esc(path)}</code>
+      <button class="ghost compact" type="button"
+        onclick="removeChannelWorkdirRow('${prefix}', ${idx})">移除</button>
+    </div>`).join("");
+}
+
+function addChannelWorkdirRow(prefix, value = "") {
+  const input = document.getElementById(`${prefix}-workdir`);
+  const path = String(value || input?.value || "").trim();
+  if (!path) return;
+  if (!channelWorkdirDraft.includes(path)) channelWorkdirDraft.push(path);
+  if (!value && input) input.value = "";
+  renderChannelWorkdirEditor(prefix);
+}
+
+function removeChannelWorkdirRow(prefix, idx) {
+  channelWorkdirDraft.splice(idx, 1);
+  renderChannelWorkdirEditor(prefix);
+}
+
+function promoteChannelWorkdirRow(prefix, idx) {
+  if (idx <= 0 || idx >= channelWorkdirDraft.length) return;
+  const [picked] = channelWorkdirDraft.splice(idx, 1);
+  channelWorkdirDraft.unshift(picked);
+  renderChannelWorkdirEditor(prefix);
+}
+
+function collectChannelWorkdirDraft(prefix) {
+  const pending = document.getElementById(`${prefix}-workdir`)?.value.trim() || "";
+  const list = [...channelWorkdirDraft];
+  if (pending && !list.includes(pending)) list.push(pending);
+  return list;
+}
+
+function buildWorkdirEditorHtml(prefix) {
   const repoOpts = (projObj()?.repos || []).filter(r => r.path).map(r =>
     `<option value="${esc(r.path)}">${esc(r.name || r.id)} — ${esc(r.path)}</option>`).join("");
+  return `
+    <div id="${prefix}-workdir-list" class="workdir-editor-list"></div>
+    ${repoOpts ? `<select id="${prefix}-workdir-sel"
+      onchange="if(this.value){addChannelWorkdirRow('${prefix}', this.value); this.value='';}">
+      <option value="">+ 从项目代码仓快速添加…</option>${repoOpts}</select>` : ""}
+    <div class="workdir-editor-add">
+      <input type="text" id="${prefix}-workdir" placeholder="输入本地目录或 worktree 路径，如 ~/code/myrepo"
+        onkeydown="if(event.key==='Enter'){event.preventDefault();addChannelWorkdirRow('${prefix}');}">
+      <button class="ghost compact" type="button" onclick="addChannelWorkdirRow('${prefix}')">+ 添加</button>
+    </div>`;
+}
+
+function openChannelDialog() {
+  if (!currentProject) { uiAlert("请先创建/选择项目"); return; }
+  channelWorkdirDraft = [];
   openFormDialog("新建频道", `
     <label>频道名(字母、数字、下划线、连字符;用 / 归入侧栏分组)</label>
     <input type="text" id="nc-id" placeholder="例如 backend-repo 或 backend/api">
     <label>频道用途/任务边界</label>
     <input type="text" id="nc-purpose" placeholder="例如：结算模块需求澄清与实现讨论">
-    <label>工作目录(可选;默认平台内置工作区)</label>
-    ${repoOpts ? `<select id="nc-workdir-sel" onchange="document.getElementById('nc-workdir').value=this.value">
-      <option value="">(平台内置工作区)</option>${repoOpts}</select>` : ""}
-    <input type="text" id="nc-workdir" placeholder="或直接输入路径 ~/code/myrepo" style="margin-top:6px">`,
+    <label>工作目录(可选，可登记多个目录或 git worktree;首项为主目录)</label>
+    ${buildWorkdirEditorHtml("nc")}`,
     `<button class="action" onclick="createChannel()">创建频道</button>
      <button class="ghost" onclick="fdlg.close()">取消</button>`);
+  renderChannelWorkdirEditor("nc");
   setTimeout(() => document.getElementById("nc-id")?.focus(), 60);
 }
 
 async function createChannel() {
   const name = document.getElementById("nc-id").value.trim();
   if (!name) { uiAlert("频道名不能为空"); return; }
+  const workdirs = collectChannelWorkdirDraft("nc");
   // id 由服务端按名称推导:`backend/api` 的 id 是 `backend-api`
   await api("POST", "/api/chat/channels", {
     name,
     project_id: currentProject,
     purpose: document.getElementById("nc-purpose").value.trim(),
-    workdir: document.getElementById("nc-workdir").value.trim() || null,
+    workdir: workdirs[0] || null,
+    workdirs,
   });
   fdlg.close();
   await loadOverview(); renderSidebar();
@@ -679,38 +927,59 @@ function openChannelEditDialog(id) {
   const channel = projChannels().find(item => item.id === id);
   if (!channel) return;
   document.querySelectorAll(".channel-actions-menu").forEach(item => { item.hidden = true; });
-  const repoOpts = (projObj()?.repos || []).filter(r => r.path).map(r =>
-    `<option value="${esc(r.path)}" ${r.path === channel.workdir ? "selected" : ""}>` +
-    `${esc(r.name || r.id)} — ${esc(r.path)}</option>`).join("");
+  channelWorkdirDraft = [...channelWorkdirsList(channel)];
   openFormDialog(`编辑频道 #${channel.name || channel.id}`, `
     <label>显示名称(group/topic 形式归入侧栏分组)</label>
     <input type="text" id="ec-name" value="${esc(channel.name || "")}">
     <label>频道用途/任务边界</label>
     <input type="text" id="ec-purpose" value="${esc(channel.purpose || "")}">
-    <label>工作目录(留空 = 平台内置工作区;从下一轮执行起生效)</label>
-    ${repoOpts ? `<select onchange="document.getElementById('ec-workdir').value=this.value">
-      <option value="">(平台内置工作区)</option>${repoOpts}</select>` : ""}
-    <input type="text" id="ec-workdir" value="${esc(channel.workdir || "")}"
-      placeholder="或直接输入路径 ~/code/myrepo" style="margin-top:6px">`,
+    <label>工作目录(可登记多个目录或 git worktree;留空 = 平台内置工作区;从下一轮执行起生效)</label>
+    ${buildWorkdirEditorHtml("ec")}`,
     `<button class="action" data-channel-id="${esc(channel.id)}"
        onclick="saveChannelEdit(this.dataset.channelId)">保存</button>
      <button class="ghost" onclick="fdlg.close()">取消</button>`);
+  renderChannelWorkdirEditor("ec");
 }
 
 async function saveChannelEdit(id) {
+  const workdirs = collectChannelWorkdirDraft("ec");
   await api("PATCH", `/api/chat/channels/${encodeURIComponent(id)}`, {
     name: document.getElementById("ec-name").value.trim(),
     purpose: document.getElementById("ec-purpose").value.trim(),
-    workdir: document.getElementById("ec-workdir").value.trim(),
+    workdirs,
   });
   fdlg.close();
   await loadOverview(); renderSidebar();
+  if (channelWorkdirsPopChannel === id) void refreshChannelWorkdirs(id);
   toast("频道已更新", "success");
 }
 
+async function channelWorktreeCleanupHint(id) {
+  const channel = projChannels().find(item => item.id === id);
+  if (!channelWorkdirsList(channel).length) return "";
+  try {
+    const data = await api("GET", `/api/chat/channels/${encodeURIComponent(id)}/workdirs`);
+    const wts = (data.workdirs || []).filter(item => item.exists && item.is_worktree);
+    if (!wts.length) return "";
+    const lines = wts.map(item => {
+      const tag = item.branch || (item.head_short ? `@${item.head_short}` : "worktree");
+      const dirty = item.dirty ? `（${item.changes_count} 项未提交变更）` : "";
+      return `• ${item.path} [${tag}]${dirty}`;
+    });
+    const dirtyTip = data.dirty_worktree_count
+      ? `（其中 ${data.dirty_worktree_count} 个仍有未提交变更）` : "";
+    return `\n\n注意：该频道仍登记了 ${wts.length} 个本地 Git Worktree${dirtyTip}：\n` +
+      `${lines.join("\n")}\n平台不会自动删除磁盘上的 worktree，请按需在终端或让 Agent 用 git worktree remove 清理。`;
+  } catch (e) {
+    return "";
+  }
+}
+
 async function deleteChannel(id) {
-  const message = `将频道 #${id} 移入项目回收站？Runtime 会话将停止；在回收站永久删除后将一并清除该频道的消息记录与专属文件。`;
-  if (!id || !await uiConfirm(message, "回收频道")) return;
+  if (!id) return;
+  const wtHint = await channelWorktreeCleanupHint(id);
+  const message = `将频道 #${id} 移入项目回收站？Runtime 会话将停止；在回收站永久删除后将一并清除该频道的消息记录与专属文件。${wtHint}`;
+  if (!await uiConfirm(message, "回收频道")) return;
   await api("DELETE", `/api/chat/channels/${id}`);
   discardChannelDraft(id);
   if (currentChan === id) currentChan = null;
@@ -720,7 +989,9 @@ async function deleteChannel(id) {
 }
 
 async function archiveChannel(id) {
-  if (!id || !await uiConfirm(`归档频道 #${id}？归档后频道只读，Agent 默认不会看到它。`, "归档频道")) return;
+  if (!id) return;
+  const wtHint = await channelWorktreeCleanupHint(id);
+  if (!await uiConfirm(`归档频道 #${id}？归档后频道只读，Agent 默认不会看到它。${wtHint}`, "归档频道")) return;
   const result = await api("POST", `/api/chat/channels/${id}/archive`);
   setConfigChatChannelArchived(id, true);
   await loadOverview();
@@ -763,6 +1034,9 @@ document.addEventListener("mousedown", event => {
   if (channelTasksPopChannel
       && !event.target.closest("#channel-tasks-pop, #channel-tasks-btn, dialog"))
     closeChannelTasksPopover();
+  if (channelWorkdirsPopChannel
+      && !event.target.closest("#channel-workdirs-pop, #channel-workdirs-btn, .channel-meta-workdir-link, dialog"))
+    closeChannelWorkdirsPopover();
   if (typeof isChannelCredentialsPopoverOpen === "function"
       && isChannelCredentialsPopoverOpen()
       && !event.target.closest("#channel-credentials-pop, #channel-credentials-btn, dialog"))

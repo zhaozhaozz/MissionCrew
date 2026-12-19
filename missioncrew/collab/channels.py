@@ -9,7 +9,8 @@ from __future__ import annotations
 import time
 from typing import Callable, Optional
 
-from ..core.models import Channel
+from ..core.models import (Channel, normalize_channel_workdirs,
+                           workdir_dedupe_key)
 from ..core.store import Store
 
 _UNSET = object()
@@ -50,11 +51,14 @@ def ensure_channel_archivable(store: Store, channel: Channel) -> None:
 
 def update_channel(store: Store, channel: Channel, *, actor: str,
                    name: Optional[str] = None, purpose: Optional[str] = None,
-                   workdir=_UNSET) -> list[str]:
+                   workdir=_UNSET, workdirs=_UNSET,
+                   add_workdirs=_UNSET, remove_workdirs=_UNSET) -> list[str]:
     """按给出的字段修改频道,返回实际变化的字段名。
 
-    workdir 不传 = 保留;传空值 = 改回平台内置工作区。调用方负责目录本身的
-    合法性(Agent 只能选项目代码仓,人类可填任意路径)。
+    workdir 不传 = 保留;传空值 = 改回平台内置工作区。支持用 workdirs 整体
+    替换登记的工作目录清单(首项即主 workdir),或用 add_workdirs/remove_workdirs
+    增量登记和移除。调用方负责目录本身的合法性(Agent 只能选项目代码仓或其
+    关联的 git worktree,人类可填任意路径)。
     """
     _ensure_editable(channel)
     changed = []
@@ -66,11 +70,50 @@ def update_channel(store: Store, channel: Channel, *, actor: str,
     if purpose is not None and purpose != channel.purpose:
         channel.purpose = purpose
         changed.append("purpose")
-    if workdir is not _UNSET:
-        value = str(workdir or "").strip() or None
-        if value != channel.workdir:
-            channel.workdir = value
-            changed.append("workdir")
+    multi_touched = (workdirs is not _UNSET or add_workdirs is not _UNSET
+                     or remove_workdirs is not _UNSET)
+    if workdir is not _UNSET or multi_touched:
+        old_workdir = channel.workdir
+        old_workdirs = channel.all_workdirs()
+        current = list(old_workdirs)
+        if workdirs is not _UNSET:
+            current = [str(item).strip() for item in (workdirs or ())
+                       if str(item or "").strip()]
+            if workdir is not _UNSET:
+                primary = str(workdir or "").strip()
+                if primary:
+                    current = [primary, *current]
+        elif workdir is not _UNSET:
+            primary = str(workdir or "").strip()
+            if not primary:
+                current = []
+            else:
+                key_primary = workdir_dedupe_key(primary)
+                if any(workdir_dedupe_key(p) == key_primary for p in current):
+                    current = [primary, *current]
+                elif current:
+                    current = [primary, *current[1:]]
+                else:
+                    current = [primary]
+        if remove_workdirs is not _UNSET:
+            remove_raw = {str(item).strip() for item in (remove_workdirs or ())
+                          if str(item or "").strip()}
+            remove_keys = {workdir_dedupe_key(item) for item in remove_raw}
+            current = [
+                item for item in current
+                if item.strip() not in remove_raw
+                and workdir_dedupe_key(item) not in remove_keys
+            ]
+        if add_workdirs is not _UNSET:
+            for item in (add_workdirs or ()):
+                text = str(item or "").strip()
+                if text:
+                    current.append(text)
+        new_workdir, new_workdirs = normalize_channel_workdirs(None, current)
+        if (new_workdir, new_workdirs) != (old_workdir, old_workdirs):
+            channel.workdir = new_workdir
+            channel.workdirs = new_workdirs
+            changed.append("workdirs" if multi_touched else "workdir")
     if changed:
         store.put_channel(channel)
         store.audit(actor, "channel_updated",

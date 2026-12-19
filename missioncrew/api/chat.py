@@ -15,8 +15,10 @@ from ..collab.content_channels import (CONTENT_KIND_LABELS,
                                        ensure_content_channel)
 from ..collab.documents import normalize_document_resource_urls
 from ..collab.recycle_bin import recycle_channel
+from ..collab.repo_browser import inspect_channel_workdir
 from ..collab.resource_urls import channel_resource_url
-from ..collab.workspace import write_page_context_snapshot
+from ..collab.workspace import (channel_default_workdir,
+                                write_page_context_snapshot)
 from ..core.config import projects_dir
 from ..core.models import Channel
 from .context import ApiContext, etag_json_response
@@ -86,6 +88,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             raise HTTPException(400, "频道已存在")
         c = Channel(id=cid, name=body.name or body.id,
                     project_id=body.project_id, workdir=body.workdir,
+                    workdirs=body.workdirs or [],
                     purpose=body.purpose, created_by_role_id=body.actor_role_id or "")
         store.put_channel(c)
         store.audit(actor, "channel_created", detail=f"project={body.project_id} channel={cid}")
@@ -145,6 +148,33 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
         except channel_ops.ChannelChangeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return channel_data(channel)
+
+    @app.get("/api/chat/channels/{channel_id}/workdirs")
+    def channel_workdirs(channel_id: str):
+        """按需只读探测频道已登记的全部工作目录及其 Git / Worktree 状态。"""
+        channel = must_channel(channel_id)
+        project = store.get_project(channel.project_id or "")
+        repos = project.repos if project else ()
+        project_id = project.id if project else ""
+        bound = channel.all_workdirs()
+        items = [
+            inspect_channel_workdir(
+                path, repos, project_id=project_id,
+                include_status=True, is_primary=(idx == 0))
+            for idx, path in enumerate(bound)
+        ]
+        worktrees = [item for item in items if item["exists"] and item["is_worktree"]]
+        dirty_worktrees = [item for item in worktrees if item["dirty"]]
+        missing = [item for item in items if not item["exists"]]
+        default_dir = channel_default_workdir(channel.id)
+        return {
+            "channel_id": channel.id,
+            "default_workdir": str(default_dir) if default_dir else "",
+            "workdirs": items,
+            "worktree_count": len(worktrees),
+            "dirty_worktree_count": len(dirty_worktrees),
+            "missing_count": len(missing),
+        }
 
     @app.post("/api/chat/channels/{channel_id}/archive")
     def archive_channel(channel_id: str):
