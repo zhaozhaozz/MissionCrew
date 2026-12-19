@@ -1,6 +1,6 @@
 # MissionCrew
 
-中文 | [English](README.en.md)
+中文 | [English](README.en.md) | [产品介绍与动态演示](https://zhaozhaozz.github.io/agent-tools/missioncrew/)
 
 **把本机已安装的 Agent CLI 组成一支真正会协作的研发团队。**
 
