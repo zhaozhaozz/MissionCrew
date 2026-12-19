@@ -1284,9 +1284,12 @@ function renderPendingUploads() {
     + uploading.map(uploadingChipHtml).join("");
 }
 
+/* 附件存在项目文档库 upload/<月份>/ 下:链接文字是文档库内路径,角色据此在文档库目录读取,
+   人点开链接即文档页预览。改版前存进浏览器草稿的附件没有 resource_url,仍写原来的本地路径。 */
 function attachmentBlock(attachments) {
-  const lines = attachments.map(a => `- ${a.is_image ? "图片" : "文件"}: ${a.path}`);
-  return "[附件] 用户上传了以下本地文件，需要时直接按路径读取：\n" + lines.join("\n");
+  const lines = attachments.map(a => `- ${a.is_image ? "图片" : "文件"}: ` +
+    (a.resource_url ? `[${a.path}](${a.resource_url})` : a.path));
+  return "[附件] 用户上传了以下文件，已存入项目文档库（链接文字即文档库内路径）：\n" + lines.join("\n");
 }
 
 function openImagePreview(url, name = "") {

@@ -1,6 +1,7 @@
 """项目版本文件库：普通目录作为工作树，独立 Git 仓库保存历史。"""
 from __future__ import annotations
 
+from datetime import datetime
 from functools import lru_cache
 import os
 import re
@@ -452,6 +453,35 @@ class GlobalGuidelineLibrary(VersionedFileLibrary):
 
 def library_for(project_id: str) -> DocumentLibrary:
     return DocumentLibrary(project_id)
+
+
+CHAT_UPLOAD_DIR = "upload"
+# 附件文件名只保留可移植字符;路径分隔符与控制字符一律替换,防止越界写入
+_UNSAFE_UPLOAD_NAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
+
+
+def save_chat_upload(project_id: str, filename: str, content: bytes, *,
+                     now: datetime | None = None) -> str:
+    """把聊天输入框上传或粘贴的文件存进文档库,返回文档库内的相对路径。
+
+    路径是 ``upload/<YYYY-MM>/<YYYYMMDD-HHMMSS>-<原文件名>``(服务器本地时间);同一秒
+    出现同名文件时在扩展名前补 ``-1``、``-2``,不覆盖已有文档。每个附件是一个文档版本。
+    """
+    stamp = now or datetime.now()
+    base = (_UNSAFE_UPLOAD_NAME_RE.sub("_", PurePosixPath(filename).name)
+            .strip("._") or "file")
+    stem, suffix = PurePosixPath(base).stem, PurePosixPath(base).suffix
+    library = library_for(project_id)
+    for counter in range(100):
+        name = f"{stamp:%Y%m%d-%H%M%S}-{stem}{f'-{counter}' if counter else ''}{suffix}"
+        relative = f"{CHAT_UPLOAD_DIR}/{stamp:%Y-%m}/{name}"
+        try:
+            library.write_bytes(relative, content, actor="human",
+                                message=f"Upload chat attachment {relative}")
+            return relative
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"附件重名过多: {base}")
 
 
 def guideline_library_for(project_id: str) -> GuidelineLibrary:

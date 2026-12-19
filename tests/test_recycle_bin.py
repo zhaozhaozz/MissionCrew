@@ -359,12 +359,14 @@ def test_channel_recycle_restore_and_purge_releases_disk_without_touching_shared
         session_key=f"{ch_a}::lead")
     seeded.finish_runtime_usage(usage_id, True)
 
-    upload_resp = client.post(
-        f"/api/chat/{ch_a}/uploads", params={"filename": "big.png"},
-        content=b"\x89PNG" + b"X" * 120_000)
-    assert upload_resp.status_code == 200
-    uploaded_file = Path(upload_resp.json()["path"])
-    assert uploaded_file.is_file()
+    # 早期版本的附件留在频道目录,随频道打包进回收站;现在的附件存进文档库,不随频道删除
+    uploaded_file = channel_uploads_dir(project_id, ch_a) / "1700000000000-big.png"
+    uploaded_file.parent.mkdir(parents=True, exist_ok=True)
+    uploaded_file.write_bytes(b"\x89PNG" + b"X" * 120_000)
+    doc_attachment = client.post(
+        f"/api/chat/{ch_a}/uploads", params={"filename": "spec.txt"}, content=b"spec")
+    assert doc_attachment.status_code == 200
+    doc_attachment_path = doc_attachment.json()["path"]
 
     page_ctx = channel_page_context_dir(project_id, ch_a) / "docs" / "snap.md"
     page_ctx.parent.mkdir(parents=True, exist_ok=True)
@@ -383,9 +385,9 @@ def test_channel_recycle_restore_and_purge_releases_disk_without_touching_shared
     default_artifact.write_bytes(b"B" * 150_000)
 
     # 给频道 B 也准备上传文件与角色 harness,并确保 external_workdir 不被碰
-    upload_b = client.post(
-        f"/api/chat/{ch_b}/uploads", params={"filename": "b.txt"}, content=b"b-file")
-    assert upload_b.status_code == 200
+    upload_b = channel_uploads_dir(project_id, ch_b) / "1700000000000-b.txt"
+    upload_b.parent.mkdir(parents=True, exist_ok=True)
+    upload_b.write_bytes(b"b-file")
     prepare_agent_workspace(
         seeded, project, library, chat_workspace_dir(project_id, ch_b, "lead"),
         has_history=True)
@@ -406,8 +408,9 @@ def test_channel_recycle_restore_and_purge_releases_disk_without_touching_shared
         "SELECT * FROM runtime_usage WHERE session_key=?", (f"{ch_a}::lead",)) == []
     assert not channel_workspace_root(project_id, ch_a).exists()
     assert not default_dir.exists()
-    # 共享文档未受影响
+    # 共享文档与聊天附件(文档库 upload/)未受影响
     assert library.read("shared/keep.md") == "# keep me\n"
+    assert library.read_bytes(doc_attachment_path) == b"spec"
 
     # 2. 恢复频道 A:所有消息、运行、事件、附件、页面快照、默认工作目录与符号链接全部还原
     restored = client.post(
@@ -432,9 +435,10 @@ def test_channel_recycle_restore_and_purge_releases_disk_without_touching_shared
     assert recreated.status_code == 200
     assert seeded.all_messages(ch_a) == []
     new_msg_id = seeded.add_message(ch_a, "human", "human", "brand new message", [])
-    new_upload = client.post(
-        f"/api/chat/{ch_a}/uploads", params={"filename": "fresh.txt"}, content=b"fresh")
-    assert new_upload.status_code == 200
+    # 同名新频道的频道目录与旧回收项指向同一路径:永久删除旧回收项不得误删它
+    new_upload = channel_uploads_dir(project_id, ch_a) / "1700000000001-fresh.txt"
+    new_upload.parent.mkdir(parents=True, exist_ok=True)
+    new_upload.write_bytes(b"fresh")
     # 恢复旧回收项因同名冲突返回 409
     assert client.post(
         f"/api/projects/{project_id}/recycle-bin/{item_a2['id']}/restore",
@@ -449,7 +453,7 @@ def test_channel_recycle_restore_and_purge_releases_disk_without_touching_shared
     assert purged.status_code == 200
     assert not recycle_item_path.exists()
     assert [m["id"] for m in seeded.all_messages(ch_a)] == [new_msg_id]
-    assert Path(new_upload.json()["path"]).is_file()
+    assert new_upload.read_bytes() == b"fresh"
     # SQLite 经 VACUUM + wal_checkpoint 释放了大消息和运行事件占用的磁盘
     db_size_after = _sqlite_disk_bytes()
     assert db_size_after < db_size_before - 500_000

@@ -43,13 +43,13 @@ MissionCrew 是本地多 Agent harness：它负责装配角色、Runtime/模型�
 └── runtime/                # Runtime 最近输出等诊断文件
 ```
 
-聊天工作区之外，每个频道还有两个频道级共享目录，与各角色的 `.missioncrew` 同级：`uploads/` 保存人类经输入框上传的附件，`page-context/<kind>/` 保存 Web 文档、准则页对话发到频道时的正文快照。它们不属于任何角色，目录存在时授权给该频道内所有执行角色，因此同一条页面消息无论交给主控、单个角色还是多个角色都能读取消息里给出的路径。
+聊天工作区之外，每个频道还有频道级共享目录，与各角色的 `.missioncrew` 同级：`page-context/<kind>/` 保存 Web 文档、准则页对话发到频道时的正文快照；`uploads/` 是早期版本保存输入框附件的目录，现在的附件存进项目文档库（见下文 `documents/`），只有旧频道里还留着它。它们不属于任何角色，目录存在时授权给该频道内所有执行角色，因此同一条页面消息无论交给主控、单个角色还是多个角色都能读取消息里给出的路径。
 
 ## 各目录的读写语义
 
 ### `documents/`
 
-`documents/` 是指向项目文档工作树的符号链接。Agent 可以读取 Markdown 或其他项目资料；聊天角色发布或替换文件时应使用 `document.publish` Agent Tool 动作，移动或重命名文件时使用 `document.rename`，以便在当前回合得到路径、冲突和权限错误，并产生带角色身份的审计。主控可用 `document.delete` 删除文件，删除本身也会形成 Git 版本。执行结束后扫描直接编辑内容只作为旧会话兼容。该文档库的 Git 历史不属于业务代码仓，也不在工作区里；Agent 用 `document.history` 列出版本、读取旧版本内容（准则与 Skill 对应 `guideline.history` / `skill.history`）。人类从 Web 文档页上传的文本或二进制文件也进入同一工作树和版本历史，不会复制到业务源码目录。
+`documents/` 是指向项目文档工作树的符号链接。Agent 可以读取 Markdown 或其他项目资料；聊天角色发布或替换文件时应使用 `document.publish` Agent Tool 动作，移动或重命名文件时使用 `document.rename`，以便在当前回合得到路径、冲突和权限错误，并产生带角色身份的审计。主控可用 `document.delete` 删除文件，删除本身也会形成 Git 版本。执行结束后扫描直接编辑内容只作为旧会话兼容。该文档库的 Git 历史不属于业务代码仓，也不在工作区里；Agent 用 `document.history` 列出版本、读取旧版本内容（准则与 Skill 对应 `guideline.history` / `skill.history`）。人类从 Web 文档页上传的文本或二进制文件也进入同一工作树和版本历史，不会复制到业务源码目录。人类在聊天输入框上传或粘贴的文件存在 `upload/<YYYY-MM>/<YYYYMMDD-HHMMSS>-<原文件名>`，消息末尾的附件清单以文档链接列出，链接文字就是文档库内路径，Agent 按它在 `documents/` 下读取。
 
 文档目录不是独立资源。`a/b/c.md` 的相对路径会在 Web 中形成 `a/b` 目录和其中的 `c.md`；发布或重命名文件时自动创建目标父目录。空目录不进入文件清单和 Git 历史，因此没有单独的目录创建、移动、重命名或删除动作。
 
@@ -181,7 +181,7 @@ gh 配置和 helper 都在每次调用时读文件，替换 token 后长驻会�
 | `MISSIONCREW_CHANNEL_HISTORY` | 当前角色可见的频道历史文件；仅聊天执行 |
 | `MISSIONCREW_CHANNEL_ID` | 当前频道 id |
 | `MISSIONCREW_SESSION_KEY` | 当前 channel×role 的 Runtime 会话键 |
-| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、任务/准则/Skill 视图、项目与全局 Skill 投放目录、平台文档副本、频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
+| `MISSIONCREW_ALLOWED_DIRS` | 统一策略解析后的全部授权目录（JSON 数组）：本地代码仓、项目文档库、harness 工作区、任务/准则/Skill 视图、项目与全局 Skill 投放目录、平台文档副本、存在时的旧版频道上传目录，以及默认策略追加的系统临时目录和 Runtime 自有目录 |
 | `MISSIONCREW_READABLE_DIRS` / `MISSIONCREW_WRITABLE_DIRS` | 统一策略解析后的只读 / 可写目录 JSON 数组 |
 | `MISSIONCREW_SKILL_DIRS` | 本次装配的 Skill 目录 JSON 数组 |
 | `MISSIONCREW_RUNTIME_PERMISSIONS` | approval / filesystem / network 权限意图 JSON |

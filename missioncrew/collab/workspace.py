@@ -99,7 +99,8 @@ def platform_history_dir(project_id: str, channel_id: str) -> Path:
 
 
 def channel_uploads_dir(project_id: str, channel_id: str) -> Path:
-    """人类经频道输入框上传的附件目录；装配时授权给该频道的所有角色。"""
+    """早期版本的频道附件目录(新附件存进文档库 upload/,见 documents.save_chat_upload);
+    目录存在时装配仍授权给该频道的所有角色,旧消息里的附件路径继续可读。"""
     channel_name = channel_id.removeprefix(f"{project_id}:")
     return (mc_home() / "agent-workspaces" / _safe_segment(project_id)
             / "channels" / _safe_segment(channel_name) / "uploads").resolve()

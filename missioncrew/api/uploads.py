@@ -1,25 +1,23 @@
-"""频道附件端点:输入框上传的文件落到频道 uploads 目录并回传本地路径。
+"""频道附件端点:输入框上传或粘贴的文件存进项目文档库并回传文档路径。
 
-上传走原始字节流(与文档库上传同一模式,不引入 multipart 依赖);文件保存在
-collab.workspace.channel_uploads_dir,该目录在装配执行配置时授权给频道内
-所有角色,消息正文中携带的绝对路径 Agent 可直接读取。
+上传走原始字节流(与文档库上传同一模式,不引入 multipart 依赖);文件经
+collab.documents.save_chat_upload 落到文档库 ``upload/<YYYY-MM>/``,每个附件是一个
+文档版本。消息里写文档资源链接:角色按文档库内路径读取,人点开即文档页预览。
+早期版本把附件存在 collab.workspace.channel_uploads_dir,回读端点保留给这些旧消息。
 """
 from __future__ import annotations
 
 import mimetypes
-import re
-import time
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 
+from ..collab.documents import document_resource_url, save_chat_upload
 from ..collab.workspace import channel_uploads_dir
 from .context import ApiContext, etag_bytes_response
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
-# 文件名只保留可移植字符;路径分隔符与控制字符一律替换,防止越界写入
-_UNSAFE_NAME_RE = re.compile(r"[^\w.\-\u4e00-\u9fff]+")
 # 以“文档”身份内联打开会执行脚本的类型,交给 CSP sandbox 隔离(同文档库口径)
 _SANDBOXED_INLINE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml"}
 
@@ -52,29 +50,26 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             content.extend(chunk)
         if not content:
             raise HTTPException(400, "附件内容为空")
-        base = (_UNSAFE_NAME_RE.sub("_", PurePosixPath(filename).name)
-                .strip("._") or "file")
-        directory = channel_uploads_dir(channel.project_id or "", channel.id)
-        directory.mkdir(parents=True, exist_ok=True)
-        stamp = int(time.time() * 1000)
-        name = f"{stamp}-{base}"
-        counter = 0
-        while (directory / name).exists():
-            counter += 1
-            name = f"{stamp}-{counter}-{base}"
-        target = directory / name
-        target.write_bytes(bytes(content))
-        media_type = mimetypes.guess_type(base)[0] or "application/octet-stream"
+        if not channel.project_id:
+            raise HTTPException(400, "频道不属于任何项目，无法保存附件")
+        try:
+            path = save_chat_upload(channel.project_id, filename, bytes(content))
+        except (ValueError, FileExistsError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        name = PurePosixPath(path).name
+        media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
         store.audit("human", "chat_attachment_uploaded",
-                    detail=f"channel={channel.id} name={name} size={len(content)}")
-        return {"name": name, "path": str(target), "size": len(content),
+                    detail=f"channel={channel.id} path={path} size={len(content)}")
+        project = quote(channel.project_id, safe="")
+        return {"name": name, "path": path, "size": len(content),
                 "is_image": media_type.startswith("image/"),
-                "url": (f"/api/chat/{quote(channel.id, safe='')}"
-                        f"/uploads/{quote(name)}")}
+                # url 供消息内图片预览;resource_url 是消息里给人点开、给角色定位的文档链接
+                "url": f"/api/projects/{project}/documents/download/{quote(path)}?inline=true",
+                "resource_url": document_resource_url(channel.project_id, path)}
 
     @app.get("/api/chat/{channel_id}/uploads/{name}")
     def download_attachment(channel_id: str, name: str, request: Request):
-        """回读附件,供消息里的图片预览与人工下载。"""
+        """回读早期版本存在频道目录里的附件,供历史消息的图片预览与人工下载。"""
         channel = must_channel(channel_id)
         directory = channel_uploads_dir(channel.project_id or "", channel.id)
         target = (directory / name).resolve()

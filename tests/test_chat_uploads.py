@@ -1,7 +1,9 @@
-"""频道附件上传:落盘位置、回读、越界防护、执行授权目录与前端每频道独立草稿/附件保留。"""
+"""频道附件上传:存进文档库 upload/、附件清单链接、旧附件回读与授权、前端每频道独立草稿/附件保留。"""
 import json
+import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -9,28 +11,35 @@ from fastapi.testclient import TestClient
 
 from missioncrew.api import create_app
 from missioncrew.collab.chat import ChatEngine
+from missioncrew.collab.documents import (document_resource_url, library_for,
+                                          save_chat_upload)
 from missioncrew.collab.workspace import channel_uploads_dir
 
 WEB_JS = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js"
 
 
-def test_upload_saves_file_and_reports_local_path(seeded):
+def test_upload_saves_into_document_library(seeded):
     client = TestClient(create_app())
     r = client.post("/api/chat/general/uploads",
                     params={"filename": "notes.txt"}, content=b"hello")
     assert r.status_code == 200
     data = r.json()
-    assert data["name"].endswith("-notes.txt")
+    # 文档库 upload/<YYYY-MM>/<YYYYMMDD-HHMMSS>-<原文件名>,月份目录与文件名日期一致
+    match = re.fullmatch(r"upload/(\d{4})-(\d{2})/(\d{4})(\d{2})\d{2}-\d{6}-notes\.txt", data["path"])
+    assert match and match.group(1, 2) == match.group(3, 4)
+    assert data["name"] == data["path"].rsplit("/", 1)[1]
     assert data["size"] == 5
     assert data["is_image"] is False
-    saved = Path(data["path"])
-    assert saved.read_bytes() == b"hello"
-    assert saved.parent == channel_uploads_dir("webshop", "general")
-    # 回读接口供消息内预览与人工下载
+    library = library_for("webshop")
+    assert library.read_bytes(data["path"]) == b"hello"
+    assert library.history(data["path"])   # 每个附件是一个文档版本
+    assert data["resource_url"] == document_resource_url("webshop", data["path"])
+    assert not channel_uploads_dir("webshop", "general").exists()
+    # url 供消息内预览:文档库内联下载,带内容 ETag + no-cache,刷新页面时回 304
     fetched = client.get(data["url"])
     assert fetched.status_code == 200
     assert fetched.content == b"hello"
-    # 带内容 ETag + no-cache:刷新页面时消息里的图片回 304,不再整份重下
+    assert fetched.headers["Content-Disposition"].startswith("inline")
     assert fetched.headers["Cache-Control"] == "no-cache"
     cached = client.get(data["url"], headers={"If-None-Match": fetched.headers["ETag"]})
     assert cached.status_code == 304
@@ -44,8 +53,21 @@ def test_upload_sanitizes_filename_and_flags_images(seeded):
     assert r.status_code == 200
     data = r.json()
     assert data["is_image"] is True
-    assert "/" not in data["name"] and ".." not in data["name"]
-    assert Path(data["path"]).parent == channel_uploads_dir("webshop", "general")
+    assert data["name"].endswith("-evil_path.png") and ".." not in data["path"]
+    assert data["path"].count("/") == 2
+    assert library_for("webshop").read_bytes(data["path"]) == b"\x89PNG"
+
+
+def test_chat_upload_same_second_same_name_keeps_both(seeded):
+    now = datetime(2026, 12, 19, 15, 30, 45)
+    first = save_chat_upload("webshop", "a58a14ab.png", b"one", now=now)
+    second = save_chat_upload("webshop", "a58a14ab.png", b"two", now=now)
+    pasted = save_chat_upload("webshop", "粘贴文本.txt", b"text", now=now)
+    assert first == "upload/2026-12/20261219-153045-a58a14ab.png"
+    assert second == "upload/2026-12/20261219-153045-a58a14ab-1.png"
+    assert pasted == "upload/2026-12/20261219-153045-粘贴文本.txt"
+    library = library_for("webshop")
+    assert library.read_bytes(first) == b"one" and library.read_bytes(second) == b"two"
 
 
 def test_upload_rejects_unknown_channel_and_empty_body(seeded):
@@ -63,23 +85,63 @@ def test_download_rejects_missing_or_out_of_dir_names(seeded):
         "/api/chat/general/uploads/%2e%2e%2fdb.sqlite3").status_code == 404
 
 
-def test_uploads_dir_is_authorized_after_first_upload(seeded):
+def test_legacy_uploads_dir_stays_readable_for_old_messages(seeded):
+    """早期版本的附件留在频道目录:目录存在时仍授权给角色,回读端点照常可用。"""
     client = TestClient(create_app())
     chat = ChatEngine(seeded)
     message = seeded.add_message("general", "human", "human", "@dev 看附件", ["dev"])
-    before = chat._assemble(seeded.get_channel("general"),
-                            seeded.get_role("webshop", "dev"),
-                            seeded.get_backend("std-1"), message)
-    uploads_path = str(channel_uploads_dir("webshop", "general"))
-    assert uploads_path not in before.allowed_dirs  # 无附件时不授权空目录
+    legacy = channel_uploads_dir("webshop", "general")
+    assemble = lambda: chat._assemble(seeded.get_channel("general"),  # noqa: E731
+                                      seeded.get_role("webshop", "dev"),
+                                      seeded.get_backend("std-1"), message)
+    assert str(legacy) not in assemble().allowed_dirs  # 无旧附件时不授权空目录
 
-    client.post("/api/chat/general/uploads",
-                params={"filename": "spec.md"}, content=b"# spec")
-    after = chat._assemble(seeded.get_channel("general"),
-                           seeded.get_role("webshop", "dev"),
-                           seeded.get_backend("std-1"), message)
-    assert uploads_path in after.allowed_dirs
-    assert uploads_path in after.runtime_policy.readable_paths
+    legacy.mkdir(parents=True)
+    (legacy / "1795397272434-old.png").write_bytes(b"old")
+    after = assemble()
+    assert str(legacy) in after.allowed_dirs
+    assert str(legacy) in after.runtime_policy.readable_paths
+    fetched = client.get("/api/chat/general/uploads/1795397272434-old.png")
+    assert fetched.status_code == 200 and fetched.content == b"old"
+
+
+# 消息尾部的附件清单:装载 sidebar.js 里真实的 attachmentBlock,喂给它上传接口的真实返回
+_ATTACHMENT_BLOCK_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+const source = fs.readFileSync(process.argv[1] + "/sidebar.js", "utf8");
+const context = {};
+vm.createContext(context);
+vm.runInContext(source.match(/function attachmentBlock\(attachments\) \{[\s\S]*?\n\}/)[0], context);
+process.stdout.write(JSON.stringify(context.attachmentBlock(JSON.parse(fs.readFileSync(0, "utf8")))));
+"""
+
+
+def test_attachment_block_links_document_library_paths(seeded):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the browser renderers")
+    client = TestClient(create_app())
+    image = client.post("/api/chat/general/uploads",
+                        params={"filename": "shot.png"}, content=b"\x89PNG").json()
+    pasted = client.post("/api/chat/general/uploads",
+                         params={"filename": "粘贴文本.txt"}, content=b"long").json()
+    # 改版前存进浏览器草稿的附件只有本地绝对路径
+    legacy = {"name": "1001-old.txt", "path": "/data/uploads/1001-old.txt", "is_image": False}
+    result = subprocess.run([node, "-e", _ATTACHMENT_BLOCK_SCRIPT, str(WEB_JS)],
+                            input=json.dumps([image, pasted, legacy]),
+                            text=True, capture_output=True, check=True)
+
+    header, *lines = json.loads(result.stdout).split("\n")
+    assert header == "[附件] 用户上传了以下文件，已存入项目文档库（链接文字即文档库内路径）："
+    # 链接文字是可直接在文档库里读取的路径,链接目标是人可点开的文档资源 URL
+    assert lines == [
+        f"- 图片: [{image['path']}]({image['resource_url']})",
+        f"- 文件: [{pasted['path']}]({pasted['resource_url']})",
+        "- 文件: /data/uploads/1001-old.txt",
+    ]
+    assert "粘贴文本.txt" in pasted["path"]
+    assert library_for("webshop").read_bytes(pasted["path"]) == b"long"
 
 
 # 在 Node VM 里装载真实 sidebar.js,覆盖切页面/切频道/后台上传/刷新持久化/无主控默认点名/删除与失败回退
