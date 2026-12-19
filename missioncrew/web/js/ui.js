@@ -67,6 +67,15 @@ function openFormDialog(title, bodyHtml, actionsHtml, { size = "" } = {}) {
 }
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+// 字节数按大小自适应显示为 B / KB / MB / GB(1024 进制),文档页、代码仓与回收站共用
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function roleDisabledReason(role) {
   if (!role?.usage_auto_disabled) return "角色已停用，需在项目设置中重新启用";
   const reset = Number(role.usage_disabled_until || 0);

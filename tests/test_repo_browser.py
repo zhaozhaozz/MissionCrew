@@ -1410,6 +1410,9 @@ const context = {
   },
 };
 vm.createContext(context);
+// 字节数格式化是 ui.js 的共用函数:取出真实定义一起装载
+const ui = fs.readFileSync(process.argv[1] + "/ui.js", "utf8");
+vm.runInContext(ui.match(/function formatBytes\(bytes\) \{[\s\S]*?\n\}/)[0], context);
 vm.runInContext(fs.readFileSync(process.argv[1] + "/repo-browser.js", "utf8"), context);
 
 (async () => {

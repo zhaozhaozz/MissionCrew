@@ -12,13 +12,6 @@ const RECYCLE_TYPE_LABELS = Object.freeze({
   project_resource: "本地代码仓",
 });
 
-function recycleSize(size) {
-  const value = Number(size || 0);
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
-  return `${(value / 1024 / 1024).toFixed(1)} MiB`;
-}
-
 async function renderRecycleBin(force = false) {
   if (!currentProject || (currentTab !== "recycle-bin" && !force)) return;
   const projectId = currentProject;
@@ -44,7 +37,7 @@ function renderRecycleBinTable() {
     <td><b>${esc(item.name || item.resource_id)}</b><div class="muted recycle-resource-id">${esc(item.resource_id)}</div></td>
     <td>${new Date(Number(item.deleted_at) * 1000).toLocaleString()}</td>
     <td>${esc(item.actor || "human")}</td>
-    <td>${recycleSize(item.size)}</td>
+    <td>${formatBytes(item.size)}</td>
     <td class="recycle-row-actions">
       <button class="ghost compact" data-item-id="${esc(item.id)}"
         onclick="restoreRecycleItem(this.dataset.itemId)">恢复</button>

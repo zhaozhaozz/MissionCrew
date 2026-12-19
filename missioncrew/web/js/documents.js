@@ -595,7 +595,7 @@ const docViewer = createTextViewer({
   metaLine: () => {
     const meta = docFilesMeta.find(f => f.path === docSelected);
     return meta
-      ? `${meta.size} B · ${new Date(meta.modified_at * 1000).toLocaleString()}` : "";
+      ? `${formatBytes(meta.size)} · ${new Date(meta.modified_at * 1000).toLocaleString()}` : "";
   },
   editKind: () => isMarkdownDoc(docSelected) ? "markdown" : "text",
   loadView: async revision => {

@@ -2599,6 +2599,8 @@ const context = {
   currentProject: "webshop", currentTab: "docs",
 };
 vm.createContext(context);
+const ui = fs.readFileSync(dir + "/ui.js", "utf8");
+vm.runInContext(ui.match(/function formatBytes\(bytes\) \{[\s\S]*?\n\}/)[0], context);
 vm.runInContext(fs.readFileSync(dir + "/viewer.js", "utf8"), context);
 vm.runInContext(fs.readFileSync(dir + "/documents.js", "utf8"), context);
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -2831,3 +2833,31 @@ def test_agent_tool_task_brief_refreshes_only_target_task(seeded, monkeypatch):
     )
     text = (Path(cfg.env["MISSIONCREW_TASKS_DIR"]) / f"{first.id}.md").read_text(encoding="utf-8")
     assert "增量刷新验证" in text
+
+
+# 文件大小按量级自适应:执行 ui.js 里真实的 formatBytes,文档页与回收站都用它显示
+_FORMAT_BYTES_SCRIPT = r"""
+const fs = require("fs");
+const vm = require("vm");
+const ui = fs.readFileSync(process.argv[1] + "/ui.js", "utf8");
+const context = {};
+vm.createContext(context);
+vm.runInContext(ui.match(/function formatBytes\(bytes\) \{[\s\S]*?\n\}/)[0], context);
+const sizes = [0, 1023, 1024, 1536, 5 * 1024 * 1024, 3 * 1024 ** 3 + 512 * 1024 ** 2];
+process.stdout.write(JSON.stringify(sizes.map(size => context.formatBytes(size))));
+"""
+
+
+def test_document_and_recycle_sizes_use_adaptive_units():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the browser renderers")
+    web_js = Path(__file__).resolve().parent.parent / "missioncrew" / "web" / "js"
+    result = subprocess.run([node, "-e", _FORMAT_BYTES_SCRIPT, str(web_js)],
+                            text=True, capture_output=True, check=True)
+    assert json.loads(result.stdout) == [
+        "0 B", "1023 B", "1.0 KB", "1.5 KB", "5.0 MB", "3.50 GB"]
+    documents = (web_js / "documents.js").read_text(encoding="utf-8")
+    recycle = (web_js / "recycle-bin.js").read_text(encoding="utf-8")
+    assert "${formatBytes(meta.size)} · " in documents and "${meta.size} B" not in documents
+    assert "${formatBytes(item.size)}" in recycle
