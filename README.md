@@ -12,7 +12,7 @@ uv tool install git+https://github.com/zhaozhaozz/MissionCrew
 mc start --open
 ```
 
-![每个 issue / feature 一个频道；人类一句话提需求，主控派发给开发与测试并汇总](docs/images/chat.jpg)
+![按话题分频道：在同一个频道里 @claude、@codex 并行排查与修复、@kimi 补回归测试，结论沉淀进项目文档](docs/images/chat.jpg)
 
 ## 为什么用 MissionCrew
 
@@ -31,7 +31,9 @@ mc start --open
 - **按特长组队自动编排（有主控）**：需要全自动流水线时，为角色分别绑定最擅长的 Runtime、模型与人设（如 Claude Opus 做主控与架构、Codex 写实现、Claude Sonnet 做评审、Kimi 跑回归测试）并指定主控；一句话提需求，主控按准则自动拆解、派发、验收、打回返工，一路推进到交付。
 
 ### 4. GitHub 事件驱动 + 定时自动化：让 Agent 无人值守响应 Issue 与 PR
-只需配置一个 GitHub Token（**无需公网 IP，也不需要仓库管理员权限去配 Webhook**；有公网入口同样支持独立 8322 端口的验签 Webhook），MissionCrew 就能只读监听指定仓库的新 Issue、评论、PR 打开/评审/合并以及账号被 `@` 的通知。事件一到自动触发脚本直接唤醒频道里的 Agent——**有人提了新 Issue、在评论里 `@` 了你、或发起 PR，Agent 几分钟内就能自动在独立 Worktree 里复现分析、写修复、跑本地测试 Skill、把排查结论沉淀到项目文档库，并提交 PR 或回复评论**；配合 Cron 定时巡检与角色自登记的一次性回调（例如等 PR 合并或 CI 通过后再继续下一步），你只需要在频道里看进展、必要时插一句。
+- **无需公网 IP 与 Webhook 配置**：只需填入一个 GitHub Token，MissionCrew 就能只读轮询指定仓库的新 Issue、评论、PR 打开/评审/合并以及账号被 `@` 的通知（有公网入口也支持独立 8322 端口验签 Webhook）。
+- **事件直达频道、全自动闭环**：有人提 Issue、在评论里 `@` 你或发起 PR，脚本直接唤醒频道里的 Agent——自动在独立 Worktree 复现修复、跑本地测试 Skill、提交 PR 或回复评论，并顺手把根因沉淀到项目文档、更新本地 Skill。
+- **定时 + 回调持续接力**：可叠加 Cron 定时巡检与角色自登记的一次性事件回调（如等 PR 合并或 CI 通过后再续做），平时只需在频道里看汇总、必要时插一句。
 
 ---
 
@@ -92,50 +94,27 @@ uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321（加 --ope
 
 ---
 
-### 场景一：复用本地订阅，一个频道里 `@` 多个 Agent 协同排查与沉淀文档（开箱即用，无主控）
+### 场景一：按话题分频道协作——自由 `@` 多个 Agent，也可指定主控 + 准则自动干活
 
-以前让几个 Agent 协作，要在一个工具里问方案，把回答复制给另一个工具检视，再把意见粘回去。MissionCrew 默认就是无主控平等模式，一个频道就是一个话题，所有 Agent 读的是同一份频道历史，谁接话都不需要你再转述上下文。
+每个需求、故障或 Issue 单独开一个频道，绑定一个或多个本地代码仓目录 / Git Worktree（Agent 自建 worktree 后也会自动登记到频道，点标题栏「工作区」即可看分支与 Diff）。所有 Agent 共读同一份频道历史，谁接话都不用复制上下文。
 
-1. **绑定工作目录**：在「项目设置」添加本地代码仓，侧栏「频道」旁点 ＋ 新建频道并绑定目录（支持一次登记多个代码仓目录或各仓的 Git Worktree；Agent 自建 worktree 后也会自动登记到频道，点标题行「工作区」即可按需看分支和 Diff）。
-2. **并行 `@` 多个 Agent 协同**：在输入框键入 `@` 选择角色——选单个直接执行；**同时 `@` 多个角色会各自启动、并行回答**。发送后频道会记住本次选择，换人时直接点另一个角色。
-3. **接力修复并沉淀进文档库**：下一句直接 `@` 另一个角色，它能直接读到前面所有回答，不用复制原文；排查完顺手说一句「把刚才的根因分析与方案整理成文档发布」，Agent 会调用 `document.publish` 写入**项目独立版本化文档库**（支持历史 Diff 与回滚，**绝不往业务代码仓写杂文件**）。
+- **开箱即平等协作（默认无主控）**：输入 `@` 选单个角色直接执行，**同时 `@` 多个角色会各自并行回答**。下图里人类同时 `@claude` 和 `@codex` 排查订单接口变慢，两边分别查出 N+1 查询与缺失索引，随后 `@claude` 修复、`@codex` 检视、`@kimi` 补用例，全程零复制粘贴。
 
-![无主控项目：同时 @claude、@codex 排查同一个问题，再让 Claude 结合 Codex 的补充修复，Codex 检视、Kimi 补用例](docs/images/get-started/multi-agent.jpg)
+  ![无主控模式：同时 @claude、@codex 排查问题，再接力修复、检视与补回归测试](docs/images/get-started/multi-agent.jpg)
 
-图中人类同时 `@claude` 和 `@codex` 排查订单接口变慢，两边分别找到 N+1 查询和缺失索引两个原因；接着 `@claude` 结合 Codex 的补充一起修复，再让 `@codex` 检视、`@kimi` 补回归用例，全程没有复制粘贴。
+- **指定主控 + 写准则，自动跑完整流水线（可选有主控）**：想让团队按固定流程自己推进，只需在「项目设置」里选一个角色当主控（例如把 `@claude` 设为主控），再在频道里说一句：「把分析、Worktree 开发、跑本地 CI、检视、测试、提 PR 写成流程准则 `dev-workflow`」。主控会调用 `guideline.save` 落盘，此后在频道里提需求（不用 `@` 任何人），主控就会按准则自动拆解、派发、打回返工、验收并汇总。
 
-**在手机上继续**：服务默认只监听本机。需要在手机上看进展或补一句指令时，用 `mc start --host 0.0.0.0`（或 `mc restart --host 0.0.0.0`）启动，手机连到同一局域网后打开 `http://<电脑的局域网 IP>:8321`，页面会自动切换到手机布局。平台没有身份验证，只在可信网络中这样做，详见 [SECURITY.md](SECURITY.md)。
+  ![有主控模式：@claude 作为主控按 dev-workflow 依次派发 @codex 实现、@antigravity 检视打回修复、@kimi 补测并汇总 PR 与文档](docs/images/get-started/workflow.jpg)
 
-<img src="docs/images/get-started/mobile.jpg" width="300" alt="手机上打开同一个频道">
+### 场景二：GitHub 事件自动化，融合本地 Skill 更新与文档沉淀（绝不污染代码仓）
 
-### 场景二：融合项目准则、本地 Skill 与文档库，让主控全流程自动编排（有主控）
+项目里的**准则、本地 Skill、项目文档与自动化脚本**都属于你自己的「本地规矩」，全部存放在 `~/.missioncrew/` 并由独立 Git 管理版本，**绝不往业务代码仓写任何平台文件**——既能把日常踩坑和自测规范持续沉淀下来，又能保持业务仓库干净。接上 GitHub 事件触发后，Agent 不但能自动修 Issue，还能在收尾时自己更新文档和本地 Skill（完整机制见 [自动化与事件触发](docs/automation.md)）。
 
-当项目需要稳定的研发流水线时，可以把**角色分工、流程准则、本地 Skill 和项目文档库**组合起来。这些资产全部存放在 `~/.missioncrew/` 并用独立 Git 管理版本，**零污染业务代码仓**，而且几乎都能在聊天里用自然语言让 Agent 帮你建好。
+1. **沉淀本地 Skill 与项目文档**：已有的本地 Skill 目录可在「Skills」页直接导入、上传 ZIP 或放进页面显示的投放目录，也可以在聊天里让 Agent 生成（如 `local-ci`、`code-review`）；调研结论与排障报告则由 Agent 写入独立版本化的项目文档库，支持 Diff 与回滚（详见 [项目 Skill 目录](docs/skills.md)）。
 
-1. **按特长配角色，并指定主控**。在「项目设置」按分工创建或调整角色（比如 `@lead` 主控和分析用 Claude Opus、`@dev` 开发用 Codex、`@reviewer` 评审用 Claude Sonnet、`@tester` 测试用 Kimi），并在「项目设置 → 项目信息」将主控选为 `@lead`。
+   ![本地 Skills 页：local-ci 等本地规范统一存放在 ~/.missioncrew/，支持目录浏览与 Git 版本管理，不污染代码仓](docs/images/get-started/skills.jpg)
 
-   ![项目设置：项目主控角色选为 @lead](docs/images/get-started/orchestrator.jpg)
-
-2. **一句话写好流程准则（Guidelines）**。在频道里说「把分析、方案写进文档库、Worktree 开发、检视、测试、上库写成准则 `dev-workflow`，写清每个阶段谁负责、做到什么算完成」，主控会调用 `guideline.save` 落盘并贴回链接。准则索引会自动注入每个角色的上下文，主控按它推进各阶段；后续在准则页右下角「页面对话」说一句即可迭代。
-
-   ![准则 dev-workflow：分析、开发、检视、测试、上库五个阶段分别由哪个角色负责、要做到什么](docs/images/get-started/guideline.jpg)
-
-3. **复用本地 Skill 或生成新 Skill**。你手上已有的本地 Skill 目录，可以在「Skills」页直接**导入本地目录**、上传 ZIP，或直接复制到页面显示的投放目录，平台自动发现并纳入 Git 版本管理（也可设成全局 Skill 跨项目继承，详见 [项目 Skill 目录](docs/skills.md)）。没有现成的也可以一句话让主控写：「把本地 CI 写成 Skill `local-ci`，依次跑 ruff、mypy、pytest，三步都通过才算成功」。图中的 `local-ci`、`code-review`、`git-commit` 分别对应自测、检视清单和提交规范。
-
-   ![Skill 页：local-ci 的完整目录与 SKILL.md 预览](docs/images/get-started/skills.jpg)
-
-4. **一句话触发全流程自动协作与文档沉淀**。在频道里直接提需求（不 `@` 任何人，默认交给主控）。主控按准则依次派发：调研和设计文档直接由 Agent 发布到项目文档库留档，代码改动在独立 Git Worktree 里完成，检视发现问题自动退回开发返工，测试通过后汇总验收结果。
-
-   ![主控按 dev-workflow 依次派发：分析、开发、检视（退回修复一次）、测试、上库，最后汇总](docs/images/get-started/workflow.jpg)
-
-### 场景三：GitHub 事件驱动自动化，让 Agent 无人值守响应 Issue 与 PR
-
-配好本地准则、Skill 和文档库之后，接上 **GitHub 事件触发**就能让整个 Agent 团队自己“听着仓库动静干活”——无需手工把 Issue 同步来同步去，事件一到直接进频道启动对应角色（完整机制与外部 Webhook 接入见 [自动化与事件触发](docs/automation.md)）。
-
-1. **保存 GitHub Token 并新建 GitHub 轮询来源（无需公网地址）**。在「全局设置 → 凭据」新建 `GITHUB` 环境并填入 `TOKEN`（只经工作区凭据文件注入，脚本和 Agent 里的 `gh` / `git` 自动复用该身份，值不进 Prompt、日志自动脱敏）。接着在「全局设置 → Webhook 来源」点击「＋ 新建 GitHub 轮询来源」，选定该身份、设置轮询间隔（默认 60 秒）并按需勾选账号通知（被 `@`、被指派、被请求 Review）。
-   > 如果机器有公网入口或隧道，也可以改用外部 Webhook 来源，只对外暴露专用 `8322` 验签端口实现秒级触发，两者脚本写法完全一致。
-
-2. **一句话让主控写事件触发脚本并订阅仓库**。不用手写脚本，也不必在来源里写死仓库——直接在频道里说：「写一个自动化脚本订阅 `github` 来源，监听 `acme/webshop` 的 `issues` 和 `pull_request` 事件；收到新 Issue 时在频道里唤醒 `@lead` 按 `dev-workflow` 处理，PR 合并时通知频道」。主控调用 `automation.save` 写好脚本并声明 `github_repos` / `github_events` 即刻生效；以后要监听新仓库，让主控往 `github_repos` 里加一行即可。
+2. **配置 GitHub 轮询来源并订阅仓库（无需公网 IP）**：在「全局设置 → 凭据」新建 `GITHUB` 环境填入 `TOKEN`（只经工作区文件注入，`gh` / `git` 自动复用，值不进 Prompt、日志自动脱敏），再到「Webhook 来源」新建 GitHub 轮询来源（有公网入口也可用 8322 端口外部 Webhook）。接着在频道里一句话让 `@claude` 写脚本订阅仓库的 `issues` / `pull_request` 事件，以后要监听新仓库也只需让它改一行配置。
 
    <details>
    <summary>GitHub 事件直接唤醒频道 Agent 的脚本示例</summary>
@@ -149,15 +128,15 @@ uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321（加 --ope
 
    case "$MISSIONCREW_WEBHOOK_EVENT.$action" in
      issues.opened)
-       jq -c '{channel: "general", mentions: ["lead"],
+       jq -c '{channel: "general", mentions: ["claude"],
                content: ("收到新 Issue #\(.payload.issue.number) \(.payload.issue.title)\n"
-                         + "\(.payload.issue.html_url)\n请按 dev-workflow 评估、在独立 worktree 中修复并提交 PR")}' \
+                         + "\(.payload.issue.html_url)\n请按 dev-workflow 评估、在独立 worktree 修复并提 PR，完成后沉淀文档并按需更新本地 Skill")}' \
          "$MISSIONCREW_WEBHOOK_EVENT_FILE" \
          | "$MISSIONCREW_AGENT_TOOL_PYTHON" -m missioncrew.agent_tool call message.publish --arguments-file -
        ;;
      pull_request.merged)
        title=$(gh api "$(jq -r '.payload.pull_request.url' "$MISSIONCREW_WEBHOOK_EVENT_FILE")" --jq .title)
-       jq -c --arg title "$title" '{channel: "general", mentions: ["lead"],
+       jq -c --arg title "$title" '{channel: "general", mentions: ["claude"],
                content: ("PR #\(.payload.number) 已合并：\($title)，请同步更新项目文档并清理对应 worktree")}' \
          "$MISSIONCREW_WEBHOOK_EVENT_FILE" \
          | "$MISSIONCREW_AGENT_TOOL_PYTHON" -m missioncrew.agent_tool call message.publish --arguments-file -
@@ -168,11 +147,15 @@ uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321（加 --ope
 
    </details>
 
-3. **效果：事件自动拉起协作、闭环交付与回调续接**。当 `acme/webshop` 收到新 Issue 或有人在评论里 `@` 了你，脚本自动向频道发消息并唤醒角色：主控按准则调度分析、在独立 Worktree 里修复代码、跑本地 `local-ci` Skill、把根因与验证记录发布到项目文档库、创建 PR 并在 GitHub Issue 下回复进展。若某一步需要等人工评论或 PR 合并后再继续，角色还可以用 `callback.create` 登记一个绑定 GitHub 事件的**一次性回调**，等到事件发生自动回到原频道接着做完；周期性巡检类需求则可直接在脚本上加一段 `cron` 定时触发。
+3. **效果：自动修 Issue、自动写文档、顺手迭代本地 Skill**：新 Issue 一到，脚本自动唤醒 `@claude`——调度 `@codex` 在独立 Worktree 修复并跑本地 `local-ci`、提交 PR，让 `@kimi` 补并发测试，最后调用 `document.publish` 把复盘写入项目文档库，并调用 `skill.save` 把本次踩坑补充进本地 `code-review` Skill，下次评审自动避坑。需要等人工评论或 PR 合并再继续时，角色还可登记一次性事件回调（`callback.create`），或配 Cron 定时巡检。
 
-   ![#231 被自动派发给主控：分析、修复、创建 PR，并汇总结果回频道](docs/images/get-started/auto-dispatch.jpg)
+   ![GitHub 事件自动唤醒 @claude：协调 @codex 修复并提 PR #233、@kimi 验证，收尾自动发布项目文档并更新本地 code-review Skill](docs/images/get-started/auto-dispatch.jpg)
 
-   > 如需把外部 Issue 汇总到可视化看板上按状态分列查看，也可在脚本里配合 `board_source.save` 同步数据源，详见 [docs/automation.md](docs/automation.md)。
+### 在手机上继续
+
+服务默认只监听本机。需要在手机上看进度、批权限或补一句指令时，用 `mc start --host 0.0.0.0`（或 `mc restart --host 0.0.0.0`）启动，手机连到同一局域网后打开 `http://<电脑的局域网 IP>:8321`，页面会自动切换为移动端布局。平台没有身份验证，请只在可信局域网内开启，详见 [SECURITY.md](SECURITY.md)。
+
+<img src="docs/images/get-started/mobile.jpg" width="300" alt="手机上打开同一个频道，随时查看 @claude、@codex、@kimi 协作进展">
 
 ---
 

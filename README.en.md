@@ -12,7 +12,7 @@ uv tool install git+https://github.com/zhaozhaozz/MissionCrew
 mc start --open
 ```
 
-![One channel per issue or feature; a one-line request from a human, dispatched by the orchestrator to dev and tester and summarised back](docs/images/chat.jpg)
+![One channel per topic: @claude and @codex investigate and fix in the same channel, @kimi adds regression tests, and notes go to project docs](docs/images/chat.jpg)
 
 ## Why MissionCrew
 
@@ -31,7 +31,9 @@ mc start --open
 - **Role specialization & automatic orchestration (Orchestrator mode)**: when you want an autonomous pipeline, bind each role to the runtime, model, and persona it excels at (e.g. Claude Opus as lead/architect, Codex for coding, Claude Sonnet for review, Kimi for testing) and appoint an orchestrator; give a one-line request and it breaks down, dispatches, reviews, sends failures back for fixes, and delivers end to end.
 
 ### 4. GitHub event-driven & scheduled automation — let agents handle issues and PRs unattended
-Just save a GitHub token (**no public IP and no repo-admin webhook setup required**; if you do have a public endpoint, dedicated port 8322 supports signature-verified webhooks too), and MissionCrew polls your chosen repositories read-only for new issues, comments, PR opens/reviews/merges, and `@mention` notifications. The moment an event arrives, an automation script wakes agents directly in a channel — **when someone files an issue, mentions you in a comment, or opens a PR, agents can automatically reproduce and analyze it in an isolated git worktree, implement the fix, run your local CI skill, publish the write-up to the project doc library, and open a PR or reply on GitHub**. Combined with cron schedules and role-registered one-shot callbacks (e.g. resume after a PR merges or CI passes), you only watch the channel and step in when needed.
+- **No public IP or webhook setup needed**: just save a GitHub token and MissionCrew polls your chosen repositories read-only for new issues, comments, PR opens/reviews/merges, and `@mention` notifications (dedicated port 8322 also supports signature-verified webhooks if you have a public endpoint).
+- **Events wake channel agents directly for end-to-end delivery**: when someone files an issue, mentions you in a comment, or opens a PR, the script wakes agents straight in the channel — reproducing and fixing in an isolated worktree, running your local CI skill, opening a PR or replying on GitHub, and archiving notes to project docs while updating local skills.
+- **Cron schedules & one-shot callbacks**: pair event scripts with cron maintenance jobs and role-registered one-shot event callbacks (e.g. resume automatically after a PR merges or CI passes) so you only skim updates and chime in when needed.
 
 ---
 
@@ -92,50 +94,27 @@ Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** 
 
 ---
 
-### Scenario 1: reuse local subscriptions — `@` multiple agents in one channel & capture docs (out of the box, No-Orchestrator)
+### Scenario 1: organize work by topic channel — `@` multiple agents freely, or appoint an orchestrator + guideline to run automatically
 
-Getting several agents to cooperate used to mean asking one tool for a plan, copying the answer into another tool for review, and pasting the feedback back. MissionCrew starts in equal no-orchestrator mode by default: one channel is one topic, every agent reads the same conversation history, and nobody has to relay context by hand.
+Create one channel per feature, bug, or issue, and bind one or more local repository directories or Git worktrees (when an agent creates a worktree itself, it registers on the channel too; click **Workspaces** in the header anytime to inspect branches and diffs). Every agent in the channel shares the same conversation history, so nobody ever has to copy-paste context.
 
-1. **Bind repositories / worktrees**: add your local code repositories in **Project settings**, create a channel with ＋ next to **Channels**, and bind one or more repository directories or Git worktrees (when an agent creates a worktree itself, it can register it on the channel too; click **Workspaces** in the header anytime to inspect branches and diffs).
-2. **Mention multiple agents in parallel**: type `@` in the composer — pick one role to run it directly, or **mention several roles together so each starts independently in parallel**. The channel remembers your selection for the next message; click another role to switch.
-3. **Hand off fixes & save to the doc library**: mention another role in the next message and it reads everything above with zero copy-paste. Once solved, say "write up the root cause and fix as a project doc" and the agent publishes it via `document.publish` into the **project's versioned document library** (with Git diff and rollback — **never cluttering your business repository**).
+- **Equal peer collaboration out of the box (No-Orchestrator)**: type `@` to run a single role directly, or **mention several roles together so they respond in parallel**. Below, the human mentions `@claude` and `@codex` together to investigate a slow order endpoint — finding an N+1 query and a missing index respectively — then hands off to `@claude` to fix, `@codex` to review, and `@kimi` to add tests with zero copy-paste.
 
-![No-orchestrator project: @claude and @codex investigate the same problem, Claude fixes it using Codex's finding, Codex reviews and Kimi adds tests](docs/images/get-started/multi-agent.jpg)
+  ![No-orchestrator mode: @claude and @codex investigate together, then hand off fixes, review, and regression tests in one channel](docs/images/get-started/multi-agent.jpg)
 
-Here the human mentions `@claude` and `@codex` together to investigate a slow order endpoint; they find an N+1 query and a missing index respectively. Then `@claude` fixes both using Codex's finding, `@codex` reviews the change and `@kimi` adds regression tests — all without copying anything between tools.
+- **Appoint an orchestrator + write a guideline for hands-off pipelines (Optional Orchestrator mode)**: when you want agents to follow a repeatable flow automatically, appoint one role as orchestrator in **Project settings** (for example, `@claude`) and say in chat: "write our analysis, worktree coding, local CI, review, testing, and PR flow into a guideline named `dev-workflow`". The orchestrator saves it via `guideline.save`; from then on, post a requirement without mentioning anyone and the orchestrator breaks it down, dispatches, bounces review failures back for fixes, verifies, and summarizes back to you.
 
-**Continue on your phone**: the service only listens on loopback by default. To follow progress or send a quick instruction from your phone, start it with `mc start --host 0.0.0.0` (or `mc restart --host 0.0.0.0`), join the same LAN and open `http://<your computer's LAN IP>:8321`; the page switches to a mobile layout. There is no authentication, so only do this on a trusted network — see [SECURITY.md](SECURITY.md).
+  ![Orchestrator mode: @claude follows dev-workflow to dispatch @codex for coding, @antigravity for review and bounce-back fix, @kimi for tests, and summarizes the PR and doc](docs/images/get-started/workflow.jpg)
 
-<img src="docs/images/get-started/mobile.jpg" width="300" alt="The same channel on a phone">
+### Scenario 2: GitHub event automation with local skill updates & project docs (zero repo pollution)
 
-### Scenario 2: combine guidelines, local skills & docs for end-to-end orchestration (Orchestrator mode)
+Your project's **guidelines, local skills, project docs, and automation scripts** are your own **local conventions** — all stored and Git-versioned cleanly in `~/.missioncrew/`, **never writing any platform files into your business repositories**. You accumulate lessons learned and local checks over time while keeping every code repo spotless. Wire up GitHub event triggers so agents not only fix issues automatically, but also archive write-ups to project docs and refine local skills on wrap-up (see [Automation & event triggers](docs/en/automation.md) for full details).
 
-When a project needs a repeatable engineering pipeline, combine **specialized roles, workflow guidelines, local skills, and the versioned document library**. All of them live in `~/.missioncrew/` under dedicated Git history (**zero repository pollution**), and agents can create and maintain them directly from chat.
+1. **Keep local skills & versioned project docs**: import existing local skill folders on the **Skills** page, upload a ZIP, drop folders straight into the shown library directory, or ask an agent in chat to author them (`local-ci`, `code-review`); root-cause notes and reports go into the project's Git-versioned document library with diff and rollback (see [Project skills](docs/en/skills.md)).
 
-1. **Assign roles by strength and appoint an orchestrator.** Create or tune roles in **Project settings** (e.g. `@lead` with Claude Opus, `@dev` with Codex, `@reviewer` with Claude Sonnet, `@tester` with Kimi) and select `@lead` as the orchestrator under **Project settings → Project info**.
+   ![Local Skills page: local-ci and other local conventions live in ~/.missioncrew/ with directory browsing and Git history, never polluting code repos](docs/images/get-started/skills.jpg)
 
-   ![Project settings: @lead selected as the orchestrator](docs/images/get-started/orchestrator.jpg)
-
-2. **Have the orchestrator write workflow guidelines.** Say in chat "write the stages — analysis, design doc in the doc library, worktree implementation, review, testing, merge — as a guideline named `dev-workflow`, stating who owns each stage and what done means", and the orchestrator saves it with `guideline.save` and posts the link. Guideline indexes enter every role's context automatically, and you can refine any guideline later via its bottom-right page chat.
-
-   ![Guideline dev-workflow: which role owns analysis, development, review, testing and merge, and what each stage must deliver](docs/images/get-started/guideline.jpg)
-
-3. **Reuse your local skills or create new ones.** Already have skill folders on disk? On the **Skills** page, **import a local folder**, upload a ZIP, or drop the folder straight into the shown library directory — MissionCrew discovers it automatically and versions it with Git (you can also share skills globally across projects; see [Project skills](docs/en/skills.md)). Or describe one in chat: "turn our local CI into a skill named `local-ci` that runs ruff, mypy, and pytest in order". In the screenshot, `local-ci`, `code-review`, and `git-commit` back self-testing, review checklists, and commit rules.
-
-   ![Skills page: the full local-ci directory and its SKILL.md preview](docs/images/get-started/skills.jpg)
-
-4. **One sentence to run the full pipeline & archive docs.** State the requirement without mentioning anyone (it goes to `@lead` by default). The orchestrator dispatches stage by stage: research notes and design specs are published into the project's versioned doc library, code edits happen in isolated Git worktrees, failed reviews loop back to `@dev` for fixes, and verified results are summarized back to you.
-
-   ![The orchestrator follows dev-workflow: analysis, development, review (one round of fixes), testing, merge, then a summary](docs/images/get-started/workflow.jpg)
-
-### Scenario 3: GitHub event-driven automation — respond to issues and PRs unattended
-
-Once your guidelines, local skills, and doc library are in place, connect **GitHub event triggers** so your agent team reacts directly to repository activity — no heavy task-board syncing required, events wake channel agents immediately (see [Automation & event triggers](docs/en/automation.md) for full details and external webhooks).
-
-1. **Save a GitHub token and create a GitHub polling source (no public IP needed).** Under **Global settings → Credentials**, create a `GITHUB` environment with a `TOKEN` variable (injected only as workspace credential files; `gh` and `git` inside scripts and agent runs reuse it automatically, while secret values stay out of prompts and are redacted from logs). Then under **Global settings → Webhook sources**, click **+ New GitHub polling source**, pick that credential, set the poll interval (default 60s), and optionally enable account notifications (`@mentions`, assignments, review requests).
-   > If your host has a public URL or tunnel, you can also use an external webhook source on the dedicated signature-verified port `8322` for sub-second delivery — the script format is identical.
-
-2. **Ask the orchestrator to write the event script and subscribe repositories.** No need to hand-write scripts or hardcode repos in the source — just say in chat: "write an automation script subscribed to the `github` source for `issues` and `pull_request` events on `acme/webshop`; when a new issue opens, wake `@lead` in the channel to handle it following `dev-workflow`, and notify the channel when a PR merges". The orchestrator saves it via `automation.save` with `github_repos` / `github_events` and it takes effect within seconds; adding more repositories later is just a one-line update by the agent.
+2. **Add a GitHub polling source & subscribe repositories (no public IP needed)**: under **Global settings → Credentials**, create a `GITHUB` environment with `TOKEN` (delivered only via workspace files; `gh` and `git` reuse it automatically while values stay out of prompts and are redacted from logs), then add a GitHub polling source under **Webhook sources** (external webhooks on port 8322 are also supported if you have a public endpoint). Next, ask `@claude` in chat to write an automation script subscribing to `issues` and `pull_request` events; adding more repositories later is a one-line update.
 
    <details>
    <summary>Example script: GitHub events waking a channel agent directly</summary>
@@ -149,15 +128,15 @@ Once your guidelines, local skills, and doc library are in place, connect **GitH
 
    case "$MISSIONCREW_WEBHOOK_EVENT.$action" in
      issues.opened)
-       jq -c '{channel: "general", mentions: ["lead"],
+       jq -c '{channel: "general", mentions: ["claude"],
                content: ("New Issue #\(.payload.issue.number) \(.payload.issue.title)\n"
-                         + "\(.payload.issue.html_url)\nPlease evaluate following dev-workflow, fix in a worktree, and open a PR")}' \
+                         + "\(.payload.issue.html_url)\nPlease evaluate following dev-workflow, fix in a worktree, open a PR, archive the write-up to docs, and update local skills if relevant")}' \
          "$MISSIONCREW_WEBHOOK_EVENT_FILE" \
          | "$MISSIONCREW_AGENT_TOOL_PYTHON" -m missioncrew.agent_tool call message.publish --arguments-file -
        ;;
      pull_request.merged)
        title=$(gh api "$(jq -r '.payload.pull_request.url' "$MISSIONCREW_WEBHOOK_EVENT_FILE")" --jq .title)
-       jq -c --arg title "$title" '{channel: "general", mentions: ["lead"],
+       jq -c --arg title "$title" '{channel: "general", mentions: ["claude"],
                content: ("PR #\(.payload.number) merged: \($title). Please update project docs and clean up its worktree.")}' \
          "$MISSIONCREW_WEBHOOK_EVENT_FILE" \
          | "$MISSIONCREW_AGENT_TOOL_PYTHON" -m missioncrew.agent_tool call message.publish --arguments-file -
@@ -168,11 +147,15 @@ Once your guidelines, local skills, and doc library are in place, connect **GitH
 
    </details>
 
-3. **Result: autonomous end-to-end delivery & event callbacks.** As soon as a new issue lands or someone `@mentions` you on `acme/webshop`, the script posts into the channel and wakes the agent: it analyzes the issue, fixes it in an isolated worktree, runs your local `local-ci` skill, records the root cause and verification report in the project doc library, opens a PR, and replies on GitHub. When an agent needs to wait for a human reply or a PR merge before taking the next step, it registers a **one-shot GitHub event callback (`callback.create`)** to wake back up automatically; periodic maintenance checks can also run on a `cron` schedule in the same automation system.
+3. **Result: auto-fix issues, publish docs & iterate local skills**: as soon as a new issue lands, the script wakes `@claude`, which dispatches `@codex` to fix in an isolated worktree, run local `local-ci`, and open a PR, has `@kimi` add concurrency tests, publishes the postmortem to project docs via `document.publish`, and appends the pitfall into your local `code-review` skill via `skill.save` so future reviews catch it automatically. When a step must wait for human comments or a PR merge, roles can register a one-shot event callback (`callback.create`) or pair with cron schedules.
 
-   ![Issue #231 auto-dispatched to the orchestrator: analysis, fix, PR, and summary posted back to the channel](docs/images/get-started/auto-dispatch.jpg)
+   ![GitHub event auto-waking @claude: coordinates @codex fix & PR #233, @kimi verification, then publishes project doc and updates local code-review skill](docs/images/get-started/auto-dispatch.jpg)
 
-   > If you also want a visual Kanban overview of external issues, scripts can optionally sync data sources with `board_source.save` — see [docs/en/automation.md](docs/en/automation.md).
+### Continue on your phone
+
+The service listens on loopback only by default. To follow progress, approve permissions, or send a quick instruction from your phone, start with `mc start --host 0.0.0.0` (or `mc restart --host 0.0.0.0`), join the same LAN, and open `http://<your computer's LAN IP>:8321` — the UI switches to a mobile layout automatically. There is no authentication, so only enable this on a trusted network — see [SECURITY.md](SECURITY.md).
+
+<img src="docs/images/get-started/mobile.jpg" width="300" alt="The same channel on a phone, following @claude, @codex, and @kimi">
 
 ---
 
