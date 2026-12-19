@@ -43,18 +43,39 @@ mc start --open
 
 **最省事的做法是让你的 Agent 来装**：在本仓库目录里打开常用的 Agent CLI（如 Claude Code、Codex），让它读这份 README，帮你安装依赖、用 pm2 部署成常驻服务，并顺带讲解各项配置和下面三个场景怎么用。想自己动手，按下面的步骤即可。
 
-环境要求：Python 3.10+、[uv](https://docs.astral.sh/uv/)，以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
+环境要求：[uv](https://docs.astral.sh/uv/)（会自动准备 Python 3.10+，无需手动折腾 Python 环境），以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
 
-**直接用 `uv` 安装并长期运行（推荐，无需克隆仓库）**：
+**第一步：安装 `uv`（已安装可跳过）**
+
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# macOS 也可以用 Homebrew：brew install uv
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# 如果本机已有 pip，也可以直接装
+pip install uv
+```
+
+安装完成后重开一个终端窗口（确认 `uv --version` 可用）。
+
+**第二步：安装并长期运行 MissionCrew（推荐，无需克隆仓库）**
 
 ```bash
 # 安装到本机 PATH（同时提供 mc 与 missioncrew 命令）
 uv tool install git+https://github.com/zhaozhaozz/MissionCrew
 mc start --open    # 后台常驻启动并打开页面；后续用 mc status / mc logs / mc restart / mc stop 管理
 
+# 后续升级到最新版本
+uv tool upgrade missioncrew && mc restart
+
 # 若只想临时试用（不安装，关闭终端即停）
 uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
 ```
+
+> 提示：如果安装后提示找不到 `mc` 命令，运行一次 `uv tool update-shell` 并重开终端，即可把 `uv` 工具目录加入 `PATH`。
 
 **从源码仓库开发运行**：
 

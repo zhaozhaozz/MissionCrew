@@ -43,18 +43,39 @@ mc start --open
 
 **The easiest way is to let your agent install it**: open your usual Agent CLI (such as Claude Code or Codex) in this repository, ask it to read this README, install the dependencies, deploy the service under pm2, and walk you through the configuration and the three scenarios below. To do it yourself, follow the steps below.
 
-Requirements: Python 3.10+, [uv](https://docs.astral.sh/uv/), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
+Requirements: [uv](https://docs.astral.sh/uv/) (automatically downloads Python 3.10+ if missing, so you don't need to manage Python by hand), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
 
-**Install and run with `uv` (recommended, no git clone required)**:
+**Step 1: install `uv` (skip if already installed)**
+
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Or on macOS via Homebrew: brew install uv
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# Or via pip if you already have Python
+pip install uv
+```
+
+Open a new terminal afterwards and verify `uv --version` works.
+
+**Step 2: install and run MissionCrew (recommended, no git clone required)**
 
 ```bash
 # Install on PATH for long-term use (provides both `mc` and `missioncrew`)
 uv tool install git+https://github.com/zhaozhaozz/MissionCrew
 mc start --open    # start in background and open the UI; manage with mc status / logs / restart / stop
 
+# Upgrade to the latest version later
+uv tool upgrade missioncrew && mc restart
+
 # Or try it ephemerally without installing (stops when the terminal closes)
 uvx --from git+https://github.com/zhaozhaozz/MissionCrew missioncrew serve --open
 ```
+
+> Tip: if `mc` is not found on `PATH` after installing, run `uv tool update-shell` once and reopen your terminal.
 
 **Run from a source checkout**:
 
