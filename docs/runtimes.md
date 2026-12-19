@@ -315,7 +315,7 @@ grok/copilot 的 effort 进的是 ACP serve 命令，改档位会改变 `acp.py`
 
 环境变量方面，子进程环境是 `host_isolated_environ()` 的结果叠加本次执行的 `cfg.env`（平台注入的 `MISSIONCREW_*`）。服务进程的环境本来会整份铺给 Agent CLI，宿主注入的变量会让子进程以为自己跑在那个宿主里：CLI 去连宿主的 IPC，`git` 去调宿主的 askpass 而在无头执行中挂住。因此 `runtime/base.py` 按“变量来自宿主”剥掉一批——`VSCODE_*`、`CLAUDE_*`、`CURSOR_*`、`TERM_PROGRAM*` 等前缀，以及 `CLAUDECODE`（没有下划线，前缀匹配不到）、`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_EDITOR`、`PYTHONSTARTUP`、`SSH_AUTH_SOCK`、`SSH_CLIENT`、`SSH_CONNECTION` 这些名字上看不出来源的具体项。
 
-**PATH 和代理设置（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`）不在剥离范围内**：PATH 不是污染源，服务同样要靠它探测本机装了哪些 CLI，在启动脚本里重建最小 PATH 会让装在非标准目录的工具被误判为未安装；代理设置剥掉则会让 Agent 的下载退回直连。剥离发生在派发这一层而不是启动脚本，因此无论服务由 pm2、CLI 还是测试拉起，Agent 拿到的环境都一致；新增需要屏蔽的变量改 `base.py` 里那份清单即可。
+**PATH 和代理设置（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`）不在剥离范围内**：PATH 不是污染源，服务同样要靠它探测本机装了哪些 CLI，在启动脚本里重建最小 PATH 会让装在非标准目录的工具被误判为未安装；代理设置剥掉则会让 Agent 的下载退回直连。剥离发生在派发这一层而不是启动脚本，因此无论服务由 `mc start`、前台 `mc serve` 还是测试拉起，Agent 拿到的环境都一致；新增需要屏蔽的变量改 `base.py` 里那份清单即可。
 
 完整的目录职责、历史隔离和内部数据边界见 [Agent harness 工作区与项目资料边界](agent-harness-workspace.md)。
 

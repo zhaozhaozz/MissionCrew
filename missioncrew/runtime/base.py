@@ -37,7 +37,7 @@ def host_isolated_environ(
         source: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """剥掉宿主注入的变量,得到派发 Agent 用的基础环境。
 
-    放在派发这一层而不是启动脚本里:无论服务由 pm2、CLI 还是测试拉起,
+    放在派发这一层而不是启动脚本里:无论服务由 mc start、前台 CLI 还是测试拉起,
     Agent 拿到的环境都一致,不依赖"必须用某个脚本启动"的约定。
     """
     items: Mapping[str, str] = os.environ if source is None else source

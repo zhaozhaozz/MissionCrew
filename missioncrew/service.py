@@ -1,12 +1,15 @@
 """脱离源码仓库目录的本机服务生命周期管理。
 
-给 `uv tool install` / `uvx` / `pipx` 安装的用户提供零额外依赖的后台常驻能力
+给 `uv tool install` / `uvx` / 源码安装用户提供零额外依赖的后台常驻能力
 (`mc start` / `stop` / `restart` / `status` / `logs`)与 `mc serve --open`。
-与 `scripts/serve.sh`(pm2) 共用同一数据目录(`MISSIONCREW_HOME`,默认 `~/.missioncrew/`)
-及同一份日志文件 `server.log`,互不冲突。
+后台由轻量守护进程(`python -m missioncrew.service`)托管主服务进程:主进程
+意外崩溃时按退避间隔自动拉起;若短时间内连续崩溃达到上限则自动熔断停止,
+避免无限重启占满资源。服务状态与日志均落在数据目录(`MISSIONCREW_HOME`,默认
+`~/.missioncrew/`)的 `server.json` 与 `server.log`。
 """
 from __future__ import annotations
 
+import argparse
 from collections import deque
 import json
 import os
@@ -28,6 +31,14 @@ from .core.config import db_path, mc_home
 DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8321
 DEFAULT_WEBHOOK_PORT = 8322
+
+# 崩溃自动拉起与熔断参数:
+# - 主进程稳定存活超过 DEFAULT_STABLE_RUN_SECONDS 后崩溃,连续崩溃计数归零;
+# - 连续短命崩溃达到 DEFAULT_MAX_CONSECUTIVE_CRASHES 次则熔断停止,不再拉起。
+DEFAULT_MAX_CONSECUTIVE_CRASHES = 5
+DEFAULT_STABLE_RUN_SECONDS = 60.0
+DEFAULT_RESTART_BACKOFFS = (2.0, 4.0, 8.0, 15.0)
+DEFAULT_CHILD_STOP_TIMEOUT = 25.0
 
 
 class ServiceError(RuntimeError):
@@ -241,8 +252,194 @@ def write_state(data: dict) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def clear_state() -> None:
+def clear_state(*, expected_pid: int | None = None) -> None:
+    if expected_pid is not None:
+        current = read_state()
+        if current and current.get("pid") != expected_pid:
+            return
     state_path().unlink(missing_ok=True)
+
+
+def _supervisor_log(message: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    sys.stderr.write(f"[{ts}] [missioncrew-daemon] {message}\n")
+    sys.stderr.flush()
+
+
+def _serve_child_command(
+    *,
+    host: str,
+    port: int,
+    webhook_host: str,
+    webhook_port: int,
+    chat_workers: int | None = None,
+) -> list[str]:
+    cmd = [
+        sys.executable, "-m", "missioncrew.cli", "serve",
+        "--host", host,
+        "--port", str(port),
+        "--webhook-host", webhook_host,
+        "--webhook-port", str(webhook_port),
+    ]
+    if chat_workers is not None:
+        cmd.extend(["--chat-workers", str(chat_workers)])
+    return cmd
+
+
+def _terminate_child(child: subprocess.Popen, timeout: float) -> None:
+    if child.poll() is not None:
+        return
+    try:
+        child.terminate()
+    except OSError:
+        return
+    deadline = time.monotonic() + max(0.2, timeout)
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        child.kill()
+        child.wait(timeout=3.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def run_supervisor(
+    *,
+    host: str,
+    port: int,
+    webhook_host: str,
+    webhook_port: int,
+    chat_workers: int | None = None,
+    max_crashes: int = DEFAULT_MAX_CONSECUTIVE_CRASHES,
+    stable_seconds: float = DEFAULT_STABLE_RUN_SECONDS,
+    backoffs: tuple[float, ...] = DEFAULT_RESTART_BACKOFFS,
+    child_stop_timeout: float = DEFAULT_CHILD_STOP_TIMEOUT,
+    child_cmd: list[str] | None = None,
+) -> int:
+    """轻量守护循环:拉起主服务并在意外崩溃后按退避重启,连续崩溃达上限后熔断退出。"""
+    command = list(child_cmd) if child_cmd else _serve_child_command(
+        host=host, port=port,
+        webhook_host=webhook_host, webhook_port=webhook_port,
+        chat_workers=chat_workers,
+    )
+    max_crashes = max(1, int(max_crashes))
+    stable_seconds = max(0.0, float(stable_seconds))
+    backoff_seq = tuple(max(0.0, float(x)) for x in backoffs) or (2.0,)
+
+    stop_event = threading.Event()
+    active_child: list[subprocess.Popen | None] = [None]
+    supervisor_pid = os.getpid()
+    started_at = time.time()
+    restarts = 0
+    consecutive_crashes = 0
+    last_exit_code: int | None = None
+    last_crash_at = 0.0
+
+    def _on_stop_signal(_signum, _frame) -> None:
+        stop_event.set()
+        child = active_child[0]
+        if child is not None and child.poll() is None:
+            try:
+                os.kill(child.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _on_stop_signal)
+    signal.signal(signal.SIGINT, _on_stop_signal)
+
+    def _save_state(child_pid: int | None, child_started_at: float) -> None:
+        write_state({
+            "pid": supervisor_pid,
+            "child_pid": child_pid,
+            "supervisor": True,
+            "host": host,
+            "port": port,
+            "webhook_host": webhook_host,
+            "webhook_port": webhook_port,
+            "chat_workers": chat_workers,
+            "started_at": started_at,
+            "child_started_at": child_started_at,
+            "restarts": restarts,
+            "consecutive_crashes": consecutive_crashes,
+            "max_crashes": max_crashes,
+            "last_exit_code": last_exit_code,
+            "last_crash_at": last_crash_at,
+            "python": sys.executable,
+        })
+
+    exit_code = 0
+    try:
+        while not stop_event.is_set():
+            child_started_at = time.time()
+            child_started_mono = time.monotonic()
+            child = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            active_child[0] = child
+            _save_state(child.pid, child_started_at)
+            if restarts == 0:
+                _supervisor_log(
+                    f"已启动服务守护 (daemon_pid={supervisor_pid}, worker_pid={child.pid})")
+            else:
+                _supervisor_log(
+                    f"已自动拉起主进程 (worker_pid={child.pid}, 累计重启={restarts})")
+
+            while child.poll() is None:
+                if stop_event.is_set():
+                    _terminate_child(child, child_stop_timeout)
+                    break
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    continue
+
+            active_child[0] = None
+            rc = child.returncode
+            if stop_event.is_set():
+                _supervisor_log(f"收到停止信号，主进程已退出 (code={rc})")
+                exit_code = 0
+                break
+            if rc == 0:
+                _supervisor_log("主进程正常退出 (code=0)，守护进程随之退出")
+                exit_code = 0
+                break
+
+            uptime = time.monotonic() - child_started_mono
+            last_exit_code = rc
+            last_crash_at = time.time()
+            if uptime >= stable_seconds:
+                consecutive_crashes = 0
+            consecutive_crashes += 1
+            if consecutive_crashes >= max_crashes:
+                _supervisor_log(
+                    f"主进程异常退出 (code={rc}, 存活 {uptime:.1f}s)；"
+                    f"连续崩溃 {consecutive_crashes}/{max_crashes} 次"
+                    f"（稳定阈值 {stable_seconds:g}s），已熔断停止自动拉起以避免资源占用"
+                )
+                exit_code = 1
+                break
+
+            delay = backoff_seq[min(consecutive_crashes - 1, len(backoff_seq) - 1)]
+            _supervisor_log(
+                f"主进程异常退出 (code={rc}, 存活 {uptime:.1f}s)，"
+                f"{delay:g}s 后自动拉起（连续崩溃 {consecutive_crashes}/{max_crashes}）"
+            )
+            _save_state(None, child_started_at)
+            if stop_event.wait(delay):
+                _supervisor_log("退避等待期间收到停止信号，取消重启")
+                exit_code = 0
+                break
+            restarts += 1
+    finally:
+        child = active_child[0]
+        if child is not None and child.poll() is None:
+            _terminate_child(child, child_stop_timeout)
+        clear_state(expected_pid=supervisor_pid)
+    return exit_code
 
 
 def live_state() -> dict | None:
@@ -360,11 +557,11 @@ def start_service(
     )
     if is_port_open(opts["host"], opts["port"]):
         raise ServiceError(
-            f"端口 {opts['port']} 已被占用（可能已有前台 mc serve、pm2 或其他进程在运行）"
+            f"端口 {opts['port']} 已被占用（可能已有前台 mc serve 或其他进程在运行）"
         )
 
     cmd = [
-        sys.executable, "-m", "missioncrew.cli", "serve",
+        sys.executable, "-m", "missioncrew.service",
         "--host", opts["host"],
         "--port", str(opts["port"]),
         "--webhook-host", opts["webhook_host"],
@@ -390,30 +587,38 @@ def start_service(
             close_fds=True,
         )
 
-    state = {
+    fallback_state = {
         "pid": proc.pid,
+        "supervisor": True,
         **opts,
         "started_at": time.time(),
+        "restarts": 0,
+        "consecutive_crashes": 0,
         "python": sys.executable,
     }
-    write_state(state)
 
     deadline = time.monotonic() + ready_timeout
     while time.monotonic() < deadline:
         code = proc.poll()
         if code is not None:
-            clear_state()
+            clear_state(expected_pid=proc.pid)
             tail = ""
             try:
-                tail = read_log_tail(15).strip()
+                tail = read_log_tail(20).strip()
             except ServiceError:
                 pass
             detail = f"\n最近日志:\n{tail}" if tail else ""
             raise ServiceError(f"服务启动失败（退出码 {code}）{detail}")
         if is_healthy(opts["host"], opts["port"], timeout=0.6):
+            state = read_state()
+            if not state or state.get("pid") != proc.pid:
+                state = fallback_state
             return state, False
         time.sleep(0.15)
 
+    # 启动阶段超时未就绪:终止守护进程,避免留下空转重启的孤儿 daemon
+    _terminate_child(proc, 5.0)
+    clear_state(expected_pid=proc.pid)
     raise ServiceError(
         f"服务进程已启动 (pid={proc.pid})，但在 {ready_timeout:g}s 内未通过 "
         f"/api/overview 健康检查；请执行 mc logs 查看日志"
@@ -448,29 +653,41 @@ def stop_service(*, force: bool = False, timeout: float = 30.0) -> dict | None:
             )
 
     pid = int(state["pid"])
+    child_pid = state.get("child_pid")
+
+    def _still_alive() -> bool:
+        if is_missioncrew_pid_alive(pid):
+            return True
+        if isinstance(child_pid, int) and child_pid != pid and is_missioncrew_pid_alive(child_pid):
+            return True
+        return False
+
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
-        clear_state()
+        clear_state(expected_pid=pid)
         return state
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not is_missioncrew_pid_alive(pid):
-            clear_state()
+        if not _still_alive():
+            clear_state(expected_pid=pid)
             return state
         time.sleep(0.15)
 
     if force:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            clear_state()
-            return state
+        latest = read_state() or state
+        latest_child = latest.get("child_pid")
+        for target in (latest_child, child_pid, pid):
+            if isinstance(target, int) and target > 0:
+                try:
+                    os.kill(target, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         kill_deadline = time.monotonic() + 5.0
         while time.monotonic() < kill_deadline:
-            if not is_missioncrew_pid_alive(pid):
-                clear_state()
+            if not _still_alive():
+                clear_state(expected_pid=pid)
                 return state
             time.sleep(0.1)
 
@@ -480,7 +697,7 @@ def stop_service(*, force: bool = False, timeout: float = 30.0) -> dict | None:
 
 
 def service_status(probe_port: int | None = None) -> dict:
-    """返回服务状态摘要,同时兼容检测非 mc start 启动(如 pm2 / 前台 serve)的实例。"""
+    """返回服务状态摘要,同时兼容检测前台 mc serve 等非托管实例。"""
     state = live_state()
     if state is not None:
         healthy = is_healthy(state["host"], state["port"])
@@ -523,3 +740,39 @@ def service_status(probe_port: int | None = None) -> dict:
         "home": str(mc_home()),
         "log": str(log_path()),
     }
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="MissionCrew 后台服务守护进程")
+    parser.add_argument("--host", default=DEFAULT_SERVE_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_SERVE_PORT)
+    parser.add_argument("--webhook-host", default=DEFAULT_SERVE_HOST)
+    parser.add_argument("--webhook-port", type=int, default=DEFAULT_WEBHOOK_PORT)
+    parser.add_argument("--chat-workers", type=int, default=None)
+    parser.add_argument("--max-crashes", type=int, default=DEFAULT_MAX_CONSECUTIVE_CRASHES)
+    parser.add_argument("--stable-seconds", type=float, default=DEFAULT_STABLE_RUN_SECONDS)
+    parser.add_argument("--backoff", default="")
+    parser.add_argument("--child-stop-timeout", type=float, default=DEFAULT_CHILD_STOP_TIMEOUT)
+    parser.add_argument("--child-cmd-json", default="")
+    args = parser.parse_args(argv)
+    backoffs = (
+        tuple(float(item.strip()) for item in args.backoff.split(",") if item.strip())
+        if args.backoff.strip() else DEFAULT_RESTART_BACKOFFS
+    )
+    child_cmd = json.loads(args.child_cmd_json) if args.child_cmd_json else None
+    return run_supervisor(
+        host=args.host,
+        port=args.port,
+        webhook_host=args.webhook_host,
+        webhook_port=args.webhook_port,
+        chat_workers=args.chat_workers,
+        max_crashes=args.max_crashes,
+        stable_seconds=args.stable_seconds,
+        backoffs=backoffs,
+        child_stop_timeout=args.child_stop_timeout,
+        child_cmd=child_cmd,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

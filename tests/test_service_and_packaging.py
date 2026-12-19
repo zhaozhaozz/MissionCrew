@@ -1,10 +1,14 @@
 """uv 分发打包契约、platform-docs wheel 回退与 mc 后台服务管理测试。"""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
+import sys
+import time
 import tomllib
 
 import pytest
@@ -128,10 +132,13 @@ def test_cli_start_status_logs_gate_restart_stop(tmp_path, monkeypatch):
         assert "已在后台运行" in again.output
         assert service_mod.live_state()["pid"] == first_pid
 
-        # 3. status 健康检查通过,logs 输出启动日志
+        # 3. status 健康检查通过,显示守护与主进程 PID,logs 输出启动日志
         st = runner.invoke(app, ["status"])
         assert st.exit_code == 0, st.output
         assert "健康" in st.output and str(first_pid) in st.output
+        assert state.get("supervisor") is True
+        assert isinstance(state.get("child_pid"), int) and state["child_pid"] != first_pid
+        assert f"worker={state['child_pid']}" in st.output
 
         logs = runner.invoke(app, ["logs", "-n", "20"])
         assert logs.exit_code == 0, logs.output
@@ -185,3 +192,154 @@ def test_cli_start_status_logs_gate_restart_stop(tmp_path, monkeypatch):
                 service_mod.stop_service(force=True, timeout=5.0)
             except Exception:
                 pass
+
+
+def _spawn_supervisor_for_test(
+    home: Path,
+    child_script: Path,
+    *,
+    max_crashes: int = 3,
+    stable_seconds: float = 60.0,
+    backoff: str = "0.05",
+) -> subprocess.Popen:
+    env = os.environ.copy()
+    env["MISSIONCREW_HOME"] = str(home)
+    env["PYTHONUNBUFFERED"] = "1"
+    return subprocess.Popen(
+        [
+            sys.executable, "-m", "missioncrew.service",
+            "--port", str(_free_port()),
+            "--webhook-port", "0",
+            "--max-crashes", str(max_crashes),
+            "--stable-seconds", str(stable_seconds),
+            "--backoff", backoff,
+            "--child-stop-timeout", "3",
+            "--child-cmd-json", json.dumps([sys.executable, str(child_script)]),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+    )
+
+
+def test_supervisor_auto_restarts_after_crash_and_stops_cleanly(tmp_path, monkeypatch):
+    """主进程意外崩溃后守护进程自动拉起,stop_service 能优雅清理守护与子进程。"""
+    home = tmp_path / "home"
+    monkeypatch.setenv("MISSIONCREW_HOME", str(home))
+    counter_file = tmp_path / "runs.txt"
+    child_script = tmp_path / "flaky.py"
+    child_script.write_text(
+        "import os, signal, sys, time\n"
+        f"p = {str(counter_file)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "if n == 0:\n"
+        "    sys.exit(1)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+
+    sup = _spawn_supervisor_for_test(home, child_script, max_crashes=3, backoff="0.05")
+    try:
+        deadline = time.monotonic() + 8.0
+        restarted_state = None
+        while time.monotonic() < deadline:
+            st = service_mod.read_state()
+            if st and st.get("restarts", 0) >= 1 and st.get("child_pid"):
+                restarted_state = st
+                break
+            time.sleep(0.05)
+        assert restarted_state is not None
+        assert restarted_state["pid"] == sup.pid
+        assert restarted_state["restarts"] == 1
+        assert int(counter_file.read_text()) == 2
+
+        stopped = service_mod.stop_service(force=True, timeout=5.0)
+        assert stopped is not None and stopped["pid"] == sup.pid
+        assert sup.wait(timeout=5.0) == 0
+        assert not service_mod.state_path().exists()
+    finally:
+        if sup.poll() is None:
+            sup.kill()
+            sup.wait(timeout=3.0)
+
+
+def test_supervisor_circuit_breaker_stops_after_consecutive_crashes(tmp_path, monkeypatch):
+    """连续短命崩溃达到上限后熔断退出,避免无限重启占资源。"""
+    home = tmp_path / "home"
+    monkeypatch.setenv("MISSIONCREW_HOME", str(home))
+    counter_file = tmp_path / "crashes.txt"
+    child_script = tmp_path / "always_crash.py"
+    child_script.write_text(
+        "import os, sys\n"
+        f"p = {str(counter_file)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+
+    sup = _spawn_supervisor_for_test(home, child_script, max_crashes=3, backoff="0.05")
+    out, _ = sup.communicate(timeout=10.0)
+    assert sup.returncode == 1
+    assert int(counter_file.read_text()) == 3
+    assert "已熔断停止自动拉起" in out
+    assert not service_mod.state_path().exists()
+
+
+def test_supervisor_resets_crash_counter_after_stable_run(tmp_path, monkeypatch):
+    """主进程稳定运行超过阈值后崩溃,连续崩溃计数归零,不误触熔断。"""
+    home = tmp_path / "home"
+    monkeypatch.setenv("MISSIONCREW_HOME", str(home))
+    counter_file = tmp_path / "steps.txt"
+    child_script = tmp_path / "stable_then_crash.py"
+    child_script.write_text(
+        "import os, sys, time\n"
+        f"p = {str(counter_file)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "if n == 0:\n"
+        "    sys.exit(1)\n"
+        "if n == 1:\n"
+        "    time.sleep(0.35)\n"
+        "    sys.exit(1)\n"
+        "if n == 2:\n"
+        "    sys.exit(1)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    # max_crashes=3: 若第 2 次稳定存活后未清零计数,第 3 次崩溃就会熔断而到不了第 4 次
+    sup = _spawn_supervisor_for_test(
+        home, child_script, max_crashes=3, stable_seconds=0.2, backoff="0.05")
+    out, _ = sup.communicate(timeout=10.0)
+    assert sup.returncode == 0
+    assert int(counter_file.read_text()) == 4
+    assert "正常退出" in out
+    assert not service_mod.state_path().exists()
+
+
+def test_supervisor_does_not_restart_on_clean_exit(tmp_path, monkeypatch):
+    """主进程以退出码 0 正常退出时,守护进程不重启。"""
+    home = tmp_path / "home"
+    monkeypatch.setenv("MISSIONCREW_HOME", str(home))
+    counter_file = tmp_path / "clean.txt"
+    child_script = tmp_path / "clean_exit.py"
+    child_script.write_text(
+        "import os, sys\n"
+        f"p = {str(counter_file)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    sup = _spawn_supervisor_for_test(home, child_script, max_crashes=3, backoff="0.05")
+    out, _ = sup.communicate(timeout=10.0)
+    assert sup.returncode == 0
+    assert int(counter_file.read_text()) == 1
+    assert "正常退出" in out
+    assert not service_mod.state_path().exists()

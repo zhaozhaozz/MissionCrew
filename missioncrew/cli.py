@@ -40,7 +40,7 @@ app.add_typer(chat_app, name="chat")
 app.add_typer(role_app, name="role")
 
 # 平台没有身份验证,默认只监听本机;局域网访问需显式 --host 0.0.0.0 或
-# 环境变量 MISSIONCREW_HOST(便于 pm2 等托管方式不改命令行)。
+# 环境变量 MISSIONCREW_HOST。
 DEFAULT_SERVE_HOST = service_mod.DEFAULT_SERVE_HOST
 DEFAULT_SERVE_PORT = service_mod.DEFAULT_SERVE_PORT
 DEFAULT_WEBHOOK_PORT = service_mod.DEFAULT_WEBHOOK_PORT
@@ -170,7 +170,7 @@ def start(host: Optional[str] = None,
               "--open", help="就绪后自动在默认浏览器打开页面")] = False,
           timeout: Annotated[float, typer.Option(
               help="等待服务通过健康检查的秒数")] = 20.0):
-    """在后台常驻启动 MissionCrew（脱离源码仓库目录也可用，无需 pm2）。"""
+    """在后台常驻启动 MissionCrew（内置轻量守护进程，主进程崩溃自动拉起，连续崩溃自动熔断）。"""
     try:
         state, already = service_mod.start_service(
             host=host, port=port, chat_workers=chat_workers,
@@ -208,7 +208,7 @@ def stop(force: Annotated[bool, typer.Option(
             st = info["state"]
             typer.echo(
                 f"未找到 mc start 托管的后台实例；但检测到 "
-                f"http://{st['host']}:{st['port']} 正在运行（可能是 pm2 或前台 mc serve），"
+                f"http://{st['host']}:{st['port']} 正在运行（可能是前台 mc serve 或其他托管方式），"
                 "请用对应方式停止",
                 err=True,
             )
@@ -266,10 +266,15 @@ def status(port: Optional[int] = typer.Option(
     active = info["active"]
     if info["managed"]:
         health = "健康" if info["healthy"] else "无响应"
-        typer.echo(f"MissionCrew 运行中 (pid={st['pid']}，状态: {health})")
+        extra_bits = [f"pid={st['pid']}"]
+        if st.get("child_pid"):
+            extra_bits.append(f"worker={st['child_pid']}")
+        if st.get("supervisor"):
+            extra_bits.append(f"崩溃拉起=开启(累计重启 {st.get('restarts', 0)})")
+        typer.echo(f"MissionCrew 运行中 ({'，'.join(extra_bits)}，状态: {health})")
         _echo_service_endpoints(st)
     else:
-        typer.echo("MissionCrew 运行中（非 mc start 托管，可能是 pm2 或前台 mc serve）")
+        typer.echo("MissionCrew 运行中（非 mc start 托管，可能是前台 mc serve 或外部进程）")
         typer.echo(f"  看板: http://{st['host']}:{st['port']}")
         typer.echo(f"  数据目录: {info['home']}")
     typer.echo(

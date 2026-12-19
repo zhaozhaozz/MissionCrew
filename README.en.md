@@ -49,7 +49,7 @@ Please install and start MissionCrew in the background on this machine following
 
 To do it yourself, follow the steps below.
 
-Requirements: [uv](https://docs.astral.sh/uv/) (automatically downloads Python 3.10+ if missing, so you don't need to manage Python by hand), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you manage the process with pm2 or use pi for custom API models.
+Requirements: [uv](https://docs.astral.sh/uv/) (automatically downloads Python 3.10+ if missing, so you don't need to manage Python by hand), and at least one logged-in Agent CLI on this machine (such as `claude` or `codex`); Node.js 18+ is only needed if you use `pi` for custom API models.
 
 **Step 1: install `uv` (skip if already installed)**
 
@@ -106,7 +106,7 @@ Getting several agents to cooperate used to mean asking one tool for a plan, cop
 
 Here the human mentions `@claude` and `@codex` together to investigate a slow order endpoint; they find an N+1 query and a missing index respectively. Then `@claude` fixes both using Codex's finding, `@codex` reviews the change and `@kimi` adds regression tests — all without copying anything between tools.
 
-**Continue on your phone**: the service only listens on loopback by default. To follow progress or send a quick instruction from your phone, start it with `uv run mc serve --host 0.0.0.0` (or `MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start` under pm2), join the same LAN and open `http://<your computer's LAN IP>:8321`; the page switches to a mobile layout. There is no authentication, so only do this on a trusted network — see [SECURITY.md](SECURITY.md).
+**Continue on your phone**: the service only listens on loopback by default. To follow progress or send a quick instruction from your phone, start it with `mc start --host 0.0.0.0` (or `mc restart --host 0.0.0.0`), join the same LAN and open `http://<your computer's LAN IP>:8321`; the page switches to a mobile layout. There is no authentication, so only do this on a trusted network — see [SECURITY.md](SECURITY.md).
 
 <img src="docs/images/get-started/mobile.jpg" width="300" alt="The same channel on a phone">
 
@@ -265,38 +265,22 @@ Platform data (SQLite, document libraries, agent workspaces, logs) defaults to `
 
 ## Running in the background
 
-### Built-in background management (recommended; no repo checkout or pm2 needed)
-
-When installed with `uv tool install`, `mc` can manage the local background service directly (state and logs live in `~/.missioncrew/`, independent of any source checkout):
+MissionCrew ships with built-in native background service management — no Node.js or external process manager required (run `mc` directly after `uv tool install`, or `uv run mc` in a source checkout):
 
 ```bash
 mc start --open                          # start in background and open the UI (add --host 0.0.0.0 for LAN)
-mc status                                # check PID, /api/overview health, and active agent runs
+mc status                                # check daemon/worker PIDs, /api/overview health, restart count, and active runs
 mc logs -n 100                           # show the last 100 log lines (add -f to follow)
 mc restart                               # restart, keeping previous options and picking up updated PATH
 mc stop                                  # graceful stop (refuses while agents are active unless -f is passed)
 ```
 
-### Running under pm2 (from a source checkout)
+Key behaviors:
 
-In a source checkout you can also let [pm2](https://pm2.keymetrics.io/) manage the service (with crash autorestart). The repository ships a single entry point, `scripts/serve.sh` (configured in `ecosystem.config.cjs`, process name `missioncrew`, started as `.venv/bin/python -m missioncrew.cli serve`). Do not start the service by hand with `nohup`/`setsid`:
-
-```bash
-npm install -g pm2          # once
-
-scripts/serve.sh start      # start (loopback only; for LAN access: MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start)
-scripts/serve.sh status     # pm2 status missioncrew
-scripts/serve.sh logs 100   # last 100 log lines
-scripts/serve.sh restart    # restart
-scripts/serve.sh stop       # stop
-```
-
-Conventions:
-
-- The service inherits the caller's environment as usual — in particular the full `PATH`, which runtime detection relies on to find the installed Agent CLIs. After installing a new CLI run `scripts/serve.sh restart` (it passes `--update-env`) so the new tool is detected. Variables injected by host terminals (`VSCODE_*`, `CLAUDE_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, …) are stripped by the dispatch layer before agent subprocesses start, regardless of how the service was launched.
-- pm2 captures stdout/stderr into `~/.missioncrew/server.log`.
-- Health-check an endpoint that reads the database, such as `/api/overview`; the home page is static HTML and a 200 there proves nothing.
-- Before restarting or stopping, make sure no agent is running: no active instance on the *Runtime status* page and no queued or running task in any channel. pm2 gives the service up to 30 seconds to shut down gracefully and end the resident CLI sessions one by one.
+- **Thin crash-restarting daemon with circuit breaker**: `mc start` launches an ultra-lightweight Python stdlib supervisor daemon alongside the web server. If the server crashes unexpectedly, it automatically restarts with backoff (2s / 4s / 8s / 15s); if it crashes 5 times consecutively without staying up for 60 seconds, the circuit breaker stops retrying so a broken instance never spins CPU or memory. Clean exits and `mc stop` never trigger a restart.
+- **Full `PATH` inheritance & automatic host-env isolation**: the service inherits the caller's environment (especially `PATH`, used to detect installed Agent CLIs; after installing a new CLI, run `mc restart`). Variables injected by host terminals (`VSCODE_*`, `CLAUDE_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, …) are stripped by the dispatch layer before agent subprocesses start, regardless of how the service was launched.
+- **Active-work gate & logs**: `mc stop` and `mc restart` check for active chat runs, running runtime instances, and background tasks, refusing to interrupt live agents by default and shutting resident CLI sessions down gracefully; logs go to `~/.missioncrew/server.log`.
+- **Health checks**: hit an endpoint that reads the database, such as `/api/overview`; the home page is static HTML and a 200 there proves nothing.
 
 ## License
 

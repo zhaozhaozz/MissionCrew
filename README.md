@@ -49,7 +49,7 @@ mc start --open
 
 想自己动手，按下面的步骤即可。
 
-环境要求：[uv](https://docs.astral.sh/uv/)（会自动准备 Python 3.10+，无需手动折腾 Python 环境），以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；使用 pm2 托管或接入 pi 自定义 API 模型时需要 Node.js 18+。
+环境要求：[uv](https://docs.astral.sh/uv/)（会自动准备 Python 3.10+，无需手动折腾 Python 环境），以及本机至少一个已登录可用的 Agent CLI（如 `claude`、`codex`）；仅在通过 `pi` 接入自定义 API 模型时需要 Node.js 18+。
 
 **第一步：安装 `uv`（已安装可跳过）**
 
@@ -106,7 +106,7 @@ uv run mc serve    # 启动 Web 服务，默认监听 127.0.0.1:8321（加 --ope
 
 图中人类同时 `@claude` 和 `@codex` 排查订单接口变慢，两边分别找到 N+1 查询和缺失索引两个原因；接着 `@claude` 结合 Codex 的补充一起修复，再让 `@codex` 检视、`@kimi` 补回归用例，全程没有复制粘贴。
 
-**在手机上继续**：服务默认只监听本机。需要在手机上看进展或补一句指令时，用 `uv run mc serve --host 0.0.0.0`（pm2 托管时用 `MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start`）启动，手机连到同一局域网后打开 `http://<电脑的局域网 IP>:8321`，页面会自动切换到手机布局。平台没有身份验证，只在可信网络中这样做，详见 [SECURITY.md](SECURITY.md)。
+**在手机上继续**：服务默认只监听本机。需要在手机上看进展或补一句指令时，用 `mc start --host 0.0.0.0`（或 `mc restart --host 0.0.0.0`）启动，手机连到同一局域网后打开 `http://<电脑的局域网 IP>:8321`，页面会自动切换到手机布局。平台没有身份验证，只在可信网络中这样做，详见 [SECURITY.md](SECURITY.md)。
 
 <img src="docs/images/get-started/mobile.jpg" width="300" alt="手机上打开同一个频道">
 
@@ -261,42 +261,26 @@ MissionCrew 为 Agent 提供统一的 Agent Tool 命令接口，Agent 可以直�
 
 **平台没有任何身份验证**，Web/API 能浏览本机目录、调度 Agent 执行命令，因此 `mc serve` 默认只监听本机 `127.0.0.1`。需要从局域网其他设备访问时显式传 `--host 0.0.0.0`（或设置环境变量 `MISSIONCREW_HOST`），并且只在可信网络中这样做，绝不要暴露到公网；详见 [SECURITY.md](SECURITY.md)。聊天执行并发上限默认 16，可用 `--chat-workers <N>` 或环境变量 `MISSIONCREW_CHAT_MAX_WORKERS` 调整。自动化脚本的 webhook 走单独的端口（默认 8322），上面只有验签后触发脚本这一个入口；需要让 GitHub 等外部系统推送事件时只转发这个端口，见 [docs/automation.md](docs/automation.md)。
 
-平台数据（SQLite、文档库、Agent 工作区、pm2 日志）默认放在用户主目录的 `~/.missioncrew/`，可用环境变量 `MISSIONCREW_HOME` 覆盖，pm2 部署配置跟随同一变量；**业务代码仓内不会被写入任何平台文件**。
+平台数据（SQLite、文档库、Agent 工作区、服务状态与日志）默认放在用户主目录的 `~/.missioncrew/`，可用环境变量 `MISSIONCREW_HOME` 覆盖；**业务代码仓内不会被写入任何平台文件**。
 
 ## 后台常驻运行
 
-### 内置后台管理（推荐，无需克隆仓库或安装 pm2）
-
-通过 `uv tool install` 安装后，可以直接用 `mc` 管理本机后台服务（服务状态与日志均落在数据目录 `~/.missioncrew/`，不依赖源码目录）：
+MissionCrew 内置原生后台服务管理，无需额外安装 Node.js 或 pm2（通过 `uv tool install` 安装后直接运行 `mc`，在源码仓库内用 `uv run mc`）：
 
 ```bash
 mc start --open                          # 后台启动并打开浏览器（局域网访问加 --host 0.0.0.0）
-mc status                                # 查看进程状态、健康检查与活动中的 Agent 数量
+mc status                                # 查看守护/主进程 PID、健康检查、累计重启与活动 Agent 数量
 mc logs -n 100                           # 查看最近 100 行日志（加 -f 实时跟踪）
 mc restart                               # 重启（保留上次监听参数并继承当前终端最新 PATH）
 mc stop                                  # 优雅停止（存在活动 Agent 时默认拒绝，加 -f 强制停止）
 ```
 
-### 用 pm2 常驻运行（源码仓库部署）
+几条机制约定：
 
-在源码仓库中也可以交给 [pm2](https://pm2.keymetrics.io/) 托管（支持崩溃自动拉起）。仓库提供统一入口 `scripts/serve.sh`（配置在 `ecosystem.config.cjs`，服务名 `missioncrew`，用 `.venv/bin/python -m missioncrew.cli serve` 启动），不要再用 `nohup`/`setsid` 手工拉起：
-
-```bash
-npm install -g pm2          # 一次性安装 pm2
-
-scripts/serve.sh start      # 启动(默认只监听本机;局域网访问用 MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh start)
-scripts/serve.sh status     # 查看 pm2 状态(等价 pm2 status missioncrew)
-scripts/serve.sh logs 100   # 查看最近 100 行日志
-scripts/serve.sh restart    # 重启
-scripts/serve.sh stop       # 停止
-```
-
-几条约定：
-
-- 服务按常规继承调用方的环境变量，尤其是完整的 PATH——Runtime 检测靠它探测本机装了哪些 Agent CLI；新安装了 CLI 后执行 `scripts/serve.sh restart`（带 `--update-env`），新工具才会被检测到。宿主终端注入的变量（`VSCODE_*`、`CLAUDE_*`、`GIT_ASKPASS`、`SSH_AUTH_SOCK` 等）由派发层在启动 Agent 子进程前统一剥离，与启动方式无关。
-- 日志由 pm2 接管 stdout/stderr，写到数据目录的 `server.log`（默认 `~/.missioncrew/server.log`）。
-- 健康检查请访问 `/api/overview` 这类会读取数据库的接口；首页是静态 HTML，返回 200 不代表服务正常。
-- 重启或停止前先确认没有正在执行的 Agent：「运行状态」页没有运行中的实例，频道里没有排队或运行中的任务。pm2 停服时会给服务最多 30 秒优雅退出，逐个结束常驻的 CLI 会话。
+- **轻量崩溃自动拉起与熔断**：`mc start` 会在后台拉起极薄的守护进程（只用 Python 标准库，几乎不占资源）看管主服务进程。主服务意外崩溃后按退避间隔（2s / 4s / 8s / 15s）自动拉起；若短时间内（每次存活不足 60 秒）连续崩溃达到 5 次，则自动熔断停止拉起，避免异常循环占满机器资源。正常退出或 `mc stop` 不会重新拉起。
+- **完整继承 `PATH` 与自动剥离宿主变量**：服务按常规继承调用方环境，尤其是完整的 `PATH`——Runtime 检测靠它探测本机装了哪些 Agent CLI；新安装了 CLI 后执行 `mc restart` 即可刷新生效。宿主终端注入的变量（`VSCODE_*`、`CLAUDE_*`、`GIT_ASKPASS`、`SSH_AUTH_SOCK` 等）由派发层在启动 Agent 子进程前统一剥离，与启动方式无关。
+- **活动任务门控与日志**：`mc stop` / `mc restart` 停服前会自动检查数据库未结束运行、活动 Runtime 实例与后台命令，有活时默认拒绝中断，并给足优雅退出时间逐个结束常驻 CLI 会话；日志统一写入 `~/.missioncrew/server.log`。
+- **健康检查**：请访问 `/api/overview` 这类会读取数据库的接口；首页是静态 HTML，返回 200 不代表服务正常。
 
 ## 许可证
 

@@ -76,9 +76,9 @@ docs/                 详细文档,中文版在 docs/、英文版在 docs/en/(�
 - 完成代码修改并通过与风险相称的验证后，默认自动提交本次任务范围内的代码，不等待额外确认。
 - 提交前检查 `git status` 和暂存区，只纳入当前任务文件；保留用户已有或其他任务产生的未提交修改。
 - 提交完成后默认重启 MissionCrew。停服前必须同时确认数据库没有 `queued`、`running` 或 `waiting_user` 状态的 `chat_runs`，确认 `/api/runtime/status` 的 `summary.running` 为 0 且各实例 `background_tasks` 均为 0；存在活动 Agent 或后台命令时等待其结束，不得直接中断，除非用户明确要求强制停止。
-- 服务统一由 pm2 管理，入口是 `scripts/serve.sh {start|restart|stop|status|logs}`（配置在 `ecosystem.config.cjs`）；不要再用 `nohup`/`setsid` 手工拉起服务。服务按常规继承调用方环境，PATH 必须完整——Runtime 检测靠它探测本机装了哪些 Agent CLI。宿主终端注入的变量（`VSCODE_*`、`CLAUDE_*`、`CLAUDECODE`、`GIT_ASKPASS`、`SSH_AUTH_SOCK` 等）由派发层 `runtime/base.py` 的 `host_isolated_environ()` 统一剥离，不依赖启动方式；新增这类变量改那份清单，不要改启动脚本。
-- 启动后用 `pm2 status missioncrew` 确认单实例在线，并检查 `8321` 端口监听与 `/api/overview` 健康接口；日志在 `~/.missioncrew/server.log`（pm2 接管 stdout/stderr）。数据目录位于 `~/.missioncrew`，门控查询也连这份库。
+- 服务统一由内置的 `mc {start|restart|stop|status|logs}` 管理（源码仓内用 `uv run mc ...`），后台自带轻量守护进程（`missioncrew.service`）：主进程意外崩溃时按退避自动拉起，短时间内连续崩溃达上限自动熔断停止，不要再用 `nohup`/`setsid` 或 pm2 手工拉起服务。服务按常规继承调用方环境，PATH 必须完整——Runtime 检测靠它探测本机装了哪些 Agent CLI。宿主终端注入的变量（`VSCODE_*`、`CLAUDE_*`、`CLAUDECODE`、`GIT_ASKPASS`、`SSH_AUTH_SOCK` 等）由派发层 `runtime/base.py` 的 `host_isolated_environ()` 统一剥离，不依赖启动方式；新增这类变量改那份清单，不要改启动命令。
+- 启动后用 `uv run mc status` 确认单实例在线且健康，并检查 `8321` 端口监听与 `/api/overview` 健康接口；状态与日志落在 `~/.missioncrew/server.json` 与 `~/.missioncrew/server.log`。数据目录位于 `~/.missioncrew`，门控查询也连这份库。
 - 改动 `core/models.py` 等序列化字段后重启不可跳过：脚本、CLI、测试等旁路进程会用新代码把新字段写进 `db.sqlite3`，旧服务进程 `from_dict` 读到未知字段即抛 `TypeError`、接口 500。健康检查必须打 `/api/overview` 这类会读库的接口——首页是静态 HTML，返回 200 不代表服务正常。
 - 只改 `missioncrew/web/` 下静态文件（JS/CSS/HTML）时无需重启：`/assets` 以 no-cache + ETag 按请求读盘，提交后刷新页面即生效；用 `curl` 拉线上对应文件确认含新代码即可。只有改动 Python 代码才走上面的门控重启，不要为纯前端改动等待活动 Agent 结束。
 - 如果测试失败、无法安全区分待提交文件、提交失败或服务无法健康启动，不要生成不完整提交；先说明具体证据并继续排查。
-- 本机部署需要局域网访问:`mc serve` 默认只监听 127.0.0.1,重启时带上 `MISSIONCREW_HOST=0.0.0.0 scripts/serve.sh restart`(`--update-env` 会把它带给 pm2),或在 shell 配置里导出该变量。
+- 本机部署需要局域网访问:`mc start` / `mc serve` 默认只监听 127.0.0.1，首次启动时带上 `uv run mc start --host 0.0.0.0`（或导出 `MISSIONCREW_HOST=0.0.0.0`），后续 `uv run mc restart` 会自动保留上次监听参数并继承最新 PATH。
