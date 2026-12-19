@@ -320,10 +320,10 @@ def project_add(file: Path = typer.Option(..., help="项目定义 YAML 文件"))
             global_roles = seed_mod.validate_global_roles(store)
         except RuntimeError as exc:
             raise typer.BadParameter(str(exc))
-        # YAML 未写该键时用全局角色首项;显式写空字符串即无主控模式
+        # YAML 未写该键时默认无主控(所有角色地位平等);显式写角色 id 则指定主控
         p.orchestrator_role_id = (str(data.get("orchestrator_role_id") or "")
                                   if "orchestrator_role_id" in data
-                                  else global_roles[0].id)
+                                  else "")
     if (not is_new and p.orchestrator_role_id
             and store.get_role(p.id, p.orchestrator_role_id) is None):
         raise typer.BadParameter(f"主控角色不属于当前项目: @{p.orchestrator_role_id}")
@@ -390,15 +390,18 @@ def backend_detect(register: bool = typer.Option(True, help="检测到后立即�
         raise typer.Exit(1)
     if register:
         store = _store()
+        added: list[str] = []
         for b in found:
             existing = store.get_backend(b.id)
             if existing is None:
                 store.put_backend(b)
+                added.append(b.id)
             else:  # 刷新检测信息与工具自带模型清单,保留用户的启停/配额调整
                 existing.binary_path, existing.version = b.binary_path, b.version
                 existing.models = b.models
                 store.put_backend(existing)
         seed_mod.ensure_role_templates(store)
+        seed_mod.ensure_detected_role_templates(store, added)
         seed_mod.ensure_default_project(store)  # 平台至少要有一个项目
         seed_mod.ensure_role_bindings(store)
         typer.echo("工具已注册/刷新;默认项目(含角色与 general 频道)就绪。mc serve 打开页面。")

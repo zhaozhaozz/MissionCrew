@@ -90,18 +90,17 @@ uv sync            # create .venv and install dependencies
 uv run mc serve    # start the web service on 127.0.0.1:8321 (add --open to launch the browser)
 ```
 
-Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** in the runtime list. The platform scans the installed Agent CLIs, registers them, and creates a `default` project with a set of default roles (`@lead` orchestrator, `@dev`, `@reviewer`, …) and a `general` channel. Each role's runtime/model and persona can be adjusted in **Project settings**. Everything else happens in the browser; the three scenarios below go from simple to fully automated. (The screenshots show the Chinese UI.)
+Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** in the runtime list. The platform scans your installed Agent CLIs, registers them, and **automatically creates equal roles named after each detected agent** (such as `@claude`, `@codex`, `@antigravity`, `@kimi` — using CLI default model and reasoning effort, with no orchestrator), along with a `default` project and `general` channel. Whenever you want specialized personas or an orchestrator, customize them in **Project settings**. Everything else happens in the browser; the three scenarios below go from simple to fully automated. (The screenshots show the Chinese UI.)
 
 ---
 
-### Scenario 1: reuse your local subscriptions — `@` several agents in one channel (No-Orchestrator)
+### Scenario 1: reuse your local subscriptions — `@` several agents in one channel (out of the box, No-Orchestrator)
 
-Getting several agents to cooperate used to mean asking one tool for a plan, copying the answer into another tool for review, and pasting the feedback back. In MissionCrew a channel is one topic and every agent reads the same channel history, so whoever replies next already has the context — no relaying prompts by hand.
+Getting several agents to cooperate used to mean asking one tool for a plan, copying the answer into another tool for review, and pasting the feedback back. In MissionCrew a channel is one topic, projects start in equal no-orchestrator mode by default, and every agent reads the same channel history — no relaying prompts by hand.
 
 1. Create a channel for the task with the ＋ next to **Channels** in the sidebar; bind one or more local repositories (or git worktrees) to it.
-2. Type `@` in the composer to pick a role. Pick a single role and it executes directly, with the result staying in the channel.
-3. To have several agents answer the same question at once, set the project's orchestrator to **No orchestrator** in **Project settings**: mentioning several roles then starts each of them independently (in a project with an orchestrator, mentioning several roles hands the list to the orchestrator). After you send, the channel remembers the roles you mentioned and puts them at the start of your next message; click another role to switch.
-4. Mention another role in the next message and it can read every answer above. "Fix both, taking codex's finding into account" needs no copy-paste.
+2. Type `@` in the composer to pick roles: pick one role and it runs directly; **mention several roles together and each starts independently in parallel** (when a project has an orchestrator appointed, mentioning several roles hands the list to the orchestrator). After you send, the channel remembers your selection for the next message; click another role to switch.
+3. Mention another role in the next message and it can read every answer above. "Fix both, taking codex's finding into account" needs no copy-paste.
 
 ![No-orchestrator project: @claude and @codex investigate the same problem, Claude fixes it using Codex's finding, Codex reviews and Kimi adds tests](docs/images/get-started/multi-agent.jpg)
 
@@ -115,7 +114,7 @@ Here the human mentions `@claude` and `@codex` together to investigate a slow or
 
 **You don't have to write the workflow guideline, skills, or docs yourself — and nothing touches your code repositories**: describe your process and requirements to the orchestrator in chat, and it writes the guideline and skills through platform actions (stored and Git-versioned inside `~/.missioncrew/`), posting the links back to the channel for you to review and fine-tune (in a no-orchestrator project, any role can do this). After that a one-line request is enough: the orchestrator hands the work to different roles in turn — analysis → development → review → testing → merge — while you state the goal at the start and accept the result at the end.
 
-1. **Pick an orchestrator and assign roles by strength.** The default project already uses `@lead` as its orchestrator; to change it, choose the orchestrator role in **Project settings → Project info**. Give each role the runtime and model that suits it — for example Claude Opus for the orchestrator and analyst, Codex for the developer, Claude Sonnet for the reviewer and Kimi for the tester.
+1. **Assign roles by strength and appoint an orchestrator.** New projects start in no-orchestrator mode; when you want automated multi-stage orchestration, create or tune roles in **Project settings** (e.g. `@lead` with Claude Opus, `@dev` with Codex, `@reviewer` with Claude Sonnet, `@tester` with Kimi) and select `@lead` as the orchestrator under **Project settings → Project info**.
 
    ![Project settings: @lead selected as the orchestrator](docs/images/get-started/orchestrator.jpg)
 

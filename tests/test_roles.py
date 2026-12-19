@@ -242,7 +242,7 @@ def test_current_orchestrator_cannot_be_disabled_or_selected_while_disabled(
     assert "主控角色已停用" in selected.json()["detail"]
 
 
-def test_global_role_templates_seed_new_projects_and_first_is_default(client, seeded):
+def test_global_role_templates_seed_new_projects_as_equal_peers_by_default(client, seeded):
     templates = client.get("/api/role-templates").json()
     assert [role["id"] for role in templates][:3] == ["lead", "dev", "reviewer"]
     assert client.get("/api/overview").json()["role_templates"] == templates
@@ -257,14 +257,21 @@ def test_global_role_templates_seed_new_projects_and_first_is_default(client, se
     ids = ["coordinator", *[role["id"] for role in templates]]
     assert client.post("/api/role-templates/reorder", json={"ids": ids}).status_code == 200
 
+    # 新项目默认无主控(所有角色地位平等),同时继承全部全局角色
     created = client.post("/api/projects", json={"id": "templated", "name": "Templated"})
     assert created.status_code == 200
-    assert created.json()["orchestrator_role_id"] == "coordinator"
+    assert created.json()["orchestrator_role_id"] == ""
     copied = seeded.get_role("templated", "coordinator")
     assert (copied.runtime_id, copied.model, copied.effort) == ("exp-1", "ultra", "high")
     assert copied.usage_linkage_enabled is True
     assert copied.description == "负责新项目调度"
     assert [role.id for role in seeded.list_roles("templated")] == ids
+
+    # 显式指定 orchestrator_role_id 时仍可创建带主控的新项目
+    with_orch = client.post("/api/projects", json={
+        "id": "with-orch", "name": "WithOrch", "orchestrator_role_id": "coordinator"})
+    assert with_orch.status_code == 200
+    assert with_orch.json()["orchestrator_role_id"] == "coordinator"
 
     # 全局角色采用继承-覆盖模式：全局修改实时反映到所有未覆盖的项目（含已有项目与新项目）。
     coordinator["name"] = "新名称"
@@ -406,8 +413,72 @@ def test_enabling_first_runtime_initializes_global_role_templates(store):
     assert empty_client.get("/api/role-templates").json() == []
     assert empty_client.post("/api/backends", json={"id": "paused", "enabled": True}).status_code == 200
     templates = empty_client.get("/api/role-templates").json()
-    assert templates[0]["id"] == "lead"
-    assert all(role["runtime_id"] == "paused" for role in templates)
+    assert len(templates) == 1
+    assert templates[0]["id"] == "paused"
+    assert templates[0]["name"] == "Paused"
+    assert templates[0]["runtime_id"] == "paused"
+    assert templates[0]["model"] == ""
+    assert templates[0]["effort"] == ""
+    assert templates[0]["capabilities"] == []
+    assert templates[0]["preference"] == ""
+
+
+def test_detect_backends_creates_equal_agent_name_roles_with_no_orchestrator(
+        store, monkeypatch):
+    """首次检测 CLI 按识别到的各 Agent 名称建平等角色(默认模型/强度、统一描述、无主控)。"""
+    from missioncrew.runtime import runtime_manager
+
+    detected = [
+        Backend(id="claude", name="claude (本地)", adapter="claude_code",
+                models=["", "haiku", "sonnet", "opus"], binary_path="/usr/bin/claude"),
+        Backend(id="codex", name="codex (本地)", adapter="codex",
+                binary_path="/usr/bin/codex"),
+        Backend(id="antigravity", name="agy (本地)", adapter="antigravity",
+                binary_path="/usr/bin/agy"),
+        Backend(id="kimi", name="kimi (本地)", adapter="kimi",
+                binary_path="/usr/bin/kimi"),
+        # 尚未配置自定义模型的 pi 在存在其他 CLI 时不生成不可用的空角色
+        Backend(id="pi", name="pi (本地)", adapter="pi",
+                models=[], binary_path="/tmp/pi"),
+    ]
+    monkeypatch.setattr(
+        runtime_manager, "detect_report",
+        lambda: [{"id": b.id, "installed": True, "adapter": b.adapter,
+                  "binary": b.id, "path": b.binary_path, "version": "1.0"}
+                 for b in detected])
+    monkeypatch.setattr(runtime_manager, "detect_backends", lambda _report=None: list(detected))
+
+    empty_client = TestClient(create_app())
+    res = empty_client.post("/api/backends/detect")
+    assert res.status_code == 200
+
+    templates = empty_client.get("/api/role-templates").json()
+    assert [(r["id"], r["name"], r["runtime_id"]) for r in templates] == [
+        ("claude", "Claude", "claude"),
+        ("codex", "Codex", "codex"),
+        ("antigravity", "Antigravity", "antigravity"),
+        ("kimi", "Kimi", "kimi"),
+    ]
+    # 模型、推理力度默认,能力与偏好为空,描述统一不区分角色
+    descriptions = {r["description"] for r in templates}
+    assert len(descriptions) == 1 and next(iter(descriptions))
+    assert all(r["model"] == "" and r["effort"] == "" for r in templates)
+    assert all(r["capabilities"] == [] and r["preference"] == "" for r in templates)
+
+    # 默认项目不设主控(地位平等)
+    default_proj = store.get_project("default")
+    assert default_proj is not None
+    assert default_proj.orchestrator_role_id == ""
+    assert [r.id for r in store.list_roles("default")] == [
+        "claude", "codex", "antigravity", "kimi"]
+
+    # 用户删除 @kimi 后再次重新检测不会复活已删角色;新安装的 @grok 会自动补建
+    assert empty_client.delete("/api/role-templates/kimi").status_code == 200
+    detected.append(Backend(id="grok", name="grok (本地)", adapter="grok_build",
+                            binary_path="/usr/bin/grok"))
+    assert empty_client.post("/api/backends/detect").status_code == 200
+    after_ids = [r["id"] for r in empty_client.get("/api/role-templates").json()]
+    assert after_ids == ["claude", "codex", "antigravity", "grok"]
 
 
 def test_runtime_in_use_cannot_be_removed(client, seeded):
@@ -655,7 +726,8 @@ def test_global_settings_exposes_new_project_role_templates(client):
     html = client.get("/").text
     js = client.get("/assets/js/settings-runtime.js").text
     assert 'id="global-role-table"' in html
-    assert "第一项是新项目的默认主控" in html
+    assert "默认无主控" in html
+    assert "新项目默认主控" not in js
     assert "/api/role-templates/reorder" in js
     assert "editGlobalRoleTemplate" in js
 

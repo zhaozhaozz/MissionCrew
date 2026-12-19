@@ -283,6 +283,7 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 store.put_backend(existing)
                 updated.append(b.id)
         seed_mod.ensure_role_templates(store)
+        seed_mod.ensure_detected_role_templates(store, added)
         seed_mod.ensure_default_project(store)
         seed_mod.ensure_role_bindings(store)
         return {"found": [i["id"] for i in report if i["installed"]],

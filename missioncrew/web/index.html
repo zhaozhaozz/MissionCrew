@@ -404,7 +404,7 @@
           <button class="ghost" style="margin-left:8px" onclick="editGlobalRoleTemplate(null)">＋ 新建角色</button>
           <button class="ghost" onclick="chooseRoleImportFile('global')">导入</button>
           <button class="ghost" onclick="openRoleExportDialog('global')">导出</button></h2>
-        <p class="muted">所有项目默认继承这里的角色，修改或新增会实时生效到未覆盖的项目；拖动可调整顺序，第一项是新项目的默认主控。项目单独修改过同名角色后即变为项目覆盖，不再跟随全局变化，但可在项目设置里随时点击「恢复继承全局」。</p>
+        <p class="muted">首次检测本地 Agent CLI 会按识别到的工具名自动创建地位平等的默认角色（默认模型与推理力度）。所有项目默认继承这里的角色且默认无主控（可在项目设置中按需指定主控），全局修改或新增会实时生效到未覆盖的项目；拖动可调整展示顺序。项目单独修改过同名角色后即变为项目覆盖，不再跟随全局变化，但可在项目设置里随时点击「恢复继承全局」。</p>
         <table class="mgr" id="global-role-table"></table>
       </div>
       <div class="section" id="sec-global-guidelines">

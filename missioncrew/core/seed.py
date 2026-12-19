@@ -5,6 +5,8 @@ adapter 改为 claude_code / codex 并配置模型。
 """
 from __future__ import annotations
 
+import re
+
 from .models import (DEFAULT_MAX_CHAIN_RUNS, TIER_ORDER, Backend, Channel,
                      GuidelineDocument, Project, ProjectSkill, Role,
                      _RETIRED_ABILITY_TEXT, preference_segments)
@@ -98,9 +100,79 @@ def has_enabled_runtime(store: Store) -> bool:
     return any(b.enabled for b in store.list_backends())
 
 
-# 内置角色只用于首次初始化全局角色。全局角色采用继承-覆盖模式：所有项目默认继承
-# 全局角色，全局修改会实时反映到继承它的项目；项目单独修改同名角色后转为项目覆盖。
-def _builtin_role_templates() -> list[Role]:
+DEFAULT_AGENT_ROLE_DESCRIPTION = (
+    "通用协作 Agent，按频道需求参与讨论、分析、开发、审查、测试等各类任务。"
+)
+
+_AGENT_DISPLAY_NAMES = {
+    "claude": "Claude",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "grok": "Grok",
+    "copilot": "Copilot",
+    "cursor": "Cursor",
+    "kimi": "Kimi",
+    "kiro": "Kiro",
+    "qoder": "Qoder",
+    "trae": "Trae",
+    "opencode": "OpenCode",
+    "codebuddy": "CodeBuddy",
+    "pi": "Pi",
+}
+
+_DEFAULT_ROLE_COLORS = (
+    "#d97706", "#3564d7", "#2e9e5b", "#8b5cf6",
+    "#0e9488", "#c94b3c", "#c98a1b", "#64748b",
+)
+
+
+def _agent_role_name(backend: Backend) -> str:
+    if backend.id in _AGENT_DISPLAY_NAMES:
+        return _AGENT_DISPLAY_NAMES[backend.id]
+    raw = (backend.name or "").strip()
+    for suffix in (" (本地)", "(本地)"):
+        if raw.endswith(suffix):
+            raw = raw[:-len(suffix)].strip()
+    return raw or backend.id
+
+
+def _agent_role_id(backend_id: str, taken: set[str]) -> str:
+    base = re.sub(r"[^\w-]+", "-", str(backend_id or "").strip()).strip("-") or "agent"
+    candidate = base
+    n = 2
+    while candidate in taken:
+        candidate = f"{base}-{n}"
+        n += 1
+    taken.add(candidate)
+    return candidate
+
+
+def _default_template_backends(backends: list[Backend]) -> list[Backend]:
+    """筛选要自动建默认角色的已启用后端;有其他 CLI 时跳过尚未配置模型的 pi。"""
+    enabled = [b for b in backends if b.enabled]
+    ready = [b for b in enabled if not (b.adapter == "pi" and not b.models)]
+    return ready or enabled
+
+
+def _role_from_backend(backend: Backend, role_id: str,
+                       *, color_index: int, sort_order: int) -> Role:
+    """按识别到的本地 Agent 后端构造地位平等的默认角色(默认模型/强度、统一描述)。"""
+    return Role(
+        id=role_id,
+        name=_agent_role_name(backend),
+        color=_DEFAULT_ROLE_COLORS[color_index % len(_DEFAULT_ROLE_COLORS)],
+        description=DEFAULT_AGENT_ROLE_DESCRIPTION,
+        capabilities=[],
+        preference="",
+        runtime_id=backend.id,
+        model="",
+        effort="",
+        sort_order=sort_order,
+    )
+
+
+# 演示角色组:仅用于 `mc demo` 与测试夹具中的 WebShop 有主控演示项目。
+def _demo_role_templates() -> list[Role]:
     return [
         Role(id="lead", name="主管", color="#d97706",
              description="调度者,不亲自实现。接到需求先结合项目章程理解目标,必要时拆解;"
@@ -133,19 +205,59 @@ def _builtin_role_templates() -> list[Role]:
 
 
 def ensure_role_templates(store: Store) -> int:
-    """旧数据库首次升级时播种全局模板；已有模板永不覆盖。"""
+    """全局角色为空时,按本机已识别并启用的各个 Agent 名称自动创建平等角色;已有模板永不覆盖。"""
     if store.list_role_templates():
         return 0
-    roles = _builtin_role_templates()
-    for i, role in enumerate(roles):
-        role.sort_order = (i + 1) * 10
-        if not _bind_role(store, role):
-            return 0
+    backends = _default_template_backends(store.list_backends())
+    if not backends:
+        return 0
+    taken: set[str] = set()
+    roles = [
+        _role_from_backend(
+            backend, _agent_role_id(backend.id, taken),
+            color_index=i, sort_order=(i + 1) * 10)
+        for i, backend in enumerate(backends)
+    ]
     for role in roles:
         store.put_role_template(role)
     store.audit("platform", "role_templates_seeded",
                 detail=f"roles={','.join(role.id for role in roles)}")
     return len(roles)
+
+
+def ensure_detected_role_templates(
+        store: Store, added_backend_ids: list[str]) -> int:
+    """检测新安装并首次注册的 Agent CLI 时,为其补建同名默认角色;不复活已删除角色。"""
+    if not added_backend_ids:
+        return 0
+    existing = store.list_role_templates()
+    if not existing:
+        return ensure_role_templates(store)
+    taken_ids = {role.id for role in existing}
+    bound_runtimes = {role.runtime_id for role in existing}
+    max_order = max((role.sort_order for role in existing), default=0)
+    color_idx = len(existing)
+    added_roles: list[Role] = []
+    for backend_id in added_backend_ids:
+        backend = store.get_backend(backend_id)
+        if backend is None or not backend.enabled:
+            continue
+        if backend.adapter == "pi" and not backend.models:
+            continue
+        if backend.id in bound_runtimes:
+            continue
+        role_id = _agent_role_id(backend.id, taken_ids)
+        max_order += 10
+        role = _role_from_backend(
+            backend, role_id, color_index=color_idx, sort_order=max_order)
+        color_idx += 1
+        store.put_role_template(role)
+        bound_runtimes.add(backend.id)
+        added_roles.append(role)
+    if added_roles:
+        store.audit("platform", "role_templates_detected",
+                    detail=f"roles={','.join(role.id for role in added_roles)}")
+    return len(added_roles)
 
 
 def validate_global_roles(store: Store) -> list[Role]:
@@ -197,7 +309,14 @@ DEFAULT_CHANNEL = Channel(id="general", name="大厅", project_id="webshop")
 def seed(store: Store) -> None:
     for b in DEMO_BACKENDS:
         store.put_backend(b)
-    ensure_role_templates(store)
+    if not store.list_role_templates():
+        roles = _demo_role_templates()
+        for i, role in enumerate(roles):
+            role.sort_order = (i + 1) * 10
+            if not _bind_role(store, role):
+                break
+        for role in roles:
+            store.put_role_template(role)
     global_roles = validate_global_roles(store)
     DEMO_PROJECT.orchestrator_role_id = global_roles[0].id
     store.put_project(DEMO_PROJECT)
@@ -207,14 +326,14 @@ def seed(store: Store) -> None:
 
 
 def ensure_default_project(store: Store) -> None:
-    """平台至少要有一个项目(项目是第一层级);没有时创建 default 项目。"""
+    """平台至少要有一个项目(项目是第一层级);没有时创建 default 项目(默认无主控,地位平等)。"""
     if store.list_projects() or not has_enabled_runtime(store):
         return
     ensure_role_templates(store)
-    global_roles = validate_global_roles(store)
+    validate_global_roles(store)
     store.put_project(Project(id="default", name="默认项目",
                               description="首次使用自动创建,可在项目页改名或新建其他项目",
-                              orchestrator_role_id=global_roles[0].id))
+                              orchestrator_role_id=""))
     init_project(store, "default")
 
 

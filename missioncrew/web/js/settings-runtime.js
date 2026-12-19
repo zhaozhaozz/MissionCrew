@@ -19,7 +19,7 @@ async function renderGlobalSettings() {
 function renderGlobalRoleTable() {
   const table = document.getElementById("global-role-table");
   if (!table) return;
-  const rows = globalRoleTemplates().map((role, index) => {
+  const rows = globalRoleTemplates().map(role => {
     const execution = role.runtime_id
       ? `${esc(role.runtime_id)} / ${esc(role.model || "(CLI 默认)")}` +
         (role.effort ? ` / effort ${esc(role.effort)}` : "")
@@ -29,7 +29,6 @@ function renderGlobalRoleTable() {
           ondragstart="globalRoleDragStart(event)" ondragend="globalRoleDragEnd()">⠿</td>
       <td><span class="role-dot" style="background:${esc(role.color || "#888")};display:inline-block"></span>
           <b>@${esc(role.id)}</b> ${esc(role.name)}
-          ${index === 0 ? `<span class="pill">新项目默认主控</span>` : ""}
           ${role.usage_linkage_enabled ? `<span class="pill">用量联动</span>` : ""}
           ${role.manual_only ? `<span class="pill" title="只有人类能 @ 它,其他 Agent 看不到">仅人工</span>` : ""}
           ${roleConcurrencyPill(role)}</td>

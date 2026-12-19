@@ -33,10 +33,9 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
                 global_roles = seed_mod.validate_global_roles(store)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc))
-        # None = 保留现值(新项目取全局角色首项);空字符串 = 无主控模式
+        # None = 保留现值(新项目默认无主控,所有角色地位平等);显式传入角色 id 则指定主控
         if body.orchestrator_role_id is None:
-            orchestrator = (existing.orchestrator_role_id if existing
-                            else global_roles[0].id)
+            orchestrator = existing.orchestrator_role_id if existing else ""
         else:
             orchestrator = body.orchestrator_role_id.strip()
         orchestrator_role = None
