@@ -252,13 +252,6 @@ mc restart                               # restart, keeping previous options and
 mc stop                                  # graceful stop (refuses while agents are active unless -f is passed)
 ```
 
-Key behaviors:
-
-- **Thin crash-restarting daemon with circuit breaker**: `mc start` launches an ultra-lightweight Python stdlib supervisor daemon alongside the web server. If the server crashes unexpectedly, it automatically restarts with backoff (2s / 4s / 8s / 15s); if it crashes 5 times consecutively without staying up for 60 seconds, the circuit breaker stops retrying so a broken instance never spins CPU or memory. Clean exits and `mc stop` never trigger a restart.
-- **Full `PATH` inheritance & automatic host-env isolation**: the service inherits the caller's environment (especially `PATH`, used to detect installed Agent CLIs; after installing a new CLI, run `mc restart`). Variables injected by host terminals (`VSCODE_*`, `CLAUDE_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, …) are stripped by the dispatch layer before agent subprocesses start, regardless of how the service was launched.
-- **Active-work gate & logs**: `mc stop` and `mc restart` check for active chat runs, running runtime instances, and background tasks, refusing to interrupt live agents by default and shutting resident CLI sessions down gracefully; logs go to `~/.missioncrew/server.log`.
-- **Health checks**: hit an endpoint that reads the database, such as `/api/overview`; the home page is static HTML and a 200 there proves nothing.
-
 ## License
 
 Released under the [MIT License](LICENSE).
