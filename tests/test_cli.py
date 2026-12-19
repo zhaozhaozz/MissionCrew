@@ -22,14 +22,29 @@ def test_chat_send_human_bracket_mention_dispatches(seeded):
 
 def test_serve_listens_on_loopback_by_default(monkeypatch):
     called = {}
+    opened = []
 
     monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: called.update(kwargs))
+    monkeypatch.setattr(cli.service_mod, "open_browser_when_ready",
+                        lambda host, port: opened.append((host, port)))
     monkeypatch.delenv("MISSIONCREW_HOST", raising=False)
 
     cli.serve()
 
     assert called["host"] == "127.0.0.1"
     assert called["port"] == 8321
+    assert opened == []
+
+
+def test_serve_open_browser_only_when_requested(monkeypatch):
+    opened = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: None)
+    monkeypatch.setattr(cli.service_mod, "open_browser_when_ready",
+                        lambda host, port: opened.append((host, port)))
+    monkeypatch.delenv("MISSIONCREW_HOST", raising=False)
+
+    cli.serve(open_browser=True)
+    assert opened == [("127.0.0.1", 8321)]
 
 
 def test_serve_host_env_overrides_default_but_not_flag(monkeypatch):

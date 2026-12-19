@@ -6,7 +6,7 @@ import os
 import time
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 import yaml
@@ -112,8 +112,8 @@ def serve(host: Optional[str] = None,
           chat_workers: Optional[int] = None,
           webhook_host: Optional[str] = None,
           webhook_port: Optional[int] = None,
-          open_browser: bool = typer.Option(
-              False, "--open", help="服务就绪后自动在默认浏览器打开页面")):
+          open_browser: Annotated[bool, typer.Option(
+              "--open", help="服务就绪后自动在默认浏览器打开页面")] = False):
     """启动 Web 服务(REST API + 看板)与专用 webhook 端口。
 
     平台不提供身份验证,默认只监听本机 127.0.0.1;需要局域网访问时显式传
@@ -166,10 +166,10 @@ def start(host: Optional[str] = None,
           chat_workers: Optional[int] = None,
           webhook_host: Optional[str] = None,
           webhook_port: Optional[int] = None,
-          open_browser: bool = typer.Option(
-              False, "--open", help="就绪后自动在默认浏览器打开页面"),
-          timeout: float = typer.Option(
-              20.0, help="等待服务通过健康检查的秒数")):
+          open_browser: Annotated[bool, typer.Option(
+              "--open", help="就绪后自动在默认浏览器打开页面")] = False,
+          timeout: Annotated[float, typer.Option(
+              help="等待服务通过健康检查的秒数")] = 20.0):
     """在后台常驻启动 MissionCrew（脱离源码仓库目录也可用，无需 pm2）。"""
     try:
         state, already = service_mod.start_service(
@@ -191,11 +191,11 @@ def start(host: Optional[str] = None,
 
 
 @app.command()
-def stop(force: bool = typer.Option(
-             False, "-f", "--force",
-             help="忽略活动中的 Agent/后台任务并强制终止"),
-         timeout: float = typer.Option(
-             30.0, help="等待优雅退出的秒数")):
+def stop(force: Annotated[bool, typer.Option(
+             "-f", "--force",
+             help="忽略活动中的 Agent/后台任务并强制终止")] = False,
+         timeout: Annotated[float, typer.Option(
+             help="等待优雅退出的秒数")] = 30.0):
     """停止由 mc start 启动的后台服务（有活动 Agent 时默认拒绝）。"""
     try:
         stopped = service_mod.stop_service(force=force, timeout=timeout)
@@ -224,13 +224,13 @@ def restart(host: Optional[str] = None,
             chat_workers: Optional[int] = None,
             webhook_host: Optional[str] = None,
             webhook_port: Optional[int] = None,
-            open_browser: bool = typer.Option(
-                False, "--open", help="重启就绪后自动在默认浏览器打开页面"),
-            force: bool = typer.Option(
-                False, "-f", "--force",
-                help="忽略活动中的 Agent/后台任务并强制重启"),
-            timeout: float = typer.Option(
-                30.0, help="等待旧进程优雅退出的秒数")):
+            open_browser: Annotated[bool, typer.Option(
+                "--open", help="重启就绪后自动在默认浏览器打开页面")] = False,
+            force: Annotated[bool, typer.Option(
+                "-f", "--force",
+                help="忽略活动中的 Agent/后台任务并强制重启")] = False,
+            timeout: Annotated[float, typer.Option(
+                help="等待旧进程优雅退出的秒数")] = 30.0):
     """重启后台服务，保留上次监听参数并继承当前终端环境变量（如更新后的 PATH）。"""
     previous = service_mod.live_state()
     try:
