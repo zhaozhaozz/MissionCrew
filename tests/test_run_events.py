@@ -378,6 +378,39 @@ def test_legacy_truncated_reply_and_execution_metadata_are_migrated(store):
     assert store._migrate_chat_messages() == 0       # 幂等，不重复修改
 
 
+def test_chat_messages_migration_runs_once_on_startup(tmp_path):
+    from missioncrew.core.store import Store
+
+    path = tmp_path / "once.sqlite3"
+    s1 = Store(path)
+    marker = s1._query(
+        "SELECT value FROM schema_meta WHERE key='chat_messages_migrated'"
+    )
+    assert marker and marker[0]["value"] == "1"
+
+    # 插入一条缺 effort 的现代默认消息后重新打开库，once=True 应直接跳过回填扫描
+    trigger = s1.add_message("general", "human", "human", "hello", [])
+    run_id = s1.add_chat_run("general", "claude", trigger, trigger, 0)
+    s1.append_run_event(
+        run_id, "input",
+        "# 聊天协作请求\n固定执行组合:claude/sonnet/effort=high\n")
+    msg_id = s1.add_message(
+        "general", "claude", "agent", "ok", [],
+        reply_to=trigger, root_id=trigger, depth=1, runtime_id="claude")
+
+    s2 = Store(path)
+    assert s2.get_message(msg_id)["effort"] == ""
+
+    # 显式移除标记后再打开库，应执行一次回填并重新写回标记
+    s2._conn.execute("DELETE FROM schema_meta WHERE key='chat_messages_migrated'")
+    s2._conn.commit()
+    s3 = Store(path)
+    assert s3.get_message(msg_id)["effort"] == "high"
+    assert s3._query(
+        "SELECT value FROM schema_meta WHERE key='chat_messages_migrated'"
+    )[0]["value"] == "1"
+
+
 def test_existing_message_table_gets_execution_metadata_columns(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     con = sqlite3.connect(path)

@@ -255,7 +255,7 @@ class Store:
         self._migrate_chat_runs()
         self._migrate_automation_runs()
         self._migrate_automation_webhooks()
-        self._migrate_chat_messages()
+        self._migrate_chat_messages(once=True)
         self._migrate_runtime_usage()
         self._migrate_chat_sessions()
         self._migrate_agent_tokens()
@@ -627,13 +627,17 @@ class Store:
                 changed += 1
         return changed
 
-    def _migrate_chat_messages(self) -> int:
+    def _migrate_chat_messages(self, *, once: bool = False) -> int:
         """升级聊天消息字段，并修复旧版末尾 4000 字符回复。
 
         旧数据库不会因 ``CREATE TABLE IF NOT EXISTS`` 自动增加列；旧适配器又把
         完整回复截成末尾 4000 字符，但完整文本仍保留在 run_events 中。迁移按
         message.reply_to + author 找到对应执行，仅在事件文本明确以旧正文结尾时
         恢复，避免猜测或误改普通的 4000 字符消息。
+
+        当 ``once=True``（``Store.__init__`` 启动路径）时，列补齐始终执行，历史
+        回填仅执行一次并在 ``schema_meta`` 打标记，避免使用 CLI 默认 model/effort
+        的现代消息在每次启动时重复扫描全库 ``run_events``。
         """
         columns = {row["name"] for row in self._conn.execute(
             "PRAGMA table_info(messages)").fetchall()}
@@ -645,44 +649,65 @@ class Store:
                 self._conn.execute(
                     f"ALTER TABLE messages ADD COLUMN {name} TEXT DEFAULT {default}")
 
+        if once:
+            done = self._conn.execute(
+                "SELECT 1 FROM schema_meta WHERE key='chat_messages_migrated'"
+            ).fetchone()
+            if done is not None:
+                return 0
+
         rows = self._conn.execute(
-            "SELECT m.*, r.id AS run_id, r.backend_id AS run_backend_id "
-            "FROM messages m LEFT JOIN chat_runs r ON r.id=("
-            "  SELECT r2.id FROM chat_runs r2 "
-            "  WHERE r2.trigger_message_id=m.reply_to AND r2.role_id=m.author "
-            "  ORDER BY r2.id DESC LIMIT 1"
-            ") WHERE m.author_type='agent' AND ("
-            "  m.runtime_id='' OR m.model='' OR m.effort='' OR LENGTH(m.content)=4000"
-            ") ORDER BY m.id"
+            "SELECT id, author, reply_to, runtime_id, model, effort, content "
+            "FROM messages WHERE author_type='agent' AND ("
+            "  runtime_id='' OR model='' OR effort='' OR LENGTH(content)=4000"
+            ") ORDER BY id"
         ).fetchall()
+        run_map: dict[tuple[int, str], tuple[int, str]] = {}
+        if rows:
+            for r in self._conn.execute(
+                "SELECT id, trigger_message_id, role_id, backend_id "
+                "FROM chat_runs ORDER BY id"
+            ):
+                run_map[(r["trigger_message_id"], r["role_id"])] = (
+                    r["id"], r["backend_id"] or "")
+
         changed = 0
         for row in rows:
             runtime_id, model, effort = row["runtime_id"], row["model"], row["effort"]
             content = row["content"]
-            run_id = row["run_id"]
-            events = self._conn.execute(
-                "SELECT kind, content FROM run_events WHERE run_id=? ORDER BY id",
-                (run_id,),
-            ).fetchall() if run_id else []
+            run_pair = run_map.get((row["reply_to"], row["author"]))
+            run_id = run_pair[0] if run_pair else None
+            run_backend_id = run_pair[1] if run_pair else ""
 
             if run_id and (not runtime_id or not model or not effort):
-                prompt = "".join(e["content"] for e in events if e["kind"] == "input")
-                combo = next((line.removeprefix("固定执行组合:")
-                              for line in prompt.splitlines()
-                              if line.startswith("固定执行组合:")), "")
-                if combo:
-                    parsed_runtime, sep, model_effort = combo.partition("/")
-                    parsed_model, effort_sep, parsed_effort = model_effort.rpartition(
-                        "/effort=")
-                    runtime_id = runtime_id or parsed_runtime
-                    if sep:
-                        model = model or (parsed_model if effort_sep else model_effort)
-                    effort = effort or (parsed_effort if effort_sep else "")
-            runtime_id = runtime_id or row["run_backend_id"] or ""
+                input_rows = self._conn.execute(
+                    "SELECT content FROM run_events "
+                    "WHERE run_id=? AND kind='input' AND content LIKE '%固定执行组合:%' "
+                    "ORDER BY id",
+                    (run_id,),
+                ).fetchall()
+                if input_rows:
+                    prompt = "".join(e["content"] for e in input_rows)
+                    combo = next((line.removeprefix("固定执行组合:")
+                                  for line in prompt.splitlines()
+                                  if line.startswith("固定执行组合:")), "")
+                    if combo:
+                        parsed_runtime, sep, model_effort = combo.partition("/")
+                        parsed_model, effort_sep, parsed_effort = model_effort.rpartition(
+                            "/effort=")
+                        runtime_id = runtime_id or parsed_runtime
+                        if sep:
+                            model = model or (parsed_model if effort_sep else model_effort)
+                        effort = effort or (parsed_effort if effort_sep else "")
+            runtime_id = runtime_id or run_backend_id or ""
             if model == "(CLI 默认)":
                 model = ""
 
-            if len(content) == 4000 and events:
+            if len(content) == 4000 and run_id:
+                events = self._conn.execute(
+                    "SELECT kind, content FROM run_events WHERE run_id=? ORDER BY id",
+                    (run_id,),
+                ).fetchall()
                 candidates = []
                 for kind in ("text", "stdout"):
                     last = next((i for i in range(len(events) - 1, -1, -1)
@@ -706,6 +731,12 @@ class Store:
                     "UPDATE messages SET runtime_id=?, model=?, effort=?, content=? "
                     "WHERE id=?", (*after, row["id"]))
                 changed += 1
+
+        if once:
+            self._conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('chat_messages_migrated', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value='1'"
+            )
         self._conn.commit()
         return changed
 
