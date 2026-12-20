@@ -54,6 +54,8 @@ def register(app: FastAPI, ctx: ApiContext) -> None:
             raise HTTPException(
                 400, f"仅人工点名的角色不能作为主控: @{orchestrator}")
         data["orchestrator_role_id"] = orchestrator
+        if body.allow_peer_mentions is None:
+            data["allow_peer_mentions"] = existing.allow_peer_mentions if existing else False
         data["max_chain_runs"] = (body.max_chain_runs if body.max_chain_runs is not None
                                   else (existing.max_chain_runs if existing
                                         else DEFAULT_MAX_CHAIN_RUNS))

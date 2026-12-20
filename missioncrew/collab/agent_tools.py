@@ -764,7 +764,7 @@ def _message_publish_without_mentions(reason: str) -> dict:
     }
 
 
-# 无主控项目:角色不能互相派发,mentions 只能是在其他频道的自己
+# 无主控、关闭互相点名时，mentions 只能是在其他频道的自己。
 PEER_MESSAGE_PUBLISH = {
     "description": (
         "Post a message to a project channel, only for posting to other channels (such as a "
@@ -780,6 +780,15 @@ PEER_MESSAGE_PUBLISH = {
         "mentions": ("optional array whose only allowed id is your own, and only for another "
                      "channel; omit it to post without starting anyone"),
     },
+}
+COLLABORATIVE_PEER_MESSAGE_PUBLISH = {
+    "description": (
+        "Use message.publish with explicit mentions to ask peers to work in this or another "
+        "project channel. Self-mentions require a different channel. Results stay in the target "
+        "channel and do not automatically wake you. Check dispatched and chain_budget, avoid "
+        "duplicate requests and do not repost your final reply."
+    ),
+    "arguments": ACTION_DEFINITIONS["message.publish"]["arguments"],
 }
 # 仅人工点名的角色不进 Agent 协作图,有主控时也不能提及主控
 MANUAL_ONLY_MESSAGE_PUBLISH = _message_publish_without_mentions(
@@ -1079,10 +1088,15 @@ class AgentActionService:
                    if key not in {"orchestrator_only", "automation_allowed"}}
             for name in allowed
         }
-        if (not identity.is_automation and not project.can_dispatch(identity.role_id)
-                and "message.publish" in actions):
-            actions["message.publish"] = self._restricted_message_publish(
-                project, identity.role_id)
+        if not identity.is_automation and "message.publish" in actions:
+            if self._is_manual_only(project, identity.role_id):
+                actions["message.publish"] = MANUAL_ONLY_MESSAGE_PUBLISH
+            elif not project.has_orchestrator:
+                actions["message.publish"] = (
+                    COLLABORATIVE_PEER_MESSAGE_PUBLISH if project.can_dispatch(identity.role_id)
+                    else PEER_MESSAGE_PUBLISH)
+            elif not project.can_dispatch(identity.role_id):
+                actions["message.publish"] = _executor_message_publish(project.orchestrator_role_id)
         return {
             "project_id": identity.project_id,
             "channel_id": identity.channel_id,
@@ -1771,47 +1785,38 @@ class AgentActionService:
         }
 
     def _is_manual_only(self, project: Project, role_id: str) -> bool:
+        # 与聊天引擎一致，旧数据中主控误标为仅人工点名时仍按主控处理。
+        if project.has_orchestrator and project.can_dispatch(role_id):
+            return False
         role = self.store.get_role(project.id, role_id)
         return bool(role and role.manual_only)
 
-    def _restricted_message_publish(self, project: Project, role_id: str) -> dict:
-        """不能任意派发的角色看到的 message.publish 说明,与 _ensure_can_mention 同口径。"""
-        if not project.has_orchestrator:
-            return PEER_MESSAGE_PUBLISH
-        if self._is_manual_only(project, role_id):
-            return MANUAL_ONLY_MESSAGE_PUBLISH
-        return _executor_message_publish(project.orchestrator_role_id)
-
     def _ensure_can_mention(self, project: Project, role_id: str,
                             mentions: list[str], cross_channel: bool) -> None:
-        """主控可提及任意角色;有主控时执行角色只能提及主控;发到其他频道时角色还
-        可以提及自己(有无主控皆可)。仅人工点名的角色不能启动任何角色。"""
-        if role_id in mentions and not cross_channel:
-            raise AgentToolError(
-                "invalid_arguments",
-                "不能在当前频道调度自己;要在另一个频道另起会话,请把 channel 设为那个频道")
-        if project.can_dispatch(role_id):
-            return
+        """先排除仅人工点名的角色，再按项目模式检查目标。"""
         if self._is_manual_only(project, role_id):
             raise AgentToolError(
                 "permission_denied",
                 "仅人工点名的角色不能启动其他角色;需要协作时请在最终回复里说明,"
                 "由人类点名", 403)
-        if not project.has_orchestrator:
-            if any(target != role_id for target in mentions):
-                raise AgentToolError(
-                    "permission_denied",
-                    "本项目没有主控,角色之间不能派发,mentions 只能是在其他频道的自己;"
-                    "需要其他角色时请在最终回复里说明,由人类点名", 403)
-            return
+        if role_id in mentions and not cross_channel:
+            raise AgentToolError(
+                "invalid_arguments",
+                "不能在当前频道调度自己;要在另一个频道另起会话,请把 channel 设为那个频道")
         denied = [target for target in mentions
                   if not project.can_mention(role_id, target, cross_channel)]
-        if denied:
+        if not denied:
+            return
+        if not project.has_orchestrator:
             raise AgentToolError(
                 "permission_denied",
-                f"mentions 只能是主控 @{project.orchestrator_role_id},或在其他频道提及自己;需要 "
-                + "、".join(f"@{target}" for target in dict.fromkeys(denied))
-                + " 参与时请在消息里写明,由主控派发", 403)
+                "本项目未开启「允许角色 @ 其他角色」，请由人类点名。"
+                "角色只能在其他频道提及自己。", 403)
+        raise AgentToolError(
+            "permission_denied",
+            f"mentions 只能是主控 @{project.orchestrator_role_id},或在其他频道提及自己;需要 "
+            + "、".join(f"@{target}" for target in dict.fromkeys(denied))
+            + " 参与时请在消息里写明,由主控派发", 403)
 
     def _publish_message(self, project: Project, identity: AgentIdentity,
                          arguments: dict, context: AgentRunContext) -> dict:
@@ -1897,7 +1902,8 @@ class AgentActionService:
                 # resume 是给调用方 Agent 的提示,与 Prompt 一样用英文;summary 会展示给人类
                 others = [r for r in result["dispatched"] if r != identity.role_id]
                 if identity.is_automation or (
-                        project.can_dispatch(identity.role_id) and others):
+                        project.has_orchestrator and others
+                        and project.can_dispatch(identity.role_id)):
                     result["handoff"] = "end_turn"
                     result["resume"] = (
                         "Do not ask still-running roles for interim status; MissionCrew "
@@ -1905,12 +1911,15 @@ class AgentActionService:
                         "dispatched roles finish or fail"
                     )
                 else:
-                    # 执行角色提及主控、任何角色在其他频道启动自己:结果都不交回本轮
+                    # 无主控的同伴协作也只在目标频道发布结果，不自动交回。
                     notes = []
                     if identity.role_id in result["dispatched"]:
                         notes.append("You were started in that channel as a separate session; "
                                      "its result is not returned to this turn.")
-                    if others:
+                    if others and not project.has_orchestrator:
+                        notes.append("Peer results stay in the target channel and do not "
+                                     "automatically start a new turn for you.")
+                    elif others:
                         notes.append("The orchestrator handles this message in that channel "
                                      "and its replies are not returned to you.")
                     result["resume"] = " ".join(notes) + " Do not wait for it; finish your own task."

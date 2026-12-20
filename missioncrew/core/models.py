@@ -436,11 +436,11 @@ class TaskAutoRule:
 
 @dataclass
 class Project:
-    """项目中心条目:领域知识的主要载体，并显式指定唯一主控角色。
+    """项目中心条目:领域知识的主要载体，可指定唯一主控角色。
 
     ``orchestrator_role_id`` 为空表示无主控模式:所有角色都有主控级管理权限
-    (频道、准则、Skill、面板、自动化等),但角色之间不能派发,只有人类点名才
-    启动角色;人类同时点名多个角色时各自启动,结果只留在频道。
+    (频道、准则、Skill、面板、自动化等),默认由人类分工，可开启角色互相点名。
+    人类同时点名多个角色时各自启动，结果只留在频道。
     """
 
     id: str
@@ -460,6 +460,7 @@ class Project:
     task_board_filters: list[dict] = field(default_factory=list)
     # 内置任务看板的默认分列属性(与自定义任务看板 Board.group_by 同语义)
     task_board_group_by: str = ""
+    allow_peer_mentions: bool = False  # 仅无主控时生效，允许角色互相点名
 
     def __post_init__(self):
         # 代码仓条目归一化:旧版字符串路径与 dict 均转成 ProjectResource
@@ -483,6 +484,8 @@ class Project:
                 })
         self.task_board_filters = normalized
         self.task_board_group_by = str(self.task_board_group_by or "").strip()
+        if not isinstance(self.allow_peer_mentions, bool):
+            raise ValueError("allow_peer_mentions 必须是布尔值")
         if (isinstance(self.max_chain_runs, bool)
                 or not isinstance(self.max_chain_runs, int)
                 or self.max_chain_runs < 1):
@@ -555,7 +558,7 @@ class Project:
 
     @property
     def has_orchestrator(self) -> bool:
-        """是否有主控;False 即无主控模式(所有角色有管理权限、不互相派发,点名各自启动)。"""
+        """是否有主控。无主控时所有角色有管理权限，点名各自启动。"""
         return bool(self.orchestrator_role_id)
 
     def controls_platform(self, role_id: str) -> bool:
@@ -563,14 +566,15 @@ class Project:
         return not self.orchestrator_role_id or role_id == self.orchestrator_role_id
 
     def can_dispatch(self, role_id: str) -> bool:
-        """角色能否派发任意其他角色:只有主控。无主控时角色虽有主控级管理权限,
-        也不能互相派发,工作只由人类点名启动。"""
-        return self.has_orchestrator and role_id == self.orchestrator_role_id
+        """可向任意协作角色派发的只有主控，或开启互相点名的无主控项目成员。"""
+        if self.has_orchestrator:
+            return role_id == self.orchestrator_role_id
+        return self.allow_peer_mentions
 
     def can_mention(self, role_id: str, target_id: str,
                     cross_channel: bool = False) -> bool:
         """角色能否经 message.publish 的 mentions 启动 target:主控可提及任意角色,
-        有主控时其他角色只能提及主控,无主控时角色之间不能互相提及。有无主控,
+        有主控时其他角色只能提及主控,无主控时按项目开关决定。有无主控,
         角色都可以在其他频道(cross_channel)提及自己,在那里另起会话。仅人工点名
         的角色不进协作图,由调用方另行拦截。"""
         if target_id == role_id:

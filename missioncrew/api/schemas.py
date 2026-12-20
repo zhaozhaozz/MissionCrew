@@ -265,6 +265,7 @@ class ProjectInput(BaseModel):
     charter: str = ""
     dev_guidelines: Optional[str] = None       # 已由准则文档替代;None = 保留
     orchestrator_role_id: Optional[str] = None
+    allow_peer_mentions: Optional[bool] = Field(None, strict=True)
     max_chain_runs: Optional[int] = Field(None, ge=1)
     guidelines: Optional[list[dict]] = None
     skills: Optional[list[dict | str]] = None

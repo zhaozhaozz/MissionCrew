@@ -1,5 +1,4 @@
-"""无主控模式:项目未选择主控时所有角色都有主控级管理权限,但不能互相派发;
-只有人类点名启动角色,点名多个角色各自启动,结果留在频道。"""
+"""无主控模式默认由人类分工，可允许角色互相点名。回复始终留在频道。"""
 import json
 from pathlib import Path
 
@@ -54,6 +53,106 @@ def test_project_helpers_reflect_peer_mode(peer):
     assert normal.has_orchestrator and normal.controls_platform("lead")
     assert not normal.controls_platform("dev")
     assert normal.can_dispatch("lead") and not normal.can_dispatch("dev")
+
+
+def test_peer_mentions_project_setting(peer):
+    client = TestClient(create_app())
+    legacy = {"id": "webshop", "name": "WebShop", "orchestrator_role_id": ""}
+    assert not Project.from_dict(legacy).allow_peer_mentions
+    assert not client.post("/api/projects", json=legacy).json()["allow_peer_mentions"]
+    assert client.post("/api/projects", json={**legacy, "allow_peer_mentions": True}).is_success
+    kept = client.post("/api/projects", json=legacy).json()
+    assert kept["allow_peer_mentions"] is True
+    project = peer.get_project("webshop")
+    assert project.can_dispatch("dev") and project.can_mention("dev", "reviewer")
+    assert not project.can_mention("dev", "dev")
+    assert project.can_mention("dev", "dev", cross_channel=True)
+    # 指定主控时，已保存的开关不能授予执行角色横向派发权限。
+    assert client.post("/api/projects", json={**legacy, "orchestrator_role_id": "lead"}).is_success
+    project = peer.get_project("webshop")
+    assert project.allow_peer_mentions and not project.can_dispatch("dev")
+    assert not project.can_mention("dev", "reviewer") and project.can_mention("dev", "lead")
+    assert client.post("/api/projects", json={**legacy, "allow_peer_mentions": False}).is_success
+    assert not peer.get_project("webshop").can_dispatch("dev")
+
+
+def test_peer_mentions_relay_with_shared_budget_and_no_automatic_return(chat, peer, monkeypatch):
+    project = peer.get_project("webshop")
+    project.allow_peer_mentions = True
+    project.max_chain_runs = 3
+    peer.put_project(project)
+    manual = render_manual(project)
+    assert "Messages and Peer Collaboration" in manual and "at most 3 agent runs" in manual
+    assert "cannot dispatch each other" not in manual and "orchestrator only" not in manual
+    targets = {"dev": "reviewer", "reviewer": "expert", "expert": "dev"}
+    results, prompts = {}, {}
+
+    def run(config):
+        role_id = config.role_id
+        prompts[role_id] = config.prompt
+        results[role_id] = config.agent_action("message.publish", {
+            "channel": "general", "content": "下一步请处理，@scribe 只是引用。",
+            "mentions": [targets[role_id]],
+        })
+        return RunResult(True, "done", output="@scribe 已完成。")
+
+    monkeypatch.setattr(runtime_manager, "start", run)
+    with pytest.raises(ValueError, match="至少一个角色"):
+        chat.post("general", "human", "处理一下")
+    root = chat.post("general", "human", "@[dev] 开始")
+    chat.wait_idle()
+    assert _runs(peer) == ["dev", "reviewer", "expert"]
+    assert peer.count_chain_runs(root) == 3
+    assert "You may ask peers" in prompts["dev"] and "cannot dispatch" not in prompts["dev"]
+    assert "request from peer @dev" in prompts["reviewer"]
+    for sender in ("dev", "reviewer"):
+        result = results[sender]
+        assert result["dispatched"] == [targets[sender]]
+        assert "handoff" not in result and "Peer results stay" in result["resume"]
+    assert results["expert"]["not_dispatched"] == ["dev"]
+    assert results["expert"]["chain_budget"] == {"used": 3, "limit": 3}
+    replies = [m for m in _msgs(peer) if m["author_type"] == "agent" and m["reply_to"] is not None]
+    assert len(replies) == 3 and all(not json.loads(m["mentions"]) for m in replies)
+
+
+def test_peer_mentions_respect_manual_only_and_live_settings(chat, peer):
+    project = peer.get_project("webshop")
+    project.allow_peer_mentions = True
+    peer.put_project(project)
+    expert = peer.get_role("webshop", "expert")
+    expert.manual_only = True
+    peer.put_role(expert)
+    channel = peer.get_channel("general")
+
+    def identity_for(role_id):
+        root = peer.add_message(channel.id, "human", "human", f"@{role_id} 工作", [role_id])
+        run_id = peer.add_chat_run(channel.id, role_id, root, root, 0)
+        peer.update_chat_run(run_id, "running", backend_id="std-1")
+        config = chat._assemble(channel, peer.get_role("webshop", role_id),
+                                peer.get_backend("std-1"), root, run_id=run_id)
+        token = Path(config.env["MISSIONCREW_AGENT_TOKEN_FILE"]).read_text().strip()
+        return chat.agent_tools.authenticate(token)
+
+    dev, manual = identity_for("dev"), identity_for("expert")
+    actions = chat.agent_tools.capabilities
+    assert "peers" in actions(dev)["actions"]["message.publish"]["description"]
+    assert "mentions" not in actions(manual)["actions"]["message.publish"]["arguments"]
+
+    def rejected(sender, target, code):
+        with pytest.raises(AgentToolError) as denied:
+            chat.agent_tools.execute(sender, "message.publish", {
+                "channel": "general", "content": "请复核", "mentions": [target],
+            }, None, "check-" + target)
+        assert denied.value.code == code
+
+    rejected(manual, "dev", "permission_denied")
+    rejected(dev, "expert", "role_not_found")
+    rejected(dev, "dev", "invalid_arguments")
+    project.allow_peer_mentions = False
+    peer.put_project(project)
+    rejected(dev, "reviewer", "permission_denied")
+    assert "cannot dispatch" in actions(dev)["actions"]["message.publish"]["description"]
+    assert _runs(peer) == ["dev", "expert"]
 
 
 def test_human_multi_mention_starts_every_named_role(chat, peer, monkeypatch):

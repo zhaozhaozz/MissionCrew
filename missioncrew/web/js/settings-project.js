@@ -2,13 +2,13 @@
 
 function projObj() { return overview.projects.find(project => project.id === currentProject); }
 
-// 无主控模式:项目未选择主控,所有角色都有管理权限但不互相派发,多选提及各自启动
+// 无主控时人类多选的角色各自启动，角色间能否互相点名另由项目开关决定。
 function peerModeProject(project = projObj()) {
   return Boolean(project) && !project.orchestrator_role_id;
 }
 
 function projectOrchestratorOptions(project, selectedId = project.orchestrator_role_id) {
-  return `<option value="" ${selectedId ? "" : "selected"}>无主控 — 所有角色都有管理权限,不互相派发,@ 多个角色时各自启动</option>` +
+  return `<option value="" ${selectedId ? "" : "selected"}>无主控 — 所有角色都有管理权限，@ 多个角色时各自启动</option>` +
     activeProjRoles().filter(role => !role.manual_only || role.id === selectedId).map(role =>
     `<option value="${esc(role.id)}" ${role.id === selectedId ? "selected" : ""}>` +
     `@${esc(role.id)} — ${esc(role.name)} · ` +
@@ -23,6 +23,7 @@ function refreshProjectOrchestratorOptions() {
   const selected = (select.value === "" || activeProjRoles().some(role => role.id === select.value))
     ? select.value : project.orchestrator_role_id;
   select.innerHTML = projectOrchestratorOptions(project, selected);
+  document.getElementById("pf-peer-options").hidden = Boolean(select.value);
 }
 
 async function renderProjSettings() {
@@ -38,14 +39,29 @@ async function renderProjSettings() {
     return;
   }
   const orchestratorOptions = projectOrchestratorOptions(project);
+  // 静态页面可能先于服务进程更新，旧后端会忽略它不认识的字段。
+  const supportsPeerMentions = typeof project.allow_peer_mentions === "boolean";
   form.innerHTML = `
     <div class="row">
       <div><label>项目 id</label><input type="text" value="${esc(project.id)}" disabled></div>
       <div><label>名称</label><input type="text" id="pf-name" value="${esc(project.name)}"></div>
     </div>
     <label>一句话描述</label><input type="text" id="pf-desc" value="${esc(project.description)}">
-    <label>项目主控角色（唯一；负责项目与其他角色调度。选“无主控”则所有角色都有主控级管理权限，但不互相派发，只由人类 @ 启动，@ 多个角色时各自启动）</label>
-    <select id="pf-orchestrator">${orchestratorOptions}</select>
+    <label for="pf-orchestrator">项目主控角色（指定后由主控统一分派任务）</label>
+    <select id="pf-orchestrator" onchange="document.getElementById('pf-peer-options').hidden = !!this.value">${orchestratorOptions}</select>
+    <div id="pf-peer-options" ${peerModeProject(project) ? "" : "hidden"}>
+      <label class="role-toggle-field">
+        <span><b id="pf-peer-title">允许角色 @ 其他角色</b>
+          <span id="pf-peer-hint">关闭（默认）时由你分工，角色不能互相派发任务。<br>
+          开启后角色可自由协作，例如开发完成后直接 @ 评审，评审再 @ 测试。</span>
+          <small>「仅人工点名」的角色不参与互相派发。回复留在频道里，不会自动唤醒发起人。</small>
+          ${supportsPeerMentions ? "" : "<small>当前服务尚未加载此选项，重启服务并刷新页面后即可设置。</small>"}
+        </span>
+        <input type="checkbox" role="switch" class="switch" id="pf-allow-peer-mentions"
+          aria-labelledby="pf-peer-title" aria-describedby="pf-peer-hint"
+          ${supportsPeerMentions ? "" : "disabled"} ${project.allow_peer_mentions ? "checked" : ""}>
+      </label>
+    </div>
     <label>单条协作链最大 Agent 执行次数（仅作失控兜底，不限制调度层级）</label>
     <input type="number" id="pf-max-chain-runs" min="1" step="1" value="${esc(project.max_chain_runs || 100)}">
     <label>项目章程（目标、范围、业务边界；完整规范请在“准则文档”全页管理）</label>
@@ -114,11 +130,13 @@ async function deleteResource(id) {
 }
 
 async function saveProject() {
+  const peerMentions = document.getElementById("pf-allow-peer-mentions");
   const body = {
     id: currentProject,
     name: document.getElementById("pf-name").value.trim(),
     description: document.getElementById("pf-desc").value.trim(),
     orchestrator_role_id: document.getElementById("pf-orchestrator").value,
+    allow_peer_mentions: peerMentions.disabled ? undefined : peerMentions.checked,
     max_chain_runs: Number(document.getElementById("pf-max-chain-runs").value),
     charter: document.getElementById("pf-charter").value,
   };

@@ -580,23 +580,35 @@ An orchestrator's turn:
 _PEER_FLOW = """\
 ## 0. Typical Flow
 
-This project has no orchestrator: every role holds the orchestrator-level management actions
-(channels, dashboards, data sources, guidelines, skills, automations, the recycle bin), but roles
-cannot dispatch each other; only humans start roles, apart from a role starting itself in another
-channel.
+This project has no orchestrator. Every role has management permissions. Follow the project's
+mention rules in section 7. Human-mention-only roles can neither start nor be started by peers.
 A turn:
-1. Read the task: the trigger message is a human request or an automation script message; if information is missing, raise it in your reply instead of widening the scope.
+1. Read the task in the trigger message. If information is missing, raise it in your reply instead of widening the scope.
 2. Gather context: read channel history, guidelines, skills and project documents only when needed; do not preload.
-3. Do the work: read code and run commands in the working directory, and make code changes in your own git worktree (section 3); when part of the work needs another role, finish what you can and name that role in your reply so a human can mention it.
+3. Do the work: read code and run commands in the working directory, and make code changes in your own git worktree (section 3).
 4. Write back to the platform: publish documents, create or update Tasks and append status briefs only through the Agent Tool.
 5. Reply: lead with the conclusion, then what you did; reference resources with `/resources/...` links. The result is only published to the channel and triggers no other role.
 """
 
-# 无主控项目的第 7 节:只发布消息、不派发,整节替换主控版
+# 无主控项目的第 7 节按开关选择互相点名规则。
+_COLLABORATIVE_PEER_MESSAGES = """\
+## 7. Messages and Peer Collaboration
+
+- You may ask one or more peers from the roster to help. Call `message.publish` with a short
+  channel id, a brief, and explicit role ids in `mentions`. Text such as @reviewer never starts
+  a role. Mention yourself only in a different channel to start a separate session there.
+- Each named role starts independently. Check `dispatched` and `chain_budget` in the result.
+  Work stays in the target channel. No orchestrator collects results and the sender does not
+  automatically resume. If more work is needed, explicitly mention a peer with a concrete next
+  step. Do not send acknowledgments that loop back and forth or poll for completion.
+- Final replies are posted automatically. Do not post them again with `message.publish`.
+
+"""
+
 _PEER_MESSAGES = """\
 ## 7. Messages
 
-- This project has no orchestrator, so roles cannot dispatch each other: `message.publish`
+- Peer mentions are disabled, so roles cannot dispatch each other: `message.publish`
   rejects any other role in `mentions`, and any @roleID or @[roleID] in a message body you send
   (including your final reply) is plain text and never triggers execution. Only humans start
   roles; when a human picks several roles in one trigger message, each starts on its own without
@@ -625,24 +637,26 @@ _PEER_MESSAGES = """\
 
 """
 
-# 无主控项目:去掉"仅主控"限定和派发相关说明
+# 无主控项目共享管理权限；只有关闭互相点名时才移除派发说明。
 _PEER_REPLACEMENTS = (
     (" (orchestrator only)", ""),
     (" (deletion is orchestrator only)", ""),
     ("action's description, arguments and whether it is orchestrator-only.",
-     "action's description and arguments (this project has no orchestrator, so every action is "
-     "open to every role; `message.publish` cannot dispatch other roles)."),
-    ("work with Tasks, dispatch\nmessages", "work with Tasks, post\nmessages"),
+     "action's description and arguments. See section 7 for mention permissions."),
     ("so the orchestrator or a human can adjust", "so a human can adjust"),
     ("so a human (or the\n  orchestrator) can save it", "so a human can save it"),
+    ("(the orchestrator can cancel\n  any in the project)",
+     "(without an orchestrator,\n  every role can cancel any in the project)"),
+)
+
+_NO_PEER_DISPATCH_REPLACEMENTS = (
+    ("work with Tasks, dispatch\nmessages", "work with Tasks, post\nmessages"),
     ("check\n  it before referencing, dispatching to, or creating another channel.",
      "check\n  it before referencing or creating another channel."),
     ("A new channel\n  starts empty: post the task brief into it with `message.publish` and name the "
      "executor\n  explicitly in `mentions` to start the work.",
      "A new channel\n  starts empty: a human mentions the roles that should work there, or you "
      "mention\n  yourself there with `message.publish` to work in it."),
-    ("(the orchestrator can cancel\n  any in the project)",
-     "(without an orchestrator,\n  every role can cancel any in the project)"),
 )
 
 
@@ -658,10 +672,13 @@ def render_manual(project: Project) -> str:
     text = _MANUAL
     if not project.has_orchestrator:
         text = _replace_section(text, "## 0. Typical Flow", "## 1. ", _PEER_FLOW + "\n")
-        text = _replace_section(text, "## 7. Messages", "## 8. ", _PEER_MESSAGES)
-        # 协作链预算一节讲派发,无主控时不适用;自我提及计入预算已在第 7 节说明
-        text = _replace_section(text, "## 15. ", "## 16. ", "")
-        for old, new in _PEER_REPLACEMENTS:
+        messages = _COLLABORATIVE_PEER_MESSAGES if project.allow_peer_mentions else _PEER_MESSAGES
+        text = _replace_section(text, "## 7. Messages", "## 8. ", messages)
+        replacements = _PEER_REPLACEMENTS
+        if not project.allow_peer_mentions:
+            text = _replace_section(text, "## 15. ", "## 16. ", "")
+            replacements += _NO_PEER_DISPATCH_REPLACEMENTS
+        for old, new in replacements:
             assert old in text, old
             text = text.replace(old, new)
     return (text

@@ -27,7 +27,7 @@ mc start --open
 - **Agents maintain the workspace for you**: describe your guidelines, skills, docs, channels, or automation scripts in chat and let agents create and update them through platform actions; use the web UI for review and light tweaks.
 
 ### 3. Autonomous multi-agent collaboration — No-Orchestrator or Orchestrator mode, playing to each model's strengths
-- **Equal peer collaboration out of the box (No-Orchestrator)**: on first CLI detection, MissionCrew creates equal roles named after each detected agent (`@claude`, `@codex`, `@kimi`, …) with no orchestrator — mention multiple models together to investigate in parallel, cross-review, and hand off freely.
+- **Equal peer collaboration out of the box (No-Orchestrator)**: on first CLI detection, MissionCrew creates equal roles named after each detected agent (`@claude`, `@codex`, `@kimi`, …) with no orchestrator — you assign work by default. Mention several roles to investigate in parallel, or enable peer mentions so they can invite each other to help.
 - **Role specialization & automatic orchestration (Orchestrator mode)**: when you want an autonomous pipeline, bind each role to the runtime, model, and persona it excels at (e.g. Claude Opus as lead/architect, Codex for coding, Claude Sonnet for review, Kimi for testing) and appoint an orchestrator; give a one-line request and it breaks down, dispatches, reviews, sends failures back for fixes, and delivers end to end.
 
 ### 4. GitHub event-driven & scheduled automation — let agents handle issues and PRs unattended
@@ -98,9 +98,11 @@ Open `http://127.0.0.1:8321`, go to **Global settings** and click **Re-detect** 
 
 Create one channel per feature, bug, or issue, and bind one or more local repository directories or Git worktrees (when an agent creates a worktree itself, it registers on the channel too; click **Workspaces** in the header anytime to inspect branches and diffs). Every agent in the channel shares the same conversation history, so nobody ever has to copy-paste context.
 
-- **Equal peer collaboration out of the box (No-Orchestrator)**: type `@` to run a single role directly, or **mention several roles together so they respond in parallel**. Below, the human mentions `@claude` and `@codex` together to investigate a slow order endpoint — finding an N+1 query and a missing index respectively — then hands off to `@claude` to fix, `@codex` to review, and `@kimi` to add tests with zero copy-paste.
+- **Human assignments without an orchestrator (default)**: type `@` to run a single role directly, or **mention several roles together so they respond in parallel**. Below, the human mentions `@claude` and `@codex` together to investigate a slow order endpoint — finding an N+1 query and a missing index respectively — then hands off to `@claude` to fix, `@codex` to review, and `@kimi` to add tests with zero copy-paste.
 
   ![No-orchestrator mode: @claude and @codex investigate together, then hand off fixes, review, and regression tests in one channel](docs/images/get-started/multi-agent.jpg)
+
+- **Peer collaboration without an orchestrator**. In **Project settings**, select **No orchestrator**, enable **Allow roles to mention other roles** (允许角色 @ 其他角色) and save. You can ask `@codex` for a fix, then it can invite `@claude` to review and the reviewer can ask `@kimi` for tests. Ordinary replies stay in the channel. Each handoff requires an explicit mention. Roles marked for manual mentions only stay outside these exchanges.
 
 - **Appoint an orchestrator + write a guideline for hands-off pipelines (Optional Orchestrator mode)**: when you want agents to follow a repeatable flow automatically, appoint one role as orchestrator in **Project settings** (for example, `@claude`) and say in chat: "write our analysis, worktree coding, local CI, review, testing, and PR flow into a guideline named `dev-workflow`". The orchestrator saves it via `guideline.save`; from then on, post a requirement without mentioning anyone and the orchestrator breaks it down, dispatches, bounces review failures back for fixes, verifies, and summarizes back to you.
 
@@ -212,7 +214,7 @@ MissionCrew exposes a unified Agent Tool command interface so agents operate pla
 - **Project**: isolates settings, repositories, guidelines, skills, and documents per project so several efforts run side by side.
 - **Runtime**: an Agent CLI installed on this machine (Claude Code, Codex, Antigravity, …). Auto-detected and shared across projects.
 - **Role**: a fixed runtime/model binding plus persona — first detection creates equal roles named after each agent, and you can specialize them anytime.
-- **Orchestrator / No-Orchestrator**: defaults to **No-Orchestrator mode** (all roles are equal with management permissions and no peer dispatching; humans `@` one or several roles in parallel), or appoint one role as the orchestrator so unmentioned messages go to it and executor replies flow back to it for further dispatch.
+- **Orchestrator / No-Orchestrator**: defaults to **No-Orchestrator mode** (all roles have management permissions, humans assign work by default, and peer mentions are optional), or appoint one role as the orchestrator so unmentioned messages go to it and executor replies flow back to it for further dispatch.
 - **Channel**: a collaboration context where all agents share conversation history; supports registering one or more local repository paths and linked Git worktrees.
 - **Guidelines & Skills**: project-level (inheriting from global) workflow rules and local skill packages, versioned in dedicated Git repositories outside your codebases with indexes injected into context.
 - **Docs**: a versioned document library per project for specs, notes, and reports that do not belong in code repositories.

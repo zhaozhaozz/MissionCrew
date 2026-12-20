@@ -29,7 +29,7 @@ All subcommands read and write the same data directory: by default `~/.missioncr
 
 | Command | Description |
 |---|---|
-| `mc project add --file <yaml>` | Imports/updates a project from YAML (including skills and controlled resources). Guidelines are imported together with the YAML only when the project is newly created; when an existing project is updated, the project guideline file library is authoritative, so edit guidelines on the web Guidelines page. A new project inherits the global roles and initializes the `general` channel and the document library; when `orchestrator_role_id` is omitted, the project defaults to no-orchestrator mode (all roles have equal rights), and specifying a role id appoints that role as the orchestrator. See `examples/project.template.yaml` for an example. |
+| `mc project add --file <yaml>` | Imports/updates a project from YAML (including skills and controlled resources). Guidelines are imported together with the YAML only when the project is newly created; when an existing project is updated, the project guideline file library is authoritative, so edit guidelines on the web Guidelines page. A new project inherits the global roles and initializes the `general` channel and the document library; when `orchestrator_role_id` is omitted, the project defaults to no-orchestrator mode (all roles have equal rights), and specifying a role id appoints that role as the orchestrator. Without an orchestrator, humans assign work by default. Set `allow_peer_mentions: true` to let roles invite each other. See `examples/project.template.yaml` for an example. |
 | `mc project list` | Lists projects and their guideline counts. |
 | `mc project show <project_id>` | Prints the complete project definition as JSON. |
 

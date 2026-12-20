@@ -4,14 +4,14 @@
 - 人类在频道里通过角色选择器建立结构化提及;主控派发角色只能执行显式命令
   message.publish 并传 mentions 参数;Agent 消息正文里的任何 @ 都是普通文字,
   角色由固定 runtime/model 执行,定位、能力与偏好用于协作方选人,不参与执行时路由;
-- 人类只选择一个角色时直接执行；同一消息选择多个角色时只启动主控，
+- 有主控时，人类只选择一个角色时直接执行；同一消息选择多个角色时只启动主控，
   由主控根据保留在触发消息中的完整提及名单统一协调;
-- 只有项目主控能发起工作,且只能通过 message.publish 的 mentions 显式派发;
+- 有主控时只有项目主控能分派工作,且只能通过 message.publish 的 mentions 显式派发;
   执行角色看不到其他角色名册,主控调度的结果自动交回主控，
   人类直接调度的结果只留在频道等待后续消息;
 - 所有主控调度与执行结果都对人类完全可见,全程审计。
-- 无主控模式(项目未选择主控):所有角色都有主控级管理权限、能看到名册,但不能
-  互相派发;只有人类点名启动角色,同时点名多个角色时各自启动,结果只留在频道。
+- 无主控模式:所有角色都有主控级管理权限，默认由人类分工，也可允许角色互相点名。
+  同时点名多个角色时各自启动，结果只留在频道。
 
 防失控:项目可配置的单条协作链执行总数上限 + 不响应自己 @ 自己。
 """
@@ -154,7 +154,7 @@ ORCHESTRATOR_WORKFLOW = """\
 4. Wrap up and wait for reports: once `message.publish` returns a non-empty `dispatched`, your dispatch duty for this turn is done; say briefly in your final reply that the work was dispatched, then end the turn, and do not call `message.publish` again for that note. When the executor finishes or fails, the platform automatically starts a new orchestrator turn with its full result; review, dispatch further, or summarize then.
 5. Review and summarize: check reports against the acceptance criteria, then dispatch further or write the conclusion. Record milestone conclusions in the Task with `task.brief`; state across turns lives there, not in session memory. Run verification commands inside the "Project repositories" directories (for code changes, in the git worktree the executor reported); the current working directory is not necessarily a repository."""
 
-# 无主控项目:每个角色都有主控级管理权限,但只执行、不派发,由人类点名启动
+# 无主控项目默认只执行，不派发。允许互相点名时共用执行步骤，协作规则见下。
 PEER_WORKFLOW = """\
 1. Read the task: this turn's input is the human request (or automation script message) in the "Trigger Message" at the bottom; its type is on the "This Turn's Trigger" line. Your role profile is not a task. If the request is missing information, raise it in your reply instead of guessing or widening the scope.
 2. Gather context only when needed; do not preload. Channel history is `channel-history.json` under "Workspace Overview"; for guidelines and skills, check their descriptions under "Project Materials" first and read the full text only if relevant; project documents are in `{documents_dir}`.
@@ -318,7 +318,16 @@ On-demand queries:
 Collaboration chain budget: a single collaboration chain in this project allows at most {max_runs} agent runs, and the `chain_budget` in the `message.publish` result shows how many are used. This is only a total cap against runaway loops and does not limit dispatch depth; break down, assign, review and drive the work autonomously within the budget.
 """
 
-# 无主控项目:每个角色都有主控级管理权限,但不能互相派发,只由人类点名启动
+# 无主控项目的两种分工方式，同样不自动交回结果。
+COLLABORATIVE_PEER_RULES = """\
+# Collaboration Duties (No-Orchestrator Project)
+This project has no orchestrator. Every role has management permissions. You may ask peers in the Role Roster to collaborate. Each role mentioned starts independently.
+- Dispatch only through `message.publish` with the target `channel`, explicit role IDs in `mentions`, and a clear brief. Any @ in message text is plain text. You may mention yourself only in another channel.
+- Results stay in the target channel. A final reply does not wake the requester. If a follow-up is needed, explicitly mention the next role with the relevant findings and a concrete task. Avoid duplicate requests, acknowledgments that start more turns, and polling.
+- Check `dispatched` and `chain_budget`. The collaboration chain allows at most {max_runs} agent runs. Finish your own work without waiting for peers.
+- Use the Agent Tool for every MissionCrew write. Check `channel.list` before creating a channel.
+""" + _CONFIG_PAGE_RULE + _RUN_QUERY_RULE + _MANUAL_RULE
+
 PEER_RULES = """\
 # Collaboration Duties (No-Orchestrator Project)
 This project has no orchestrator: every role holds the orchestrator-level management permissions (channels, dashboards, board data sources, guidelines, skills, automations, the recycle bin, run queries), but roles cannot dispatch each other: only humans start roles, apart from a role starting itself in another channel. Do the work yourself; every MissionCrew write operation must go through the Agent Tool above.
@@ -362,6 +371,8 @@ def _trigger_kind(record: dict, orchestrator_id: str,
             # 角色在另一个频道经 message.publish 启动了自己
             text = ("brief you posted for yourself from another channel; this is a separate "
                     "session, so carry out the brief here")
+        elif not orchestrator_id:
+            text = f"request from peer @{author_id} in a project without an orchestrator"
         elif is_orchestrator and record.get("mention_spans"):
             # 执行角色经 message.publish 显式提及主控,是新请求而非结果回报
             text = (f"request from executor @{author_id}, who mentioned you explicitly; "
@@ -515,9 +526,9 @@ class ChatEngine:
         legal_spans: list[dict] = []
         # Agent 派发只认 message.publish 显式命令传入的结构化范围;正文里的任何 @
         # （含 @[role] 旧语法）都是普通文字。主控可派发任意角色;有主控时执行角色
-        # 只能提及主控,最终回复把完整结果交回主控,避免横向看见或调用名册;无主控时
-        # 角色不能互相派发,回复只留在频道。有无主控,角色都能在其他频道提及自己另起会话。
+        # 只能提及主控。无主控时按项目开关决定能否互相派发，回复只留在频道。
         can_dispatch = (author_type == "agent" and bool(project)
+                        and not self._manual_only_role(project, role)
                         and project.can_dispatch(author))
         if author_type == "agent":
             mentions = []
@@ -571,8 +582,7 @@ class ChatEngine:
             mentions = []
         if not mentions and author_type == "human" and channel.project_id:
             if project and not project.has_orchestrator:
-                # 无主控项目只靠人类点名启动角色,不点名的消息谁也不会处理;
-                # 直接拒收,免得人类以为发出去就有人接手。
+                # 无主控时人类消息没有默认接收人，必须点名。
                 raise ValueError("本项目没有主控，请先 @ 至少一个角色再发送")
             if orchestrator_available and author != orchestrator:
                 mentions = [orchestrator]
@@ -2007,7 +2017,7 @@ class ChatEngine:
         # 有主控时只有主控是"控制方";无主控时每个角色都是
         is_orchestrator = bool(project and project.controls_platform(role.id))
         orchestrator_id = project.orchestrator_role_id if project else ""
-        peer_mode = bool(project and not orchestrator_id)
+        peer_mode = bool(project and not project.has_orchestrator)
         manual_only = self._manual_only_role(project, role)
         known_roles = {r.id: r for r in self.store.list_roles(channel.project_id or "")}
 
@@ -2034,8 +2044,7 @@ class ChatEngine:
             if extra_dir not in allowed_dirs:
                 allowed_dirs.append(extra_dir)
 
-        # 只有主控拿到项目角色名册;执行角色只接收当前任务简报,不知道也
-        # 不能横向调度其他执行角色。仅人工点名的角色在无主控项目里同样只执行。
+        # 主控和无主控项目的协作角色能看名册。仅人工点名的角色只执行。
         short_channel_id = (channel.id.removeprefix(f"{channel.project_id}:")
                             if channel.project_id else channel.id)
         roster_section, roster_snapshot = "", {}
@@ -2045,7 +2054,8 @@ class ChatEngine:
         elif peer_mode:
             roster_section, roster_snapshot = self._roster_snapshot(
                 project, role, _role_line)
-            workflow_section = PEER_WORKFLOW.format(
+            workflow = _EXECUTOR_STEPS if project.can_dispatch(role.id) else PEER_WORKFLOW
+            workflow_section = workflow.format(
                 documents_dir=documents_dir, temp_dir=temp_dir)
         elif is_orchestrator:
             roster_section, roster_snapshot = self._roster_snapshot(
@@ -2502,8 +2512,10 @@ class ChatEngine:
 
     def _orchestrator_section(self, project) -> str:
         """主控级规则(派发纪律、频道创建、预算);动作细节在手册,清单见 _roster_snapshot。
-        有主控时给主控;无主控时每个角色拿不含派发的 PEER_RULES。"""
+        无主控时按项目的互相点名开关选择协作规则。"""
         if not project.has_orchestrator:
+            if project.allow_peer_mentions:
+                return COLLABORATIVE_PEER_RULES.format(max_runs=project.max_chain_runs)
             return PEER_RULES
         return CONTROL_RULES_TEMPLATE.format(max_runs=project.max_chain_runs)
 
@@ -2580,13 +2592,16 @@ class ChatEngine:
         # 频道只列 id:详情走 channel.list;条目行仍保留在快照里供差异提示引用
         channel_ids = ", ".join(key.partition(":")[2] for key in entries
                                 if key.startswith("channel:")) or "(none)"
+        if project.has_orchestrator:
+            roster_title = "visible only to the orchestrator; use each profile to choose assignees"
+        elif project.can_dispatch(role.id):
+            roster_title = "choose peers for explicit mentions by profile"
+        else:
+            roster_title = ("for reference: roles cannot dispatch each other here; when another "
+                            "role is needed, name it in your reply for a human to mention")
         parts = [
             ROSTER_HEADER,
-            ("## Role Roster (visible only to the orchestrator; use each profile to choose assignees)\n"
-             if project.has_orchestrator else
-             "## Role Roster (for reference: roles cannot dispatch each other here; when another "
-             "role is needed, name it in your reply for a human to mention)\n")
-            + (_block("role") or "(no other enabled roles)"),
+            f"## Role Roster ({roster_title})\n" + (_block("role") or "(no other enabled roles)"),
             "## Project Repositories\n" + (_block("repo") or "(not configured)"),
             "## Existing Channels\nView them on demand with `channel.list` (archived included); "
             "check for duplicates before creating one. Active channel ids: "
