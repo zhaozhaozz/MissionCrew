@@ -362,6 +362,57 @@ def run_claude() -> None:
                       "session_id": session_id, "result": "最终结论。",
                       "num_turns": turn_number, "total_cost_usd": 0,
                       "duration_ms": 1, "duration_api_ms": 1})
+            elif "SAFEGUARDS_REFUSAL" in prompt or "SAFEGUARDS_TEXT_ONLY" in prompt:
+                refusal = (
+                    "API Error: Opus 5.5's safeguards flagged this message "
+                    "(https://www.anthropic.com/legal/aup).\n\n"
+                    "It looked like a request for Claude's internal reasoning. "
+                    "Asking for its thinking, a context dump or a session transcript "
+                    "can trigger this.\n\n"
+                    "Start a new session, or later messages can be flagged too. Then:\n"
+                    "- To hand off work, ask for a summary of what was done and what's left.\n"
+                    "- If a new session is flagged too, check CLAUDE.md and skills for an "
+                    "instruction like this.\n\n"
+                    "Learn more: https://code.claude.com/docs/en/errors"
+                    "#safeguards-flagged-a-request-for-claudes-reasoning\n\n"
+                    "Details: `[reasoning_extraction]`\n\n"
+                    "Request ID: req_test_refusal\n\n"
+                    "Message ID: msg_test_refusal"
+                )
+                # 模拟真实故障:前序吐出少量乱码后被安全策略拦截
+                send({"type": "assistant", "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "瑞ʼ"}],
+                }})
+                if "SAFEGUARDS_REFUSAL" in prompt:
+                    send({"type": "system", "subtype": "model_refusal_no_fallback",
+                          "apiRefusalCategory": "reasoning_extraction",
+                          "requestId": "req_test_refusal"})
+                    send({"type": "assistant", "message": {
+                        "role": "assistant", "stop_reason": "refusal",
+                        "stop_details": {"type": "refusal",
+                                         "category": "reasoning_extraction"},
+                        "content": [{"type": "text", "text": refusal}],
+                    }})
+                else:
+                    send({"type": "assistant", "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": refusal}],
+                    }})
+                send({"type": "result", "subtype": "error_during_execution",
+                      "is_error": True, "session_id": session_id,
+                      "result": refusal, "num_turns": turn_number,
+                      "total_cost_usd": 0, "duration_ms": 1, "duration_api_ms": 1})
+            elif "LONG_ERROR" in prompt:
+                long_err = (
+                    "API Error: Upstream overloaded while executing request.\n"
+                    + ("detail line " * 140)
+                    + "\nRequest ID: req_test_long_tail"
+                )
+                send({"type": "result", "subtype": "error_during_execution",
+                      "is_error": True, "session_id": session_id,
+                      "result": long_err, "num_turns": turn_number,
+                      "total_cost_usd": 0, "duration_ms": 1, "duration_api_ms": 1})
             elif "STREAM_THEN_TOOL_THEN_FINAL" in prompt:
                 # 第 1 段走 stream_event 流式 delta,随后工具调用,第 2 段走非流式
                 # assistant 文本块 + result 只含末段:验证流式标记正确复位且全段保留

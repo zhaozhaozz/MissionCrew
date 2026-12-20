@@ -1214,3 +1214,123 @@ def test_claude_close_during_begun_wake_turn_reports_failure(tmp_path):
         assert session._wake_sink is None
     finally:
         claude_mod.set_wake_handler(None)
+
+
+def test_claude_safeguards_refusal_clears_session_restarts_process_and_keeps_headline(
+        tmp_path):
+    """安全策略拦截(reasoning_extraction)时:保留完整报错开头与 Request ID,
+    作废持久会话并关闭旧进程,下一轮自动以新进程新会话恢复。"""
+    launch_log = tmp_path / "claude_code.launches"
+    provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    saved = {"id": "poisoned-prev-session", "context": "v1"}
+    events: list[tuple[str, str]] = []
+    try:
+        first = provider.start(_config(
+            tmp_path, "claude_code", "SAFEGUARDS_REFUSAL", saved, events))
+        assert not first.success
+        # 完整保留错误开头与末尾 Request ID,不混入前序乱码、不从尾部腰斩
+        assert first.summary.startswith("API Error: Opus 5.5's safeguards flagged this message")
+        assert "Request ID: req_test_refusal" in first.summary
+        assert "瑞ʼ" not in first.summary
+        assert "已自动作废当前会话" in first.summary
+        assert saved["id"] == ""
+        assert any(kind == "status" and "已自动作废当前会话" in text
+                   for kind, text in events)
+        session = next(iter(provider._sessions.values()))
+        assert not session.alive and session.session_id == ""
+
+        # 下一轮必须拉起新进程(不带 --resume 恢复被标红的旧会话)并正常成功
+        second = provider.start(_config(
+            tmp_path, "claude_code", "NORMAL_AFTER_REFUSAL", saved, events))
+        assert second.success
+        assert saved["id"] == "claude-session-1"
+        assert launch_log.read_text(encoding="utf-8").splitlines() == ["claude", "claude"]
+    finally:
+        provider.shutdown()
+
+
+def test_claude_safeguards_refusal_text_fallback_also_invalidates_session(tmp_path):
+    """即使 CLI 未下发结构化 refusal 字段,仅凭安全策略拦截文案也应作废会话。"""
+    launch_log = tmp_path / "claude_code.launches"
+    provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    saved: dict = {}
+    events: list[tuple[str, str]] = []
+    try:
+        refused = provider.start(_config(
+            tmp_path, "claude_code", "SAFEGUARDS_TEXT_ONLY", saved, events))
+        assert not refused.success
+        assert refused.summary.startswith("API Error: Opus 5.5's safeguards flagged this message")
+        assert "已自动作废当前会话" in refused.summary
+        assert saved["id"] == ""
+        recovered = provider.start(_config(
+            tmp_path, "claude_code", "AFTER_TEXT_REFUSAL", saved, events))
+        assert recovered.success
+        assert launch_log.read_text(encoding="utf-8").splitlines() == ["claude", "claude"]
+    finally:
+        provider.shutdown()
+
+
+def test_claude_long_failure_preserves_head_and_tail_without_clearing_normal_session(
+        tmp_path):
+    """普通长错误摘要同时保留开头与末尾标识,且不误清正常会话。"""
+    launch_log = tmp_path / "claude_code.launches"
+    provider = ClaudeRuntimeProvider(_Fallback(), _fake_command("claude_code"))
+    saved: dict = {}
+    events: list[tuple[str, str]] = []
+    try:
+        failed = provider.start(_config(
+            tmp_path, "claude_code", "LONG_ERROR", saved, events))
+        assert not failed.success
+        assert failed.summary.startswith("API Error: Upstream overloaded while executing request.")
+        assert "\n…\n" in failed.summary
+        assert "Request ID: req_test_long_tail" in failed.summary
+        assert "已自动作废当前会话" not in failed.summary
+        assert saved["id"] == "claude-session-1"
+        # 普通失败保留长驻进程供下轮复用
+        followup = provider.start(_config(
+            tmp_path, "claude_code", "NEXT", saved, events))
+        assert followup.success
+        assert launch_log.read_text(encoding="utf-8").splitlines() == ["claude"]
+    finally:
+        provider.shutdown()
+
+
+def test_claude_wake_turn_safeguards_refusal_clears_session(tmp_path):
+    """自唤醒 turn 遇到安全策略拦截时同样清理持久化会话并在 error 中说明。"""
+    from missioncrew.runtime import claude as claude_mod
+    session = claude_mod._ClaudeSession(
+        ["claude"], "b-claude", "general::dev2", str(tmp_path), persistent=True)
+    saved = {"id": "wake-poisoned", "context": "v1"}
+    session._last_config = _config(tmp_path, "claude_code", "PRIOR", saved, [])
+    session.session_id = "wake-poisoned"
+    woken: list[dict] = []
+    claude_mod.set_wake_handler(
+        woken.append,
+        begin=lambda payload: {"run_id": 88, "emit": lambda k, t: None})
+    try:
+        refusal = (
+            "API Error: Opus 5.5's safeguards flagged this message.\n\n"
+            "Details: `[reasoning_extraction]`\nRequest ID: req_wake_refusal"
+        )
+        session._handle_message({
+            "type": "system", "subtype": "init", "session_id": "wake-poisoned"})
+        session._handle_message({
+            "type": "system", "subtype": "model_refusal_no_fallback",
+            "apiRefusalCategory": "reasoning_extraction"})
+        session._handle_message({
+            "type": "assistant", "message": {
+                "role": "assistant", "stop_reason": "refusal",
+                "content": [{"type": "text", "text": refusal}],
+            }})
+        session._handle_message({
+            "type": "result", "subtype": "error_during_execution",
+            "is_error": True, "session_id": "wake-poisoned", "result": refusal})
+        payload = _wait_wakes(woken, 1)[0]
+        assert payload["success"] is False
+        assert payload["error"].startswith("API Error: Opus 5.5's safeguards flagged")
+        assert "Request ID: req_wake_refusal" in payload["error"]
+        assert "已自动作废当前会话" in payload["error"]
+        assert saved["id"] == ""
+        assert session.session_id == ""
+    finally:
+        claude_mod.set_wake_handler(None)

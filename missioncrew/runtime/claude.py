@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -82,6 +83,53 @@ def _result_error(result: dict) -> str:
     return "\n".join([str(result.get("error") or ""), *parts]).strip()
 
 
+# Claude 安全策略拦截(如 reasoning_extraction)文案:被拦截后若继续 --resume
+# 同一会话,后续消息大概率继续被拦截,必须作废当前会话并关闭长驻进程。
+_SAFEGUARDS_REFUSAL_RE = re.compile(
+    r"(?:safeguards\s+flagged|"
+    r"start\s+a\s+new\s+session,\s+or\s+later\s+messages\s+can\s+be\s+flagged|"
+    r"#safeguards-flagged|"
+    r"\[reasoning_extraction\])",
+    re.I,
+)
+_FAILURE_SUMMARY_MAX_CHARS = 1200
+
+
+def _message_is_refusal(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("stop_reason") or "").lower() == "refusal":
+        return True
+    details = payload.get("stop_details")
+    return (isinstance(details, dict)
+            and str(details.get("type") or "").lower() == "refusal")
+
+
+def _is_safeguards_refusal(text: str) -> bool:
+    return bool(text and _SAFEGUARDS_REFUSAL_RE.search(text))
+
+
+def _clip_failure_text(text: str, limit: int = _FAILURE_SUMMARY_MAX_CHARS) -> str:
+    """截断失败摘要:保留开头(错误原因)与末尾(如 Request ID),不从尾部腰斩开头。"""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    tail_len = min(300, limit // 3)
+    head_len = max(1, limit - tail_len - 3)
+    return f"{text[:head_len].rstrip()}\n…\n{text[-tail_len:].lstrip()}"
+
+
+def _failure_summary(result: dict, output: str,
+                     limit: int = _FAILURE_SUMMARY_MAX_CHARS) -> str:
+    """构建失败摘要:优先取结构化 errors 或 result 正文,避免混入前序无关片段或腰斩开头。"""
+    primary = (_result_error(result)
+               or str(result.get("result") or "").strip()
+               or output.strip())
+    if primary:
+        return _clip_failure_text(primary, limit)
+    return str(result.get("subtype") or "Claude 执行失败")
+
+
 def _agent_usage(usage: object) -> dict:
     """后台 Agent(task_progress/task_notification)的 usage:累计 total_tokens 与
     tool_uses/duration_ms。"""
@@ -106,6 +154,7 @@ class _TurnSink:
     assembler: OutputAssembler = field(default_factory=OutputAssembler)
     saw_partial_text: bool = False
     saw_partial_thinking: bool = False
+    refused: bool = False
     events: list[tuple[str, str]] = field(default_factory=list)
     # 自唤醒 turn 对应的后台任务(CLI 一条 task_notification 起一个 turn)
     tasks: list[dict] = field(default_factory=list)
@@ -476,35 +525,48 @@ class _ClaudeSession:
                     str(result.get("result") or ""))
                 success = not bool(result.get("is_error")) and str(
                     result.get("subtype") or "success") == "success"
+                # stderr 由独立线程读取,可能晚于 result 到达,不能只靠它
+                failure_detail = "\n".join((
+                    output, str(result.get("result") or ""), _result_error(result),
+                    "".join(self._stderr_tail),
+                ))
+                refused = (not success and (
+                    self._run_sink.refused
+                    or _message_is_refusal(result)
+                    or _is_safeguards_refusal(failure_detail)))
+                if refused:
+                    adapters._clear_session(config)
+                    self.session_id = ""
+                    safe_emit(
+                        config.emit, "status",
+                        "检测到 Claude 安全策略拦截，已自动作废当前会话；下一轮将开启全新会话\n")
+                    self.close()
+                    detail = _failure_summary(result, output)
+                    summary = f"{detail}\n\n（已自动作废当前会话，下一轮将开启全新会话）"
+                    return RunResult(False, summary, output=output)
                 if result.get("session_id"):
                     self.session_id = str(result["session_id"])
                     adapters._save_session(
                         config, self.session_id, injection_mode,
                         adapters._turn_bytes(prompt, output))
-                # stderr 由独立线程读取,可能晚于 result 到达,不能只靠它
-                failure_detail = "\n".join((
-                    output, _result_error(result),
-                    "".join(self._stderr_tail),
-                ))
                 if (not success and self._resume_attempt
                         and adapters._session_missing(failure_detail)):
                     missing_id = self._resume_attempt
                     adapters._clear_session(config)
                     self.session_id = ""
-                    detail = failure_detail.strip()[-220:] or "会话不存在"
+                    detail = _clip_failure_text(failure_detail, 500) or "会话不存在"
                     summary = (f"Claude session {missing_id} 无法恢复；"
                                f"本轮未创建新会话: {detail}")
                     return RunResult(False, summary)
+                if not success:
+                    return RunResult(False, _failure_summary(result, output),
+                                     output=output)
                 # 成功但零输出时 summary 保持为空:交给聊天层的"无输出"
                 # 守卫处理,不能把 result subtype 字面值("success")当回复发布
                 summary = output[-300:]
-                if not summary:
-                    summary = _result_error(result)[-300:] or (
-                        "" if success else
-                        str(result.get("subtype") or "Claude 执行失败"))
-                return RunResult(success, summary, output=output)
+                return RunResult(True, summary, output=output)
             except Exception as exc:
-                return RunResult(False, str(exc)[-300:])
+                return RunResult(False, _clip_failure_text(str(exc)))
             finally:
                 self.last_activity = time.time()
                 with self._turn_condition:
@@ -699,25 +761,46 @@ class _ClaudeSession:
 
     def _finish_wake_turn(self, result: dict) -> None:
         payload = None
+        invalidate = False
+        last_config = None
         with self._turn_condition:
             sink = self._wake_sink
             self._wake_sink = None
             if sink is not None:
-                if result.get("session_id"):
-                    self.session_id = str(result["session_id"])
                 self.last_activity = time.time()
                 output = sink.assembler.finalize(
                     str(result.get("result") or ""))
                 success = (not bool(result.get("is_error"))
                            and str(result.get("subtype") or "success") == "success")
+                failure_detail = "\n".join((
+                    output, str(result.get("result") or ""), _result_error(result)))
+                refused = (not success and (
+                    sink.refused
+                    or _message_is_refusal(result)
+                    or _is_safeguards_refusal(failure_detail)))
+                if refused:
+                    self.session_id = ""
+                    last_config = self._last_config
+                    invalidate = True
+                    safe_emit(
+                        sink.emit, "status",
+                        "检测到 Claude 安全策略拦截，已自动作废当前会话；下一轮将开启全新会话\n")
+                elif result.get("session_id"):
+                    self.session_id = str(result["session_id"])
+                error = "" if success else _failure_summary(result, output)
+                if refused:
+                    error = f"{error}\n\n（已自动作废当前会话，下一轮将开启全新会话）"
                 # 已落成运行的 turn 无论有无输出都要交给平台收尾(关闭运行、
                 # 撤销令牌);旧路径没有运行,空输出无事可做
                 if (_WAKE_HANDLER is not None and self.persistent
                         and (output or sink.run_id)):
                     payload = self._wake_payload(
-                        sink, success=success, output=output,
-                        error=_result_error(result))
+                        sink, success=success, output=output, error=error)
             self._turn_condition.notify_all()
+        if invalidate:
+            if last_config is not None:
+                adapters._clear_session(last_config)
+            self.close()
         if payload is not None:
             self._dispatch_wake_end(payload)
 
@@ -899,9 +982,12 @@ class _ClaudeSession:
             if sink is None:
                 return
             self._note_turn_activity()
+            assistant_msg = message.get("message") or {}
+            if _message_is_refusal(assistant_msg):
+                sink.refused = True
             saw_text_block = False
             saw_thinking_block = False
-            for block in (message.get("message") or {}).get("content") or []:
+            for block in assistant_msg.get("content") or []:
                 block_type = block.get("type")
                 if block_type == "text":
                     saw_text_block = True
@@ -1001,6 +1087,10 @@ class _ClaudeSession:
                     adapters._mark_compact(config)
                 safe_emit(emit, "status",
                           "检测到上下文压缩;下一轮将重新注入完整公共上下文\n")
+                return
+            if subtype == "model_refusal_no_fallback" or message.get("apiRefusalCategory"):
+                if sink is not None:
+                    sink.refused = True
                 return
             if subtype == "task_started":
                 task_type = str(message.get("task_type") or "")
