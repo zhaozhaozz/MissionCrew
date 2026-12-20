@@ -590,6 +590,17 @@ A turn:
 5. Reply: lead with the conclusion, then what you did; reference resources with `/resources/...` links. The result is only published to the channel and triggers no other role.
 """
 
+_PEER_RUN_AND_CROSS_CHANNEL = """\
+- Active run status is not written into your context automatically; when a human asks about runs
+  or asks to stop a role, take a one-off snapshot of the current channel with `channel.runs.list`
+  and pass the returned `run_id` to `channel.run.stop`; do not turn on-demand queries into a wait
+  loop.
+- Cross-channel checks: both `channel.runs.list` and `channel.history` accept `channel` (a short
+  channel id in the project) to inspect another channel's active runs and recent messages (`limit`
+  defaults to 20, at most 200; `before_id` pages backwards); `channel.run.stop` can still only
+  stop runs in the current channel.
+"""
+
 # 无主控项目的第 7 节按开关选择互相点名规则。
 _COLLABORATIVE_PEER_MESSAGES = """\
 ## 7. Messages and Peer Collaboration
@@ -601,6 +612,7 @@ _COLLABORATIVE_PEER_MESSAGES = """\
   Work stays in the target channel. No orchestrator collects results and the sender does not
   automatically resume. If more work is needed, explicitly mention a peer with a concrete next
   step. Do not send acknowledgments that loop back and forth or poll for completion.
+""" + _PEER_RUN_AND_CROSS_CHANNEL + """\
 - Final replies are posted automatically. Do not post them again with `message.publish`.
 
 """
@@ -621,14 +633,7 @@ _PEER_MESSAGES = """\
   run cap, shown as `chain_budget` in the result.
 - When the work needs another role, finish what you can and say in your final reply which role
   should take it and why; a human decides whether to mention it.
-- Active run status is not written into your context automatically; when a human asks about runs
-  or asks to stop a role, take a one-off snapshot of the current channel with `channel.runs.list`
-  and pass the returned `run_id` to `channel.run.stop`; do not turn on-demand queries into a wait
-  loop.
-- Cross-channel checks: both `channel.runs.list` and `channel.history` accept `channel` (a short
-  channel id in the project) to inspect another channel's active runs and recent messages (`limit`
-  defaults to 20, at most 200; `before_id` pages backwards); `channel.run.stop` can still only
-  stop runs in the current channel.
+""" + _PEER_RUN_AND_CROSS_CHANNEL + """\
 - Your output this turn (the final reply) is automatically published by the platform as the
   result to the trigger message's channel: put answers to humans, conclusions, current status and
   anything else you need to include into it. Use `message.publish` only to post to another
@@ -647,6 +652,11 @@ _PEER_REPLACEMENTS = (
     ("so a human (or the\n  orchestrator) can save it", "so a human can save it"),
     ("(the orchestrator can cancel\n  any in the project)",
      "(without an orchestrator,\n  every role can cancel any in the project)"),
+)
+
+_COLLABORATIVE_PEER_REPLACEMENTS = (
+    ("name the executor\n  explicitly in `mentions`",
+     "name the target role\n  explicitly in `mentions`"),
 )
 
 _NO_PEER_DISPATCH_REPLACEMENTS = (
@@ -675,7 +685,9 @@ def render_manual(project: Project) -> str:
         messages = _COLLABORATIVE_PEER_MESSAGES if project.allow_peer_mentions else _PEER_MESSAGES
         text = _replace_section(text, "## 7. Messages", "## 8. ", messages)
         replacements = _PEER_REPLACEMENTS
-        if not project.allow_peer_mentions:
+        if project.allow_peer_mentions:
+            replacements += _COLLABORATIVE_PEER_REPLACEMENTS
+        else:
             text = _replace_section(text, "## 15. ", "## 16. ", "")
             replacements += _NO_PEER_DISPATCH_REPLACEMENTS
         for old, new in replacements:

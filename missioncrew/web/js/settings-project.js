@@ -23,7 +23,8 @@ function refreshProjectOrchestratorOptions() {
   const selected = (select.value === "" || activeProjRoles().some(role => role.id === select.value))
     ? select.value : project.orchestrator_role_id;
   select.innerHTML = projectOrchestratorOptions(project, selected);
-  document.getElementById("pf-peer-options").hidden = Boolean(select.value);
+  const peerOptions = document.getElementById("pf-peer-options");
+  if (peerOptions) peerOptions.hidden = Boolean(select.value);
 }
 
 async function renderProjSettings() {
@@ -130,13 +131,15 @@ async function deleteResource(id) {
 }
 
 async function saveProject() {
+  const orchestrator = document.getElementById("pf-orchestrator").value;
   const peerMentions = document.getElementById("pf-allow-peer-mentions");
   const body = {
     id: currentProject,
     name: document.getElementById("pf-name").value.trim(),
     description: document.getElementById("pf-desc").value.trim(),
-    orchestrator_role_id: document.getElementById("pf-orchestrator").value,
-    allow_peer_mentions: peerMentions.disabled ? undefined : peerMentions.checked,
+    orchestrator_role_id: orchestrator,
+    allow_peer_mentions: (orchestrator || !peerMentions || peerMentions.disabled)
+      ? undefined : peerMentions.checked,
     max_chain_runs: Number(document.getElementById("pf-max-chain-runs").value),
     charter: document.getElementById("pf-charter").value,
   };

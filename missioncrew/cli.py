@@ -316,9 +316,15 @@ def audit(task_id: Optional[str] = typer.Argument(None), limit: int = 50):
 def project_add(file: Path = typer.Option(..., help="项目定义 YAML 文件")):
     """从 YAML 导入/更新项目（含项目准则）。"""
     data = yaml.safe_load(file.read_text())
-    p = Project.from_dict(data)
+    if not isinstance(data, dict):
+        raise typer.BadParameter("项目定义 YAML 必须是键值映射")
+    try:
+        p = Project.from_dict(data)
+    except (TypeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc))
     store = _store()
-    is_new = store.get_project(p.id) is None
+    existing = store.get_project(p.id)
+    is_new = existing is None
     global_roles = None
     if is_new:
         try:
@@ -326,9 +332,15 @@ def project_add(file: Path = typer.Option(..., help="项目定义 YAML 文件"))
         except RuntimeError as exc:
             raise typer.BadParameter(str(exc))
         # YAML 未写该键时默认无主控(所有角色地位平等);显式写角色 id 则指定主控
-        p.orchestrator_role_id = (str(data.get("orchestrator_role_id") or "")
+        p.orchestrator_role_id = (str(data.get("orchestrator_role_id") or "").strip()
                                   if "orchestrator_role_id" in data
                                   else "")
+    else:
+        p.orchestrator_role_id = (str(data.get("orchestrator_role_id") or "").strip()
+                                  if "orchestrator_role_id" in data
+                                  else existing.orchestrator_role_id)
+        if "allow_peer_mentions" not in data:
+            p.allow_peer_mentions = existing.allow_peer_mentions
     if (not is_new and p.orchestrator_role_id
             and store.get_role(p.id, p.orchestrator_role_id) is None):
         raise typer.BadParameter(f"主控角色不属于当前项目: @{p.orchestrator_role_id}")

@@ -325,8 +325,13 @@ This project has no orchestrator. Every role has management permissions. You may
 - Dispatch only through `message.publish` with the target `channel`, explicit role IDs in `mentions`, and a clear brief. Any @ in message text is plain text. You may mention yourself only in another channel.
 - Results stay in the target channel. A final reply does not wake the requester. If a follow-up is needed, explicitly mention the next role with the relevant findings and a concrete task. Avoid duplicate requests, acknowledgments that start more turns, and polling.
 - Check `dispatched` and `chain_budget`. The collaboration chain allows at most {max_runs} agent runs. Finish your own work without waiting for peers.
-- Use the Agent Tool for every MissionCrew write. Check `channel.list` before creating a channel.
-""" + _CONFIG_PAGE_RULE + _RUN_QUERY_RULE + _MANUAL_RULE
+- Use the Agent Tool for every MissionCrew write.
+""" + _CONFIG_PAGE_RULE + """\
+On-demand queries:
+""" + _RUN_QUERY_RULE + """\
+- Other channels are not in your context: to check whether a channel was dispatched or how work there is progressing, call `channel.runs.list` / `channel.history` with `channel` once; do not poll on them.
+- The channel list is not in your context; query it with `channel.list`. The workdir(s) of `channel.create` / `channel.update` must be project repository paths, subdirectories, or linked git worktrees of project repositories (multiple paths can be registered via `workdirs` / `add_workdirs`); a new channel starts empty, so post the task brief into it with `message.publish` and name the target role(s) in `mentions` (or mention yourself there to work in it).
+""" + _MANUAL_RULE
 
 PEER_RULES = """\
 # Collaboration Duties (No-Orchestrator Project)

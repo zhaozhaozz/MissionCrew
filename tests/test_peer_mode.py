@@ -74,6 +74,10 @@ def test_peer_mentions_project_setting(peer):
     assert not project.can_mention("dev", "reviewer") and project.can_mention("dev", "lead")
     assert client.post("/api/projects", json={**legacy, "allow_peer_mentions": False}).is_success
     assert not peer.get_project("webshop").can_dispatch("dev")
+    # 严格布尔校验:字符串与整数被拒绝
+    for invalid in ("true", 1):
+        bad = client.post("/api/projects", json={**legacy, "allow_peer_mentions": invalid})
+        assert bad.status_code == 422
 
 
 def test_peer_mentions_relay_with_shared_budget_and_no_automatic_return(chat, peer, monkeypatch):
@@ -84,6 +88,9 @@ def test_peer_mentions_relay_with_shared_budget_and_no_automatic_return(chat, pe
     manual = render_manual(project)
     assert "Messages and Peer Collaboration" in manual and "at most 3 agent runs" in manual
     assert "cannot dispatch each other" not in manual and "orchestrator only" not in manual
+    assert "channel.runs.list" in manual and "channel.run.stop" in manual
+    assert "Cross-channel checks" in manual
+    assert "name the target role" in manual and "name the executor" not in manual
     targets = {"dev": "reviewer", "reviewer": "expert", "expert": "dev"}
     results, prompts = {}, {}
 
@@ -104,6 +111,8 @@ def test_peer_mentions_relay_with_shared_budget_and_no_automatic_return(chat, pe
     assert _runs(peer) == ["dev", "reviewer", "expert"]
     assert peer.count_chain_runs(root) == 3
     assert "You may ask peers" in prompts["dev"] and "cannot dispatch" not in prompts["dev"]
+    assert "Other channels are not in your context" in prompts["dev"]
+    assert "The workdir(s) of `channel.create` / `channel.update`" in prompts["dev"]
     assert "request from peer @dev" in prompts["reviewer"]
     for sender in ("dev", "reviewer"):
         result = results[sender]
@@ -148,11 +157,104 @@ def test_peer_mentions_respect_manual_only_and_live_settings(chat, peer):
     rejected(manual, "dev", "permission_denied")
     rejected(dev, "expert", "role_not_found")
     rejected(dev, "dev", "invalid_arguments")
+    chat.agent_tools.execute(dev, "channel.create", {"id": "other", "name": "other"},
+                             None, "create-other")
+    with pytest.raises(AgentToolError) as manual_self_cross:
+        chat.agent_tools.execute(manual, "message.publish", {
+            "channel": "other", "content": "去另一个频道继续", "mentions": ["expert"],
+        }, None, "manual-cross-self")
+    assert manual_self_cross.value.code == "permission_denied"
     project.allow_peer_mentions = False
     peer.put_project(project)
     rejected(dev, "reviewer", "permission_denied")
     assert "cannot dispatch" in actions(dev)["actions"]["message.publish"]["description"]
     assert _runs(peer) == ["dev", "expert"]
+
+
+def test_peer_mentions_cross_channel_multi_target_and_partial_budget(chat, peer, monkeypatch):
+    """无主控开启互相点名:跨频道同时提及自己与同伴,以及预算仅够部分派发。"""
+    project = peer.get_project("webshop")
+    project.allow_peer_mentions = True
+    project.max_chain_runs = 4
+    peer.put_project(project)
+    calls: dict[str, dict] = {}
+
+    def run_cross(config):
+        if config.role_id == "dev" and config.session_key == "general::dev":
+            config.agent_action("channel.create", {"id": "review", "name": "review"})
+            calls["cross"] = config.agent_action("message.publish", {
+                "channel": "review",
+                "content": "在新频道一起完成实现与评审。",
+                "mentions": ["dev", "reviewer"],
+            })
+        return RunResult(True, "done", output=f"{config.role_id} 完成。")
+
+    monkeypatch.setattr(runtime_manager, "start", run_cross)
+    chat.post("general", "human", "@[dev] 开新频道协同")
+    chat.wait_idle()
+
+    cross = calls["cross"]
+    assert cross["dispatched"] == ["dev", "reviewer"]
+    assert "handoff" not in cross
+    assert "separate session" in cross["resume"]
+    assert "Peer results stay" in cross["resume"]
+    review_msgs = _msgs(peer, "webshop:review")
+    dispatch_msg = review_msgs[0]
+    assert json.loads(dispatch_msg["context"])["self_dispatch_origin"] > 0
+    assert sorted(r["role_id"] for r in peer.chat_runs_for_channel("webshop:review")) == [
+        "dev", "reviewer"]
+
+    # 预算只剩 1 个名额时一次点名两个同伴:一个启动、一个进 not_dispatched
+    project.max_chain_runs = 2
+    peer.put_project(project)
+
+    def run_partial(config):
+        if config.role_id == "dev":
+            calls["partial"] = config.agent_action("message.publish", {
+                "channel": "general",
+                "content": "请评审和测试一起看看。",
+                "mentions": ["reviewer", "expert"],
+            })
+        return RunResult(True, "done", output=f"{config.role_id} 完成。")
+
+    monkeypatch.setattr(runtime_manager, "start", run_partial)
+    root = chat.post("general", "human", "@[dev] 发起双人协作")
+    chat.wait_idle()
+
+    partial = calls["partial"]
+    assert partial["dispatched"] == ["reviewer"]
+    assert partial["not_dispatched"] == ["expert"]
+    assert partial["chain_budget"] == {"used": 2, "limit": 2}
+    assert "handoff" not in partial
+    assert "Peer results stay" in partial["resume"]
+    assert peer.count_chain_runs(root) == 2
+
+
+def test_peer_mentions_toggle_updates_context_version_and_project_md(chat, peer):
+    """切换 allow_peer_mentions 会更新 project.md 与公共上下文版本,让存量会话重注入。"""
+    channel = peer.get_channel("general")
+    role = peer.get_role("webshop", "dev")
+    backend = peer.get_backend("std-1")
+    root = peer.add_message(channel.id, "human", "human", "@dev 检查状态", ["dev"])
+
+    def assemble_snapshot():
+        cfg = chat._assemble(channel, role, backend, root)
+        version_line = next(line for line in cfg.prompt.splitlines()
+                            if line.startswith("Context version: "))
+        project_md = (Path(cfg.env["MISSIONCREW_WORKSPACE"]) / "project.md").read_text(
+            encoding="utf-8")
+        return version_line, project_md
+
+    ver_off, md_off = assemble_snapshot()
+    assert "peer mentions disabled" in md_off
+
+    project = peer.get_project("webshop")
+    project.allow_peer_mentions = True
+    peer.put_project(project)
+
+    ver_on, md_on = assemble_snapshot()
+    assert "peer mentions enabled" in md_on
+    assert ver_on != ver_off
 
 
 def test_human_multi_mention_starts_every_named_role(chat, peer, monkeypatch):

@@ -413,8 +413,11 @@ def _render_project_file(project: Project) -> str:
         f"- Project ID: `{project.id}`\n"
         f"- Description: {project.description or 'not provided'}\n"
         f"- Orchestrator: "
-        + (f"`@{project.orchestrator_role_id}`" if project.orchestrator_role_id
-           else "none (all roles have equal permissions)") + "\n\n"
+        + (f"`@{project.orchestrator_role_id}`" if project.has_orchestrator
+           else ("none (all roles have equal permissions; peer mentions enabled)"
+                 if project.allow_peer_mentions
+                 else "none (all roles have equal permissions; peer mentions disabled)"))
+        + "\n\n"
         f"## Local Repositories\n\n{repos}\n"
     )
 

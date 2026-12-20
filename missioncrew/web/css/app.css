@@ -1726,9 +1726,11 @@
                    width: 16px; height: 16px; border-radius: 50%; background: #fff;
                    box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: left .18s; }
   input.switch { appearance: none; margin: 0; }
+  input.switch:disabled { opacity: .5; cursor: not-allowed; }
   .switch.on, input.switch:checked { background: var(--ok); }
   .switch.on::after, input.switch:checked::after { left: 19px; }
   #pf-peer-options .role-toggle-field { display: flex; color: var(--text); }
+  .role-toggle-field:has(input:disabled) { cursor: not-allowed; }
   .role-toggle-field { display: flex; align-items: center; justify-content: space-between;
                        gap: 16px; padding: 10px 12px; border: 1px solid var(--line);
                        border-radius: 8px; background: var(--bg-soft); cursor: pointer; }

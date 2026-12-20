@@ -85,3 +85,58 @@ def test_mc_home_defaults_to_user_home(tmp_path, monkeypatch):
 
     monkeypatch.setenv("MISSIONCREW_HOME", "~/data-root")
     assert mc_home() == tmp_path / "data-root"
+
+
+def test_project_add_yaml_peer_mentions_import_update_and_validation(seeded, tmp_path):
+    """mc project add --file 支持 allow_peer_mentions,更新省略时保留现值,非法类型报参数错。"""
+    runner = CliRunner()
+    yaml_file = tmp_path / "peerproj.yaml"
+    yaml_file.write_text(
+        "id: peerproj\n"
+        "name: Peer Project\n"
+        "orchestrator_role_id: \"\"\n"
+        "allow_peer_mentions: true\n",
+        encoding="utf-8",
+    )
+    created = runner.invoke(cli.app, ["project", "add", "--file", str(yaml_file)])
+    assert created.exit_code == 0, created.output
+    project = seeded.get_project("peerproj")
+    assert project is not None
+    assert project.orchestrator_role_id == ""
+    assert project.allow_peer_mentions is True
+
+    # 更新已有项目时未写 orchestrator_role_id / allow_peer_mentions 应保留既有设置
+    yaml_file.write_text(
+        "id: peerproj\n"
+        "name: Peer Project Renamed\n",
+        encoding="utf-8",
+    )
+    updated = runner.invoke(cli.app, ["project", "add", "--file", str(yaml_file)])
+    assert updated.exit_code == 0, updated.output
+    project = seeded.get_project("peerproj")
+    assert project.name == "Peer Project Renamed"
+    assert project.orchestrator_role_id == ""
+    assert project.allow_peer_mentions is True
+
+    # 显式关闭生效
+    yaml_file.write_text(
+        "id: peerproj\n"
+        "name: Peer Project Renamed\n"
+        "allow_peer_mentions: false\n",
+        encoding="utf-8",
+    )
+    disabled = runner.invoke(cli.app, ["project", "add", "--file", str(yaml_file)])
+    assert disabled.exit_code == 0, disabled.output
+    assert seeded.get_project("peerproj").allow_peer_mentions is False
+
+    # 非布尔值以 CLI 参数错误退出,不抛未捕获异常
+    yaml_file.write_text(
+        "id: peerproj\n"
+        "name: Peer Project Renamed\n"
+        "allow_peer_mentions: \"true\"\n",
+        encoding="utf-8",
+    )
+    bad = runner.invoke(cli.app, ["project", "add", "--file", str(yaml_file)])
+    assert bad.exit_code != 0
+    assert isinstance(bad.exception, SystemExit)
+    assert "allow_peer_mentions" in bad.output
